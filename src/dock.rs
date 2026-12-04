@@ -1304,7 +1304,7 @@ impl Dock {
         match click {
             PreviewClick::Open(hwnd) => {
                 self.hide_preview();
-                apps::activate(hwnd);
+                self.bring_back(hwnd);
                 if !self.hovering {
                     self.schedule_tuck();
                 }
@@ -1472,15 +1472,27 @@ impl Dock {
         let fg = unsafe { GetForegroundWindow() };
         if windows.contains(&fg) {
             if windows.len() > 1 {
-                apps::activate(*windows.last().unwrap());
+                self.bring_back(*windows.last().unwrap());
             } else {
                 // Keep its last look for the previews while it's minimized.
                 crate::snapshot::capture(fg);
                 apps::minimize(fg);
             }
         } else {
-            apps::activate(windows[0]);
+            self.bring_back(windows[0]);
         }
+    }
+
+    /// Switches to a window; a minimized one pours back out of its icon (magic lamp).
+    fn bring_back(&self, hwnd: HWND) {
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            if let Some(r) = self.icon_rect_for(hwnd) {
+                if crate::minanim::restore(&self.gfx.engine(), hwnd, r) {
+                    return;
+                }
+            }
+        }
+        apps::activate(hwnd);
     }
 
     fn bounce(&self, i: usize) {
@@ -1521,6 +1533,7 @@ impl Dock {
         const SMART: usize = 15;
         const HIDE_TASKBAR: usize = 16;
         const PREVIEWS: usize = 17;
+        const LAMP: usize = 18;
         const SHAPE_SQUIRCLE: usize = 30;
         const SHAPE_CIRCLE: usize = 31;
         const SHAPE_ORIGINAL: usize = 32;
@@ -1560,6 +1573,8 @@ impl Dock {
             let _ = AppendMenuW(menu, MF_STRING | tb_flag, HIDE_TASKBAR, w!("Hide Windows taskbar"));
             let pv_flag = if self.cfg.window_previews { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, MF_STRING | pv_flag, PREVIEWS, w!("Show window previews"));
+            let lamp_flag = if self.cfg.magic_lamp { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | lamp_flag, LAMP, w!("Magic-lamp minimize effect"));
             if let Ok(sub) = CreatePopupMenu() {
                 let current = IconShape::from_setting(&self.cfg.icon_shape);
                 for (id, shape, text) in [
@@ -1654,6 +1669,11 @@ impl Dock {
                 self.cfg.window_previews = !self.cfg.window_previews;
                 self.cfg_text = self.cfg.save();
             }
+            (LAMP, _) => {
+                self.cfg.magic_lamp = !self.cfg.magic_lamp;
+                self.cfg_text = self.cfg.save();
+                crate::minanim::set_enabled(self.cfg.magic_lamp);
+            }
             (SHAPE_SQUIRCLE | SHAPE_CIRCLE | SHAPE_ORIGINAL, _) => {
                 self.cfg.icon_shape = match cmd {
                     SHAPE_CIRCLE => "circle",
@@ -1692,6 +1712,7 @@ impl Dock {
         // If only the pinned list changed (e.g. another dock pinned an app), update in place
         // so icons glide instead of the whole dock being rebuilt.
         let looks_same = Config { pinned: Vec::new(), ..cfg.clone() } == Config { pinned: Vec::new(), ..self.cfg.clone() };
+        crate::minanim::set_enabled(cfg.magic_lamp);
         self.cfg = cfg;
         self.cfg_text = text;
         if looks_same {

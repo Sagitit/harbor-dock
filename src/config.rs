@@ -55,6 +55,8 @@ pub struct Config {
     pub hide_taskbar: bool,
     /// Rest the mouse on an open app to see a live preview of each of its windows.
     pub window_previews: bool,
+    /// Magic-lamp effect: minimizing windows funnel into their dock icon and pour back out on restore.
+    pub magic_lamp: bool,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
@@ -99,6 +101,7 @@ impl Default for Config {
             icon_background: "auto".into(),
             hide_taskbar: false,
             window_previews: true,
+            magic_lamp: true,
             display: "main".into(),
             only_this_display_apps: false,
             pinned: Vec::new(),
@@ -248,6 +251,10 @@ SETTINGS
   window_previews    true/false (default true): rest the mouse on an open app to see a live
                      picture of each of its windows. Click one to switch to it, or its x to
                      close it. (Also in the right-click menu: "Show window previews".)
+  magic_lamp         true/false (default true): minimizing a window bends it into a funnel that
+                     pours into its dock icon, and restoring pours it back out (like Compiz's
+                     magic lamp). Off: windows shrink straight into the icon instead.
+                     (Also in the right-click menu: "Magic-lamp minimize effect".)
   display            Which screen(s) get a dock: "main", "all", or a display number such as "2"
                      (displays are numbered left to right). Easier: right-click the dock and use
                      "Show dock on".

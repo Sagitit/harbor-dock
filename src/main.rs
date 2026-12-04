@@ -180,7 +180,7 @@ extern "system" fn preview_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 extern "system" fn lamp_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER => {
-            minanim::on_timer(hwnd);
+            minanim::on_timer(hwnd, wp.0);
             LRESULT(0)
         }
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
@@ -461,6 +461,7 @@ fn main() {
 
         let engine = gfx::Engine::new().unwrap_or_else(|e| fatal(&format!("Graphics setup failed.\n\n{e}")));
         minanim::prepare(&engine);
+        minanim::set_enabled(config::Config::load().0.magic_lamp);
         ENGINE.with(|e| *e.borrow_mut() = Some(engine));
         let (cfg, _) = config::Config::load(); // creates the settings file on first run
         if cfg.hide_taskbar {

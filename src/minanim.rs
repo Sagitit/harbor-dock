@@ -12,6 +12,7 @@ use crate::gfx::{Engine, Gfx, ms, v2, v3};
 use crate::snapshot;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
@@ -29,6 +30,7 @@ const DURATION_MS: u32 = 480;
 /// Share of the effect spent bending before the slide starts.
 const BEND: f32 = 0.35;
 const TIMER_DONE: usize = 1;
+const TIMER_HIDE: usize = 2;
 /// Keyframes per strip path (the compositor draws straight lines between them).
 const STEPS: usize = 24;
 
@@ -49,42 +51,99 @@ struct Lamp {
     gfx: Gfx,
     /// Last run (window, minimizing?, when): Windows asks twice per minimize.
     last: Option<(isize, bool, Instant)>,
+    /// A minimized window the effect is pouring back out: it's restored when the effect ends.
+    pending: Option<HWND>,
 }
 
 thread_local! {
     static LAMP: RefCell<Option<Lamp>> = const { RefCell::new(None) };
 }
 
-/// `target` is about to minimize into (or restore out of) the dock icon at `icon`.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Turns the effect on or off (the "magic_lamp" setting). Off: Windows' own shrink into the icon.
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// `target` is about to minimize into the dock icon at `icon` (Windows is asking where to).
+/// Restores that Windows starts itself (Alt+Tab etc.) keep Windows' own zoom out of the icon:
+/// the window is already on screen by then, so the effect can't stand in for it.
 pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     unsafe {
         // Windows switches the window's state just before asking: a window that is already
-        // marked minimized is on its way down; one that isn't is coming back up.
-        let minimizing = IsIconic(target).as_bool();
-        let Some(win) = (if minimizing { restored_rect(target) } else { frame_bounds(target) }) else { return };
+        // marked minimized is on its way down.
+        if !IsIconic(target).as_bool() {
+            return;
+        }
+        let Some(win) = restored_rect(target) else { return };
         let recent = LAMP.with(|l| {
-            l.borrow().as_ref().and_then(|l| l.last).is_some_and(|(h, m, t)| h == target.0 as isize && m == minimizing && t.elapsed().as_millis() < 400)
+            l.borrow().as_ref().and_then(|l| l.last).is_some_and(|(h, m, t)| h == target.0 as isize && m && t.elapsed().as_millis() < 400)
         });
         if recent {
             return;
         }
-        if minimizing {
-            // It's still showing where it was: grab that part of the screen right now.
-            snapshot::capture_screen_area(target, win);
+        // It's still showing where it was: grab that part of the screen right now.
+        snapshot::capture_screen_area(target, win);
+        let Some(snap) = snapshot::get(target) else { return };
+        start(engine, target, &snap, win, icon, true);
+    }
+}
+
+/// Brings a minimized window back from the dock: the effect pours it out of its icon first,
+/// and the real window takes over the moment the effect ends. Returns false (and does
+/// nothing) when there's no effect to play, so the caller restores it the plain way.
+pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT) -> bool {
+    if !ENABLED.load(Ordering::Relaxed) || !unsafe { IsIconic(target) }.as_bool() {
+        return false;
+    }
+    let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get(target)) else { return false };
+    start(engine, target, &snap, win, icon, false)
+}
+
+fn start(engine: &Rc<Engine>, target: HWND, snap: &snapshot::Snap, win: RECT, icon: RECT, minimizing: bool) -> bool {
+    let finish = LAMP.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.is_none() {
+            *l = Lamp::new(engine);
         }
-        let Some(snap) = snapshot::get(target) else {
-            return;
-        };
-        LAMP.with(|l| {
-            let mut l = l.borrow_mut();
-            if l.is_none() {
-                *l = Lamp::new(engine);
-            }
-            if let Some(lamp) = l.as_mut() {
-                lamp.last = Some((target.0 as isize, minimizing, Instant::now()));
-                let _ = lamp.run(&snap, win, icon, minimizing);
-            }
-        });
+        let lamp = l.as_mut()?;
+        // A restore still waiting from an effect that got cut short: do it now.
+        let earlier = lamp.pending.take();
+        lamp.last = Some((target.0 as isize, minimizing, Instant::now()));
+        let ok = lamp.run(snap, win, icon, minimizing).is_ok();
+        if ok && !minimizing {
+            lamp.pending = Some(target);
+        }
+        Some((earlier, ok))
+    });
+    let (earlier, ok) = finish.unwrap_or((None, false));
+    if let Some(w) = earlier {
+        restore_now(w);
+    }
+    ok
+}
+
+/// Restores a window straight into place, without Windows' own zoom animation (the effect
+/// has just shown it coming out of the icon).
+fn restore_now(hwnd: HWND) {
+    unsafe {
+        let mut ai = ANIMATIONINFO { cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32, iMinAnimate: 0 };
+        let got = SystemParametersInfoW(SPI_GETANIMATION, ai.cbSize, Some(&mut ai as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok();
+        let was = ai.iMinAnimate;
+        if got && was != 0 {
+            // Only for this one restore: not saved, and put back straight after.
+            ai.iMinAnimate = 0;
+            let _ = SystemParametersInfoW(SPI_SETANIMATION, ai.cbSize, Some(&mut ai as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        }
+        crate::apps::activate(hwnd);
+        if got && was != 0 {
+            ai.iMinAnimate = was;
+            let _ = SystemParametersInfoW(SPI_SETANIMATION, ai.cbSize, Some(&mut ai as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        }
     }
 }
 
@@ -98,10 +157,23 @@ pub fn prepare(engine: &Rc<Engine>) {
     });
 }
 
-/// TIMER_DONE on the effect window: put it away.
-pub fn on_timer(hwnd: HWND) {
+/// Timers on the effect window: when the effect ends, the real window takes over (for a
+/// restore), then a moment later, once it has drawn, the effect is put away.
+pub fn on_timer(hwnd: HWND, id: usize) {
     unsafe {
-        let _ = KillTimer(hwnd, TIMER_DONE);
+        let _ = KillTimer(hwnd, id);
+    }
+    if id == TIMER_DONE {
+        let pending = LAMP.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.as_mut().and_then(|lamp| lamp.pending.take())));
+        if let Some(w) = pending {
+            restore_now(w);
+        }
+        unsafe {
+            SetTimer(hwnd, TIMER_HIDE, 60, None);
+        }
+        return;
+    }
+    unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     LAMP.with(|l| {
@@ -135,7 +207,7 @@ impl Lamp {
             let no_round = DWMWCP_DONOTROUND;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as *const _, 4);
             let gfx = Gfx::new(engine, hwnd).ok()?;
-            Some(Lamp { hwnd, gfx, last: None })
+            Some(Lamp { hwnd, gfx, last: None, pending: None })
         }
     }
 

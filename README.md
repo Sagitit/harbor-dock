@@ -11,6 +11,9 @@ engine (the same GPU animation layer WinUI is built on).
 - **Window previews:** rest the mouse on an open app and a live picture of each of its windows
   pops up above it. Click a picture to switch to that window, or its × to close it. Turn off in
   the right-click menu ("Show window previews").
+- **Magic-lamp minimize:** a minimizing window bends into a funnel and pours into its dock icon;
+  click the icon and it pours back out. Turn off in the right-click menu ("Magic-lamp minimize
+  effect") to get Windows' own shrink into the icon.
 - **Middle-click:** opens a new window of that app.
 - **Drag** an icon left or right to reorder. Drag an open app (right of the divider) into the
   pinned section to keep it in the dock. Drag a pinned icon up and off the dock (it fades)
