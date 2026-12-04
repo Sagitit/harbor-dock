@@ -438,7 +438,7 @@ fn analyze(px: &[u8], w: u32, h: u32) -> Option<IconInfo> {
     let coverage = solid as f32 / (bw * bh) as f32;
     let aspect = bw as f32 / bh as f32;
     let avg = [(sum[0] / wsum) as f32, (sum[1] / wsum) as f32, (sum[2] / wsum) as f32];
-    let full_bleed = coverage >= 0.86 && (0.85..=1.18).contains(&aspect);
+    let squareish = coverage >= 0.86 && (0.85..=1.18).contains(&aspect);
 
     // Is the icon a solid "badge" (a circle, rounded square…) with one colour all round its
     // outline, like Discord's or Steam's? Then that colour can become the tile, as the
@@ -492,7 +492,13 @@ fn analyze(px: &[u8], w: u32, h: u32) -> Option<IconInfo> {
     let (t1, b1) = fit(&all);
     let near: Vec<&(f32, [f32; 3])> = outline.iter().filter(|o| off(o, t1, b1) < 0.2).collect();
     let (top, bottom) = fit(if near.len() > 16 { &near } else { &all });
-    let on_fit = outline.iter().filter(|o| off(o, top, bottom) < 0.1).count() as f32 / outline.len().max(1) as f32;    // How completely the icon fills the ellipse that fits its visible area (1.0 for a disc
+    let on_fit = outline.iter().filter(|o| off(o, top, bottom) < 0.1).count() as f32 / outline.len().max(1) as f32;
+    // A solid square only fills the tile if it has a plain background round its edge (Zen,
+    // Claude). A square-ish picture such as the File Explorer folder is shown whole instead,
+    // or it would look zoomed in and cut off.
+    let full_bleed = squareish && on_fit >= 0.85;
+
+    // How completely the icon fills the ellipse that fits its visible area (1.0 for a disc
     // or rounded square; lower for gears, stars and other shapes with notches).
     let (cx, cy, rx, ry) = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0, bw as f32 / 2.0, bh as f32 / 2.0);
     let (mut inside, mut filled) = (0usize, 0usize);
