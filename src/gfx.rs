@@ -159,6 +159,8 @@ impl Gfx {
                 let format = text_format(w!("Segoe UI Variable Text"), 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?;
                 let ellipsis = self.engine.dwrite.CreateEllipsisTrimmingSign(&format)?;
                 format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &ellipsis)?;
+                // Titles sit centred along the top of each window's picture.
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 let glyph_format = text_format(w!("Segoe Fluent Icons"), 10.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?;
                 glyph_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 let text = brush(1.0, 1.0, 1.0, 1.0)?;
@@ -171,12 +173,14 @@ impl Gfx {
                         // SubtleFillColorSecondary, ControlCornerRadius-ish.
                         ctx.FillRoundedRectangle(&rr(l, top, r, b, 6.0 * s), &brush(1.0, 1.0, 1.0, 0.0605)?);
                     }
-                    let title_right = if hovered { t.close[0] - 4.0 * s } else { r - 8.0 * s };
+                    // Same gap on both sides (room for the × on the right), so the title stays
+                    // centred and doesn't shift when the × appears.
+                    let side = r - t.close[0] + 4.0 * s;
                     let wide: Vec<u16> = t.title.encode_utf16().collect();
                     ctx.DrawText(
                         &wide,
                         &format,
-                        &D2D_RECT_F { left: ox + l + 10.0 * s, top: oy + t.close[1], right: ox + title_right, bottom: oy + t.close[3] },
+                        &D2D_RECT_F { left: ox + l + side, top: oy + t.close[1], right: ox + r - side, bottom: oy + t.close[3] },
                         if hovered { &text } else { &secondary },
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
