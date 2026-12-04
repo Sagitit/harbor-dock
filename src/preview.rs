@@ -1,44 +1,82 @@
 //! Window previews: hover an open app on the dock and a card pops up above it with a live
 //! picture of each of its windows. Click a picture to switch to that window, or its × to close it.
 //!
+//! Look and motion follow WinUI 3 flyouts: an acrylic (frosted, blurred) panel with a hairline
+//! border and 8 px corners that scales up and fades in. Moving to another app makes the panel
+//! glide and resize to its new spot while the contents cross-fade.
+//!
 //! The pictures are DWM thumbnails: Windows itself draws the live window image into our popup
-//! (the same thing the taskbar does), so it costs us nothing per frame.
+//! (the same thing the taskbar does). They can't ride on our animations, so they fade in once
+//! the panel has settled.
 
-use crate::gfx::{CardTile, Gfx, v2, v3};
+use crate::gfx::{CardTile, Gfx, ms, v2, v3};
+use std::time::Instant;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
+/// Popup timers.
+const TIMER_FADE: usize = 1;
+const TIMER_HIDE: usize = 2;
+const TIMER_REGION: usize = 3;
+
+/// Motion (ms), close to WinUI's: flyouts open in ~250 ms with a strong ease-out.
+const OPEN_MS: u32 = 240;
+const CLOSE_MS: u32 = 120;
+const GLIDE_MS: u32 = 260;
+const FADE_MS: u32 = 140;
+
 struct Tile {
     hwnd: HWND,
     title: String,
-    /// The whole tile (title row + picture), in popup pixels: [left, top, right, bottom].
+    /// The whole tile (title row + picture), in panel pixels: [left, top, right, bottom].
     rect: [f32; 4],
     /// The × button.
     close: [f32; 4],
+    /// Where the live picture goes, in panel pixels.
+    picture: [f32; 4],
     thumb: Option<isize>,
+}
+
+/// One set of contents (titles, highlight, icons). Two of them take turns so that switching
+/// apps can cross-fade.
+struct Layer {
+    root: ContainerVisual,
+    text: SpriteVisual,
+    surface: CompositionDrawingSurface,
 }
 
 pub struct Preview {
     pub hwnd: HWND,
     gfx: Gfx,
-    card: SpriteVisual,
-    surface: CompositionDrawingSurface,
-    icons: ContainerVisual,
+    panel: ContainerVisual,
+    layers: [Layer; 2],
+    current: usize,
     tiles: Vec<Tile>,
     scale: f32,
-    size: (f32, f32),
-    /// Which dock item the popup belongs to (None = hidden).
+    /// Panel position (x within the popup) and size.
+    panel_x: f32,
+    panel_size: (f32, f32),
+    /// The popup window spans the display's width; only the panel takes the mouse.
+    win_x: i32,
+    win_w: i32,
+    /// Which dock item the popup belongs to (None = hidden or closing).
     pub key: Option<String>,
     /// The windows it shows, to notice when they change.
     pub windows: Vec<HWND>,
     hover: Option<usize>,
     hover_close: bool,
     tracking: bool,
+    /// Pictures fade in from this moment (after a delay while the panel moves).
+    fade_from: Option<Instant>,
+    fade_delay_ms: u32,
+    ease: CubicBezierEasingFunction,
+    glide: ImplicitAnimationCollection,
 }
 
 impl Preview {
@@ -60,32 +98,104 @@ impl Preview {
                 None,
             )
             .ok()?;
+            let on = BOOL(1);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as *const _, 4);
             let no_round = DWMWCP_DONOTROUND;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as *const _, 4);
             let gfx = Gfx::new(&dock_gfx.engine(), hwnd).ok()?;
-            let c = &gfx.compositor;
-            let surface = gfx.new_surface(10.0, 10.0).ok()?;
-            let card = c.CreateSpriteVisual().ok()?;
-            let brush = c.CreateSurfaceBrushWithSurface(&surface).ok()?;
-            let _ = card.SetBrush(&brush);
-            let icons = c.CreateContainerVisual().ok()?;
-            let kids = gfx.root.Children().ok()?;
-            kids.InsertAtTop(&card).ok()?;
-            kids.InsertAtTop(&icons).ok()?;
+            let c = gfx.compositor.clone();
+            let build = || -> Result<(ContainerVisual, [Layer; 2], CubicBezierEasingFunction, ImplicitAnimationCollection)> {
+                // WinUI's "decelerate" curve: quick start, long soft landing.
+                let ease = c.CreateCubicBezierEasingFunction(v2(0.1, 0.9), v2(0.2, 1.0))?;
+                let glide = c.CreateImplicitAnimationCollection()?;
+                let fin = HSTRING::from("this.FinalValue");
+                let off = c.CreateVector3KeyFrameAnimation()?;
+                off.InsertExpressionKeyFrameWithEasingFunction(1.0, &fin, &ease)?;
+                off.SetDuration(ms(GLIDE_MS))?;
+                off.SetTarget(&HSTRING::from("Offset"))?;
+                glide.Insert(&HSTRING::from("Offset"), &off)?;
+                let size = c.CreateVector2KeyFrameAnimation()?;
+                size.InsertExpressionKeyFrameWithEasingFunction(1.0, &fin, &ease)?;
+                size.SetDuration(ms(GLIDE_MS))?;
+                size.SetTarget(&HSTRING::from("Size"))?;
+                glide.Insert(&HSTRING::from("Size"), &size)?;
+
+                // The panel: acrylic = blurred backdrop + tint, rounded, with a hairline border.
+                let panel = c.CreateContainerVisual()?;
+                panel.SetOpacity(0.0)?;
+                let r = 8.0 * dock_gfx_scale();
+                let rr = v2(r, r);
+                let clip = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, 10.0, 10.0, rr, rr, rr, rr)?;
+                for (prop, expr) in [("Right", "p.Size.X"), ("Bottom", "p.Size.Y")] {
+                    let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+                    ex.SetReferenceParameter(&HSTRING::from("p"), &panel)?;
+                    clip.StartAnimation(&HSTRING::from(prop), &ex)?;
+                }
+                panel.SetClip(&clip)?;
+                if let Ok(backdrop) = c.CreateHostBackdropBrush() {
+                    let blur = c.CreateSpriteVisual()?;
+                    blur.SetBrush(&backdrop)?;
+                    blur.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+                    panel.Children()?.InsertAtTop(&blur)?;
+                }
+                // Dark acrylic tint, like WinUI's flyout background in dark mode.
+                let tint = c.CreateSpriteVisual()?;
+                tint.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 0x9E, R: 0x2C, G: 0x2C, B: 0x2E })?)?;
+                tint.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+                panel.Children()?.InsertAtTop(&tint)?;
+                let mut layers = Vec::new();
+                for _ in 0..2 {
+                    let root = c.CreateContainerVisual()?;
+                    root.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+                    root.SetOpacity(0.0)?;
+                    let surface = gfx.new_surface(10.0, 10.0)?;
+                    let text = c.CreateSpriteVisual()?;
+                    text.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
+                    root.Children()?.InsertAtTop(&text)?;
+                    panel.Children()?.InsertAtTop(&root)?;
+                    layers.push(Layer { root, text, surface });
+                }
+                // Hairline border on top of everything.
+                let thick = 1.0f32;
+                let geo = c.CreateRoundedRectangleGeometry()?;
+                geo.SetCornerRadius(v2(r - 0.5, r - 0.5))?;
+                geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
+                let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("p.Size - Vector2({thick}, {thick})")))?;
+                ex.SetReferenceParameter(&HSTRING::from("p"), &panel)?;
+                geo.StartAnimation(&HSTRING::from("Size"), &ex)?;
+                let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+                shape.SetStrokeBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 0x2A, R: 255, G: 255, B: 255 })?)?;
+                shape.SetStrokeThickness(thick)?;
+                let sv = c.CreateShapeVisual()?;
+                sv.Shapes()?.Append(&shape)?;
+                sv.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+                panel.Children()?.InsertAtTop(&sv)?;
+                gfx.root.Children()?.InsertAtTop(&panel)?;
+                let mut it = layers.into_iter();
+                Ok((panel, [it.next().unwrap(), it.next().unwrap()], ease, glide))
+            };
+            let (panel, layers, ease, glide) = build().ok()?;
             Some(Preview {
                 hwnd,
                 gfx,
-                card,
-                surface,
-                icons,
+                panel,
+                layers,
+                current: 0,
                 tiles: Vec::new(),
                 scale: 1.0,
-                size: (0.0, 0.0),
+                panel_x: 0.0,
+                panel_size: (0.0, 0.0),
+                win_x: 0,
+                win_w: 0,
                 key: None,
                 windows: Vec::new(),
                 hover: None,
                 hover_close: false,
                 tracking: false,
+                fade_from: None,
+                fade_delay_ms: 0,
+                ease,
+                glide,
             })
         }
     }
@@ -95,97 +205,236 @@ impl Preview {
     }
 
     /// Shows the popup for one app's windows, centred above `anchor_x` with its bottom at
-    /// `bottom` (screen pixels), kept inside `screen`. `icon` is used for minimized windows,
-    /// which have no live picture.
+    /// `bottom` (screen pixels), kept inside `screen`. If it's already open for another app,
+    /// it glides over. `icon` stands in for minimized windows, which have no live picture.
     pub fn show(&mut self, key: &str, windows: &[HWND], icon: Option<CompositionBrush>, anchor_x: f32, bottom: f32, screen: RECT, scale: f32) {
+        let was_open = self.visible();
         self.clear_thumbs();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_HIDE);
+        }
         let s = scale;
         self.scale = s;
         let n = windows.len().max(1) as f32;
-        // Sizes at 100% scaling; shrunk if the card wouldn't fit across the screen.
-        let (pad, gap, title_h, inner) = (8.0 * s, 6.0 * s, 26.0 * s, 8.0 * s);
-        let mut box_w = 210.0 * s;
+        // Sizes at 100% scaling; shrunk if the panel wouldn't fit across the screen.
+        let (pad, gap, title_h, inner) = (8.0 * s, 4.0 * s, 32.0 * s, 8.0 * s);
+        let mut box_w = 216.0 * s;
         let room = (screen.right - screen.left) as f32 - 24.0 * s;
         let needed = |bw: f32| n * (bw + inner * 2.0) + (n - 1.0) * gap + pad * 2.0;
         if needed(box_w) > room {
             box_w = ((room - pad * 2.0 - (n - 1.0) * gap) / n - inner * 2.0).max(60.0 * s);
         }
-        let box_h = (box_w * 0.62).round();
+        let box_h = (box_w * 0.6).round();
         let tile_w = box_w + inner * 2.0;
         let tile_h = title_h + box_h + inner;
         let w = needed(box_w).min(room.max(tile_w + pad * 2.0)).ceil();
         let h = (tile_h + pad * 2.0).ceil();
 
-        let _ = self.icons.Children().map(|k| k.RemoveAll());
+        // The popup spans the display's width so the panel can glide along it.
+        let (win_x, win_w) = (screen.left, screen.right - screen.left);
+        let win_y = (bottom - h).round() as i32;
+        let x = (anchor_x - w / 2.0).clamp(screen.left as f32 + 8.0 * s, (screen.right as f32 - w - 8.0 * s).max(screen.left as f32)) - win_x as f32;
+        let x = x.round();
+
         let c = self.gfx.compositor.clone();
+        let old = self.current;
+        let new = if was_open { 1 - old } else { old };
+        let layer = &self.layers[new];
+        let _ = layer.root.Children().map(|k| {
+            let _ = k.RemoveAll();
+            let _ = k.InsertAtTop(&layer.text);
+        });
+        let _ = layer.text.SetSize(v2(w, h));
         for (i, &hwnd) in windows.iter().enumerate() {
             let left = pad + i as f32 * (tile_w + gap);
             let rect = [left, pad, left + tile_w, pad + tile_h];
-            let cs = 18.0 * s;
-            let close = [rect[2] - inner - cs, pad + (title_h - cs) / 2.0, rect[2] - inner, pad + (title_h + cs) / 2.0];
+            let cs = 28.0 * s;
+            let close = [rect[2] - 4.0 * s - cs, pad + 4.0 * s, rect[2] - 4.0 * s, pad + 4.0 * s + cs];
             let picture = [left + inner, pad + title_h, left + inner + box_w, pad + title_h + box_h];
-            let minimized = unsafe { IsIconic(hwnd).as_bool() };
-            let mut thumb = None;
-            if !minimized {
-                if let Ok(id) = unsafe { DwmRegisterThumbnail(self.hwnd, hwnd) } {
-                    let src = unsafe { DwmQueryThumbnailSourceSize(id) }.unwrap_or(SIZE { cx: 16, cy: 10 });
-                    let (sw, sh) = (src.cx.max(1) as f32, src.cy.max(1) as f32);
-                    let k = (box_w / sw).min(box_h / sh).min(1.0);
-                    let (dw, dh) = (sw * k, sh * k);
-                    let x = picture[0] + (box_w - dw) / 2.0;
-                    let y = picture[1] + (box_h - dh) / 2.0;
-                    let props = DWM_THUMBNAIL_PROPERTIES {
-                        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
-                        rcDestination: RECT { left: x.round() as i32, top: y.round() as i32, right: (x + dw).round() as i32, bottom: (y + dh).round() as i32 },
-                        opacity: 255,
-                        fVisible: TRUE,
-                        fSourceClientAreaOnly: FALSE,
-                        ..Default::default()
-                    };
-                    let _ = unsafe { DwmUpdateThumbnailProperties(id, &props) };
-                    thumb = Some(id);
+            let snap = if unsafe { IsIconic(hwnd).as_bool() } { crate::snapshot::get(hwnd) } else { None };
+            if let Some(snap) = snap {
+                // Minimized: Windows has no live picture, so show how it looked last.
+                if let (Ok(surface), Ok(sprite)) = (self.gfx.image_surface(&snap.pixels, snap.w, snap.h), c.CreateSpriteVisual()) {
+                    let (sw, sh) = (snap.w as f32, snap.h as f32);
+                    let k = (box_w / sw).min(box_h / sh);
+                    let (dw, dh) = ((sw * k).round(), (sh * k).round());
+                    if let Ok(brush) = c.CreateSurfaceBrushWithSurface(&surface) {
+                        let _ = brush.SetStretch(CompositionStretch::Fill);
+                        let _ = sprite.SetBrush(&brush);
+                    }
+                    let _ = sprite.SetSize(v2(dw, dh));
+                    let _ = sprite.SetOffset(v3((picture[0] + (box_w - dw) / 2.0).round(), (picture[1] + (box_h - dh) / 2.0).round(), 0.0));
+                    let _ = layer.root.Children().map(|k| k.InsertAtTop(&sprite));
                 }
-            }
-            if thumb.is_none() {
-                // Minimized: show the app's icon instead of a picture.
+            } else if unsafe { IsIconic(hwnd).as_bool() } {
+                // Minimized and never seen: show the app's icon instead of a picture.
                 if let (Some(brush), Ok(sprite)) = (icon.as_ref(), c.CreateSpriteVisual()) {
-                    let sz = (box_h * 0.5).min(64.0 * s);
+                    let sz = (box_h * 0.45).min(64.0 * s);
                     let _ = sprite.SetBrush(brush);
                     let _ = sprite.SetSize(v2(sz, sz));
                     let _ = sprite.SetOffset(v3(picture[0] + (box_w - sz) / 2.0, picture[1] + (box_h - sz) / 2.0, 0.0));
-                    let _ = sprite.SetOpacity(0.85);
-                    let _ = self.icons.Children().map(|k| k.InsertAtTop(&sprite));
+                    let _ = layer.root.Children().map(|k| k.InsertAtTop(&sprite));
                 }
             }
-            self.tiles.push(Tile { hwnd, title: window_title(hwnd), rect, close, thumb });
+            self.tiles.push(Tile { hwnd, title: window_title(hwnd), rect, close, picture, thumb: None });
         }
 
-        self.size = (w, h);
         self.hover = None;
         self.hover_close = false;
         self.key = Some(key.to_string());
         self.windows = windows.to_vec();
-        let _ = self.card.SetSize(v2(w, h));
+        let old_x = self.panel_x;
+        let old_w = self.panel_size.0;
+        self.panel_x = x;
+        self.panel_size = (w, h);
+        self.current = new;
         self.redraw();
-        let x = (anchor_x - w / 2.0).clamp(screen.left as f32 + 8.0 * s, (screen.right as f32 - w - 8.0 * s).max(screen.left as f32));
-        let y = bottom - h;
+
         unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x.round() as i32, y.round() as i32, w as i32, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, win_x, win_y, win_w, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        self.win_x = win_x;
+        self.win_w = win_w;
+
+        if was_open {
+            // Glide from the old spot to the new one; the contents cross-fade.
+            let _ = self.panel.SetImplicitAnimations(&self.glide);
+            let _ = self.panel.SetOffset(v3(x, 0.0, 0.0));
+            let _ = self.panel.SetSize(v2(w, h));
+            self.fade(&self.layers[old].root.clone(), 1.0, 0.0, FADE_MS / 2, 0);
+            self.fade(&self.layers[new].root.clone(), 0.0, 1.0, FADE_MS, GLIDE_MS / 3);
+            // Mouse area: both spots while moving, then just the new one.
+            let l = old_x.min(x);
+            let r = (old_x + old_w).max(x + w);
+            self.set_region(l, r);
+            unsafe {
+                SetTimer(self.hwnd, TIMER_REGION, GLIDE_MS + 20, None);
+            }
+            self.start_pictures(GLIDE_MS * 2 / 3);
+        } else {
+            // Open: appear in place, growing from just below the icon and fading in.
+            let _ = self.panel.SetImplicitAnimations(None::<&ImplicitAnimationCollection>);
+            let _ = self.panel.SetOffset(v3(x, 0.0, 0.0));
+            let _ = self.panel.SetSize(v2(w, h));
+            let _ = self.panel.SetCenterPoint(v3(w / 2.0, h, 0.0));
+            let _ = self.layers[1 - new].root.SetOpacity(0.0);
+            let _ = self.layers[new].root.SetOpacity(1.0);
+            self.fade(&self.panel.clone(), 0.0, 1.0, OPEN_MS * 2 / 3, 0);
+            self.scale_anim(0.92, 1.0, OPEN_MS);
+            self.set_region(x, x + w);
+            self.start_pictures(OPEN_MS / 3);
         }
     }
 
+    /// Closes the popup with a quick fade.
     pub fn hide(&mut self) {
         if self.key.take().is_none() {
             return;
         }
         self.clear_thumbs();
         self.windows.clear();
+        self.hover = None;
+        self.fade(&self.panel.clone(), 1.0, 0.0, CLOSE_MS, 0);
+        self.scale_anim(1.0, 0.96, CLOSE_MS);
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = KillTimer(self.hwnd, TIMER_REGION);
+            SetTimer(self.hwnd, TIMER_HIDE, CLOSE_MS + 10, None);
+        }
+    }
+
+    /// Popup timers (sent to the popup window).
+    pub fn on_timer(&mut self, id: usize) {
+        match id {
+            TIMER_FADE => self.step_pictures(),
+            TIMER_HIDE => unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_HIDE);
+                if self.key.is_none() {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            },
+            TIMER_REGION => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_REGION);
+                }
+                if self.visible() {
+                    self.set_region(self.panel_x, self.panel_x + self.panel_size.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ live pictures
+
+    /// Registers the live pictures (invisible) and fades them in after `delay_ms`.
+    fn start_pictures(&mut self, delay_ms: u32) {
+        for t in &mut self.tiles {
+            if unsafe { IsIconic(t.hwnd).as_bool() } {
+                continue;
+            }
+            if let Ok(id) = unsafe { DwmRegisterThumbnail(self.hwnd, t.hwnd) } {
+                t.thumb = Some(id);
+            }
+        }
+        self.fade_from = Some(Instant::now());
+        self.fade_delay_ms = delay_ms;
+        self.place_pictures(0);
+        unsafe {
+            SetTimer(self.hwnd, TIMER_FADE, 15, None);
+        }
+    }
+
+    fn step_pictures(&mut self) {
+        let Some(t0) = self.fade_from else {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_FADE);
+            }
+            return;
+        };
+        let t = t0.elapsed().as_millis() as f32 - self.fade_delay_ms as f32;
+        let k = (t / FADE_MS as f32).clamp(0.0, 1.0);
+        // Ease out.
+        let k = 1.0 - (1.0 - k).powi(3);
+        self.place_pictures((k * 255.0).round() as u8);
+        if k >= 1.0 {
+            self.fade_from = None;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_FADE);
+            }
+        }
+    }
+
+    fn place_pictures(&self, opacity: u8) {
+        let (px, s) = (self.panel_x, self.scale);
+        for t in &self.tiles {
+            let Some(id) = t.thumb else { continue };
+            let [l, top, r, b] = t.picture;
+            let (bw, bh) = (r - l, b - top);
+            let src = unsafe { DwmQueryThumbnailSourceSize(id) }.unwrap_or(SIZE { cx: 16, cy: 10 });
+            let (sw, sh) = (src.cx.max(1) as f32, src.cy.max(1) as f32);
+            let k = (bw / sw).min(bh / sh).min(1.0);
+            let (dw, dh) = (sw * k, sh * k);
+            let x = px + l + (bw - dw) / 2.0;
+            // Slide up a few pixels as it fades in.
+            let rise = (1.0 - opacity as f32 / 255.0) * 6.0 * s;
+            let y = top + (bh - dh) / 2.0 + rise;
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: RECT { left: x.round() as i32, top: y.round() as i32, right: (x + dw).round() as i32, bottom: (y + dh).round() as i32 },
+                opacity,
+                fVisible: if opacity > 0 { TRUE } else { FALSE },
+                fSourceClientAreaOnly: FALSE,
+                ..Default::default()
+            };
+            let _ = unsafe { DwmUpdateThumbnailProperties(id, &props) };
         }
     }
 
     fn clear_thumbs(&mut self) {
+        self.fade_from = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_FADE);
+        }
         for t in self.tiles.drain(..) {
             if let Some(id) = t.thumb {
                 let _ = unsafe { DwmUnregisterThumbnail(id) };
@@ -193,10 +442,57 @@ impl Preview {
         }
     }
 
+    // ------------------------------------------------------------ drawing & motion
+
     fn redraw(&self) {
         let tiles: Vec<CardTile> = self.tiles.iter().map(|t| CardTile { rect: t.rect, close: t.close, title: t.title.clone() }).collect();
-        let _ = self.gfx.draw_preview_card(&self.surface, self.size.0, self.size.1, self.scale, &tiles, self.hover, self.hover_close);
+        let layer = &self.layers[self.current];
+        let _ = self.gfx.draw_preview_card(&layer.surface, self.panel_size.0, self.panel_size.1, self.scale, &tiles, self.hover, self.hover_close);
     }
+
+    fn fade(&self, v: &ContainerVisual, from: f32, to: f32, duration: u32, delay: u32) {
+        let c = &self.gfx.compositor;
+        let run = || -> Result<()> {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrame(0.0, from)?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &self.ease)?;
+            a.SetDuration(ms(duration.max(1)))?;
+            if delay > 0 {
+                a.SetDelayTime(ms(delay))?;
+                a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+            }
+            v.StartAnimation(&HSTRING::from("Opacity"), &a)?;
+            Ok(())
+        };
+        if run().is_err() {
+            let _ = v.SetOpacity(to);
+        }
+    }
+
+    fn scale_anim(&self, from: f32, to: f32, duration: u32) {
+        let c = &self.gfx.compositor;
+        let run = || -> Result<()> {
+            let a = c.CreateVector3KeyFrameAnimation()?;
+            a.InsertKeyFrame(0.0, v3(from, from, 1.0))?;
+            a.InsertKeyFrameWithEasingFunction(1.0, v3(to, to, 1.0), &self.ease)?;
+            a.SetDuration(ms(duration))?;
+            self.panel.StartAnimation(&HSTRING::from("Scale"), &a)?;
+            Ok(())
+        };
+        if run().is_err() {
+            let _ = self.panel.SetScale(v3(to, to, 1.0));
+        }
+    }
+
+    /// Only the panel (from `left` to `right`, popup pixels) takes the mouse.
+    fn set_region(&self, left: f32, right: f32) {
+        unsafe {
+            let rgn = CreateRectRgn(left.floor() as i32, 0, right.ceil() as i32, self.panel_size.1.ceil() as i32);
+            SetWindowRgn(self.hwnd, rgn, true);
+        }
+    }
+
+    // ------------------------------------------------------------ mouse
 
     /// Mouse moved inside the popup (popup pixels).
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
@@ -212,6 +508,7 @@ impl Preview {
                 let _ = TrackMouseEvent(&mut tme);
             }
         }
+        let x = x - self.panel_x;
         let inside = |r: &[f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
         let hover = self.tiles.iter().position(|t| inside(&t.rect));
         let close = hover.is_some_and(|i| inside(&self.tiles[i].close));
@@ -233,6 +530,7 @@ impl Preview {
 
     /// What a click at (x, y) means.
     pub fn click(&self, x: f32, y: f32) -> PreviewClick {
+        let x = x - self.panel_x;
         let inside = |r: &[f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
         match self.tiles.iter().find(|t| inside(&t.rect)) {
             Some(t) if inside(&t.close) => PreviewClick::Close(t.hwnd),
@@ -241,7 +539,7 @@ impl Preview {
         }
     }
 
-    /// Is the mouse pointer over the popup right now?
+    /// Is the mouse pointer over the panel right now?
     pub fn under_mouse(&self) -> bool {
         if !self.visible() {
             return false;
@@ -249,7 +547,11 @@ impl Preview {
         unsafe {
             let mut p = POINT::default();
             let mut r = RECT::default();
-            GetCursorPos(&mut p).is_ok() && GetWindowRect(self.hwnd, &mut r).is_ok() && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+            if GetCursorPos(&mut p).is_err() || GetWindowRect(self.hwnd, &mut r).is_err() {
+                return false;
+            }
+            let l = r.left + self.panel_x as i32;
+            p.x >= l && p.x < l + self.panel_size.0 as i32 && p.y >= r.top && p.y < r.bottom
         }
     }
 }
@@ -273,4 +575,10 @@ fn window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
     String::from_utf16_lossy(&buf[..n])
+}
+
+/// Corner radius is set once when the popup is made; use the main display's scaling.
+fn dock_gfx_scale() -> f32 {
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    unsafe { GetDpiForSystem() as f32 / 96.0 }
 }

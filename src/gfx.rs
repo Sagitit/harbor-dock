@@ -130,9 +130,9 @@ impl Gfx {
         self.engine.clone()
     }
 
-    /// Draws the window-preview card: a dark rounded panel, a highlight behind the hovered
-    /// window, each window's title, and a × on the hovered one. The live pictures are laid
-    /// on top by Windows (DWM thumbnails).
+    /// Draws the contents of the window-preview panel (the acrylic panel itself is made of
+    /// composition visuals): a highlight behind the hovered window, each window's title, and a
+    /// WinUI-style close button on the hovered one. The live pictures are laid on top by Windows.
     pub fn draw_preview_card(&self, surface: &CompositionDrawingSurface, w: f32, h: f32, s: f32, tiles: &[CardTile], hover: Option<usize>, hover_close: bool) -> Result<()> {
         unsafe {
             surface.Resize(SizeInt32 { Width: w.ceil() as i32, Height: h.ceil() as i32 })?;
@@ -149,51 +149,53 @@ impl Gfx {
                     radiusX: rad,
                     radiusY: rad,
                 };
-                let panel = rr(0.5, 0.5, w - 0.5, h - 0.5, 14.0 * s);
-                ctx.FillRoundedRectangle(&panel, &brush(0.11, 0.11, 0.12, 0.94)?);
-                ctx.DrawRoundedRectangle(&panel, &brush(1.0, 1.0, 1.0, 0.14)?, 1.0, None);
-
-                let format = self.engine.dwrite.CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    12.0 * s,
-                    w!("en-us"),
-                )?;
-                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                let text_format = |family: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat> {
+                    let f = self.engine.dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+                    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    Ok(f)
+                };
+                // WinUI type ramp: "Caption"/"Body" in Segoe UI Variable.
+                let format = text_format(w!("Segoe UI Variable Text"), 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?;
                 let ellipsis = self.engine.dwrite.CreateEllipsisTrimmingSign(&format)?;
                 format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &ellipsis)?;
-                let text = brush(1.0, 1.0, 1.0, 0.92)?;
+                let glyph_format = text_format(w!("Segoe Fluent Icons"), 10.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?;
+                glyph_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                let text = brush(1.0, 1.0, 1.0, 1.0)?;
+                let secondary = brush(1.0, 1.0, 1.0, 0.786)?;
 
                 for (i, t) in tiles.iter().enumerate() {
                     let [l, top, r, b] = t.rect;
                     let hovered = hover == Some(i);
                     if hovered {
-                        ctx.FillRoundedRectangle(&rr(l, top, r, b, 10.0 * s), &brush(1.0, 1.0, 1.0, 0.10)?);
+                        // SubtleFillColorSecondary, ControlCornerRadius-ish.
+                        ctx.FillRoundedRectangle(&rr(l, top, r, b, 6.0 * s), &brush(1.0, 1.0, 1.0, 0.0605)?);
                     }
                     let title_right = if hovered { t.close[0] - 4.0 * s } else { r - 8.0 * s };
                     let wide: Vec<u16> = t.title.encode_utf16().collect();
                     ctx.DrawText(
                         &wide,
                         &format,
-                        &D2D_RECT_F { left: ox + l + 8.0 * s, top: oy + t.close[1], right: ox + title_right, bottom: oy + t.close[3] },
-                        &text,
+                        &D2D_RECT_F { left: ox + l + 10.0 * s, top: oy + t.close[1], right: ox + title_right, bottom: oy + t.close[3] },
+                        if hovered { &text } else { &secondary },
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                     if hovered {
                         let [cl, ct, cr, cb] = t.close;
-                        let (cx, cy, rad) = (ox + (cl + cr) / 2.0, oy + (ct + cb) / 2.0, (cr - cl) / 2.0);
-                        let disc = if hover_close { brush(0.90, 0.24, 0.22, 1.0)? } else { brush(1.0, 1.0, 1.0, 0.16)? };
-                        ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rad, radiusY: rad }, &disc);
-                        let k = rad * 0.42;
-                        let x = brush(1.0, 1.0, 1.0, 0.95)?;
-                        let lw = 1.4 * s;
-                        ctx.DrawLine(D2D_POINT_2F { x: cx - k, y: cy - k }, D2D_POINT_2F { x: cx + k, y: cy + k }, &x, lw, None);
-                        ctx.DrawLine(D2D_POINT_2F { x: cx - k, y: cy + k }, D2D_POINT_2F { x: cx + k, y: cy - k }, &x, lw, None);
+                        if hover_close {
+                            // Windows 11 caption close button red.
+                            ctx.FillRoundedRectangle(&rr(cl, ct, cr, cb, 4.0 * s), &brush(0.769, 0.169, 0.110, 1.0)?);
+                        }
+                        let glyph: Vec<u16> = "\u{E8BB}".encode_utf16().collect();
+                        ctx.DrawText(
+                            &glyph,
+                            &glyph_format,
+                            &D2D_RECT_F { left: ox + cl, top: oy + ct, right: ox + cr, bottom: oy + cb },
+                            if hover_close { &text } else { &secondary },
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
                     }
                 }
                 Ok(())
@@ -201,6 +203,30 @@ impl Gfx {
             interop.EndDraw()?;
             result
         }
+    }
+
+    /// A plain picture (premultiplied BGRA pixels), e.g. a saved snapshot of a window.
+    pub fn image_surface(&self, pixels: &[u8], w: u32, h: u32) -> Result<CompositionDrawingSurface> {
+        let surface = self.new_surface(w as f32, h as f32)?;
+        unsafe {
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut off = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: ManuallyDrop::new(None),
+            };
+            if let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const _), w * 4, &props) {
+                let (x, y) = (off.x as f32, off.y as f32);
+                ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + w as f32, bottom: y + h as f32 }), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            }
+            interop.EndDraw()?;
+        }
+        Ok(surface)
     }
 
     pub fn new_surface(&self, w: f32, h: f32) -> Result<CompositionDrawingSurface> {

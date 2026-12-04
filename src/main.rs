@@ -15,6 +15,7 @@ mod config;
 mod dock;
 mod gfx;
 mod preview;
+mod snapshot;
 mod taskbar;
 
 use dock::*;
@@ -155,6 +156,7 @@ extern "system" fn preview_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_preview_dock(hwnd, |d| d.on_preview_click(x, y))
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER => with_preview_dock(hwnd, |d| d.on_preview_window_timer(wp.0)),
         _ => false,
     };
     if handled {
@@ -179,6 +181,12 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     taskbar::apply(config::Config::load().0.hide_taskbar);
                 }
                 TIMER_TASKBAR => taskbar::rehide(),
+                TIMER_SNAP => unsafe {
+                    let fg = GetForegroundWindow();
+                    if !IsIconic(fg).as_bool() {
+                        snapshot::capture(fg);
+                    }
+                },
                 TIMER_REBUILD => {
                     sync_docks();
                     for_each_dock(|d| d.rebuild());
@@ -302,6 +310,14 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
             }
             return;
         }
+        if event == EVENT_SYSTEM_MINIMIZESTART {
+            // Last chance to save how it looks (fails harmlessly if it's already gone).
+            snapshot::capture(hwnd);
+        }
+        if event == EVENT_SYSTEM_FOREGROUND {
+            // Once it has settled in front, save how it looks for minimized-window previews.
+            SetTimer(controller(), TIMER_SNAP, 700, None);
+        }
         if event != EVENT_OBJECT_DESTROY && event != EVENT_SYSTEM_FOREGROUND {
             if hwnd.is_invalid() || GetAncestor(hwnd, GA_ROOT) != hwnd {
                 return;
@@ -406,6 +422,7 @@ fn main() {
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),

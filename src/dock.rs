@@ -27,6 +27,8 @@ pub const TIMER_TASKBAR: usize = 7;
 pub const TIMER_PREVIEW: usize = 8;
 /// Dock timer: the mouse left the dock and the previews; close them unless it came back.
 pub const TIMER_PREVIEW_HIDE: usize = 9;
+/// Controller timer: take a snapshot of the window in front (for minimized-window previews).
+pub const TIMER_SNAP: usize = 10;
 
 /// Sent to the controller window: re-check which displays should have a dock.
 pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
@@ -492,6 +494,7 @@ impl Dock {
         }
         let mut wins = self.scanner.scan();
         self.app_windows = wins.iter().map(|w| w.hwnd).collect();
+        crate::snapshot::keep_only(&self.app_windows);
         if self.cfg.only_this_display_apps && self.cfg.display.trim().eq_ignore_ascii_case("all") {
             let me = self.hmon;
             wins.retain(|w| unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) } == me);
@@ -1237,6 +1240,12 @@ impl Dock {
         }
     }
 
+    pub fn on_preview_window_timer(&mut self, id: usize) {
+        if let Some(p) = self.preview.as_mut() {
+            p.on_timer(id);
+        }
+    }
+
     pub fn on_preview_mouse_leave(&mut self) {
         if let Some(p) = self.preview.as_mut() {
             p.on_mouse_leave();
@@ -1419,6 +1428,8 @@ impl Dock {
             if windows.len() > 1 {
                 apps::activate(*windows.last().unwrap());
             } else {
+                // Keep its last look for the previews while it's minimized.
+                crate::snapshot::capture(fg);
                 apps::minimize(fg);
             }
         } else {
