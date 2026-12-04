@@ -3,6 +3,7 @@
 use crate::apps::{self, APPS_FOLDER, Target, WinInfo, WindowScanner};
 use crate::config::{self, Config, PinnedApp, parse_color};
 use crate::gfx::{Gfx, IconShape, color, ms, v2, v3};
+use crate::preview::{Preview, PreviewClick};
 use std::collections::HashMap;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
@@ -22,6 +23,10 @@ pub const TIMER_AUTOHIDE: usize = 5;
 pub const TIMER_SMART: usize = 6;
 /// Controller timer: hide the Windows taskbar again after Windows showed it.
 pub const TIMER_TASKBAR: usize = 7;
+/// Dock timer: the mouse has rested on an open app long enough to show its window previews.
+pub const TIMER_PREVIEW: usize = 8;
+/// Dock timer: the mouse left the dock and the previews; close them unless it came back.
+pub const TIMER_PREVIEW_HIDE: usize = 9;
 
 /// Sent to the controller window: re-check which displays should have a dock.
 pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
@@ -153,6 +158,10 @@ pub struct Dock {
     app_windows: Vec<HWND>,
     /// The display this dock lives on.
     pub hmon: HMONITOR,
+    /// The window-preview popup (made the first time it's needed).
+    pub preview: Option<Preview>,
+    /// The app the mouse is resting on, waiting for its previews to appear.
+    preview_wait: Option<String>,
 }
 
 /// A left-button press on an icon. It becomes a drag once the mouse moves a few pixels.
@@ -207,6 +216,8 @@ impl Dock {
             tucked: false,
             app_windows: Vec::new(),
             hmon,
+            preview: None,
+            preview_wait: None,
         };
         config::write_help_file();
         dock.rebuild();
@@ -571,6 +582,7 @@ impl Dock {
         }
         self.update_fullscreen();
         self.update_smart_hide();
+        self.sync_preview();
     }
 
     fn running_spec(&mut self, key: String, w: &WinInfo) -> ItemSpec {
@@ -801,7 +813,8 @@ impl Dock {
 
     fn update_label(&mut self) {
         let Some(label) = self.label.clone() else { return };
-        let hovered = if self.hovering && self.cfg.show_labels { self.hit(self.mouse.0, self.mouse.1) } else { None };
+        // The previews show the app's windows with their titles, so the name label steps aside.
+        let hovered = if self.hovering && self.cfg.show_labels && !self.preview_visible() { self.hit(self.mouse.0, self.mouse.1) } else { None };
         let Some(i) = hovered else {
             let _ = label.SetOpacity(0.0);
             return;
@@ -875,7 +888,7 @@ impl Dock {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
         }
-        if !self.cfg.auto_hide || self.tucked || self.hovering || self.drag.is_some() {
+        if !self.cfg.auto_hide || self.tucked || self.hovering || self.drag.is_some() || self.preview_visible() {
             return;
         }
         if self.cfg.smart_hide && !self.window_in_the_way() {
@@ -1035,6 +1048,7 @@ impl Dock {
         self.mouse = (x, y);
         self.apply(Some(x));
         self.update_label();
+        self.update_preview();
     }
 
     /// The mouse counts as "on the dock" up to the top of the tallest magnified icon,
@@ -1052,6 +1066,11 @@ impl Dock {
         self.hovering = false;
         self.apply(None);
         self.update_label();
+        self.preview_wait = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_PREVIEW);
+        }
+        self.schedule_preview_hide();
         unsafe {
             SetTimer(self.hwnd, TIMER_REGION, self.cfg.animation_ms + 80, None);
         }
@@ -1067,9 +1086,184 @@ impl Dock {
         }
     }
 
+    // ---------------------------------------------------------------- window previews
+
+    fn preview_visible(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.visible())
+    }
+
+    /// The open app under the mouse, if any (index and key).
+    fn hovered_open_app(&self) -> Option<(usize, String)> {
+        if !self.hovering || self.drag.is_some() {
+            return None;
+        }
+        let i = self.hit(self.mouse.0, self.mouse.1)?;
+        let it = &self.items[i];
+        (!it.windows.is_empty()).then(|| (i, it.key.clone()))
+    }
+
+    /// Called as the mouse moves over the dock: after a short rest on an open app, show its
+    /// windows; once previews are up, moving to another open app switches straight away.
+    fn update_preview(&mut self) {
+        if !self.cfg.window_previews {
+            return;
+        }
+        match self.hovered_open_app() {
+            Some((i, key)) => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_PREVIEW_HIDE);
+                }
+                if self.preview_visible() {
+                    if self.preview.as_ref().and_then(|p| p.key.as_ref()) != Some(&key) {
+                        self.show_preview(i);
+                    }
+                } else if self.preview_wait.as_ref() != Some(&key) {
+                    self.preview_wait = Some(key);
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_PREVIEW, 450, None);
+                    }
+                }
+            }
+            None => {
+                self.preview_wait = None;
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_PREVIEW);
+                }
+                if self.preview_visible() {
+                    if self.hit(self.mouse.0, self.mouse.1).is_some() {
+                        // On an app with no windows: its previews make no sense.
+                        self.hide_preview();
+                        self.update_label();
+                    } else {
+                        // In a gap between icons: give the mouse a moment.
+                        self.schedule_preview_hide();
+                    }
+                }
+            }
+        }
+    }
+
+    /// TIMER_PREVIEW: the mouse rested on an app long enough.
+    pub fn on_preview_timer(&mut self) {
+        let wait = self.preview_wait.take();
+        if let Some((i, key)) = self.hovered_open_app() {
+            if wait.as_ref() == Some(&key) {
+                self.show_preview(i);
+            }
+        }
+    }
+
+    fn show_preview(&mut self, i: usize) {
+        if self.preview.is_none() {
+            self.preview = Preview::new(&self.gfx);
+        }
+        let m = self.metrics();
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
+            return;
+        }
+        let it = &self.items[i];
+        let anchor = wr.left as f32 + self.layout.centers.get(i).copied().unwrap_or(0.0);
+        // Just above the top of the magnified icons.
+        let bottom = wr.top as f32 + (m.win_h - m.pad - m.base * m.mag - 4.0 * m.s).max(0.0);
+        let icon = it.sprite.Brush().ok();
+        let (key, windows) = (it.key.clone(), it.windows.clone());
+        if let Some(p) = self.preview.as_mut() {
+            p.show(&key, &windows, icon, anchor, bottom, self.monitor, m.s);
+        }
+        self.update_label();
+    }
+
+    pub fn hide_preview(&mut self) {
+        self.preview_wait = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_PREVIEW);
+            let _ = KillTimer(self.hwnd, TIMER_PREVIEW_HIDE);
+        }
+        if let Some(p) = self.preview.as_mut() {
+            p.hide();
+        }
+    }
+
+    fn schedule_preview_hide(&self) {
+        if self.preview_visible() {
+            unsafe {
+                SetTimer(self.hwnd, TIMER_PREVIEW_HIDE, 350, None);
+            }
+        }
+    }
+
+    /// TIMER_PREVIEW_HIDE: close the previews unless the mouse is on them or back on that app.
+    pub fn on_preview_hide_timer(&mut self) {
+        if self.preview.as_ref().is_some_and(|p| p.under_mouse()) {
+            return;
+        }
+        let shown = self.preview.as_ref().and_then(|p| p.key.clone());
+        if shown.is_some() && self.hovered_open_app().map(|(_, k)| k) == shown {
+            return;
+        }
+        self.hide_preview();
+        self.update_label();
+        if !self.hovering {
+            self.schedule_tuck();
+        }
+    }
+
+    /// Windows opened or closed: keep the open previews up to date.
+    fn sync_preview(&mut self) {
+        let Some(key) = self.preview.as_ref().and_then(|p| p.key.clone()) else { return };
+        match self.items.iter().position(|it| it.key == key) {
+            Some(i) if !self.items[i].windows.is_empty() => {
+                if self.preview.as_ref().is_some_and(|p| p.windows != self.items[i].windows) {
+                    self.show_preview(i);
+                }
+            }
+            _ => {
+                self.hide_preview();
+                if !self.hovering {
+                    self.schedule_tuck();
+                }
+            }
+        }
+    }
+
+    /// Mouse events on the preview popup (popup pixels).
+    pub fn on_preview_mouse_move(&mut self, x: f32, y: f32) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_PREVIEW_HIDE);
+        }
+        if let Some(p) = self.preview.as_mut() {
+            p.on_mouse_move(x, y);
+        }
+    }
+
+    pub fn on_preview_mouse_leave(&mut self) {
+        if let Some(p) = self.preview.as_mut() {
+            p.on_mouse_leave();
+        }
+        self.schedule_preview_hide();
+    }
+
+    pub fn on_preview_click(&mut self, x: f32, y: f32) {
+        let Some(click) = self.preview.as_ref().map(|p| p.click(x, y)) else { return };
+        match click {
+            PreviewClick::Open(hwnd) => {
+                self.hide_preview();
+                apps::activate(hwnd);
+                if !self.hovering {
+                    self.schedule_tuck();
+                }
+            }
+            // The window list refreshes by itself once the window has closed.
+            PreviewClick::Close(hwnd) => apps::close(hwnd),
+            PreviewClick::Nothing => {}
+        }
+    }
+
     // ---------------------------------------------------------------- drag to reorder
 
     pub fn on_left_down(&mut self, x: f32, y: f32) {
+        self.hide_preview();
         if let Some(i) = self.hit(x, y) {
             self.drag = Some(Drag { item: i, start: (x, y), pos: (x, y), active: false, target: None, remove: false });
             unsafe {
@@ -1269,6 +1463,7 @@ impl Dock {
         const AUTOHIDE: usize = 14;
         const SMART: usize = 15;
         const HIDE_TASKBAR: usize = 16;
+        const PREVIEWS: usize = 17;
         const SHAPE_SQUIRCLE: usize = 30;
         const SHAPE_CIRCLE: usize = 31;
         const SHAPE_ORIGINAL: usize = 32;
@@ -1277,6 +1472,7 @@ impl Dock {
         const ONLY_HERE: usize = 22;
         const DISPLAY_N: usize = 100;
         let displays = list_displays();
+        self.hide_preview();
         self.on_mouse_leave();
         let cmd = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
@@ -1305,6 +1501,8 @@ impl Dock {
             let _ = AppendMenuW(menu, smart_flags, SMART, w!("    Only hide when a window is in the way"));
             let tb_flag = if self.cfg.hide_taskbar { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, MF_STRING | tb_flag, HIDE_TASKBAR, w!("Hide Windows taskbar"));
+            let pv_flag = if self.cfg.window_previews { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | pv_flag, PREVIEWS, w!("Show window previews"));
             if let Ok(sub) = CreatePopupMenu() {
                 let current = IconShape::from_setting(&self.cfg.icon_shape);
                 for (id, shape, text) in [
@@ -1394,6 +1592,10 @@ impl Dock {
                 self.cfg.hide_taskbar = !self.cfg.hide_taskbar;
                 self.cfg_text = self.cfg.save();
                 crate::taskbar::apply(self.cfg.hide_taskbar);
+            }
+            (PREVIEWS, _) => {
+                self.cfg.window_previews = !self.cfg.window_previews;
+                self.cfg_text = self.cfg.save();
             }
             (SHAPE_SQUIRCLE | SHAPE_CIRCLE | SHAPE_ORIGINAL, _) => {
                 self.cfg.icon_shape = match cmd {

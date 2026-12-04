@@ -8,6 +8,9 @@ engine (the same GPU animation layer WinUI is built on).
 - **Run:** double-click `dist\HarborDock.exe`. The dock appears at the bottom of your main screen.
 - **Click** an app: opens it, brings it to the front, or minimizes it if it's already in front.
   If it has several windows, clicking again cycles through them.
+- **Window previews:** rest the mouse on an open app and a live picture of each of its windows
+  pops up above it. Click a picture to switch to that window, or its × to close it. Turn off in
+  the right-click menu ("Show window previews").
 - **Middle-click:** opens a new window of that app.
 - **Drag** an icon left or right to reorder. Drag an open app (right of the divider) into the
   pinned section to keep it in the dock. Drag a pinned icon up and off the dock (it fades)

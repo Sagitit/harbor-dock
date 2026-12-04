@@ -53,6 +53,8 @@ pub struct Config {
     pub icon_background: String,
     /// Hide the Windows taskbar completely while Harbor Dock runs (it comes back when you quit).
     pub hide_taskbar: bool,
+    /// Rest the mouse on an open app to see a live preview of each of its windows.
+    pub window_previews: bool,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
@@ -96,6 +98,7 @@ impl Default for Config {
             icon_shape: "squircle".into(),
             icon_background: "auto".into(),
             hide_taskbar: false,
+            window_previews: true,
             display: "main".into(),
             only_this_display_apps: false,
             pinned: Vec::new(),
@@ -242,6 +245,9 @@ SETTINGS
   hide_taskbar       true/false: hide the Windows taskbar while the dock runs. It comes back
                      when you quit the dock or turn this off.
                      (Also in the right-click menu: "Hide Windows taskbar".)
+  window_previews    true/false (default true): rest the mouse on an open app to see a live
+                     picture of each of its windows. Click one to switch to it, or its x to
+                     close it. (Also in the right-click menu: "Show window previews".)
   display            Which screen(s) get a dock: "main", "all", or a display number such as "2"
                      (displays are numbered left to right). Easier: right-click the dock and use
                      "Show dock on".

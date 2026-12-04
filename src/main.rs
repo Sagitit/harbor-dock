@@ -14,6 +14,7 @@ mod apps;
 mod config;
 mod dock;
 mod gfx;
+mod preview;
 mod taskbar;
 
 use dock::*;
@@ -110,6 +111,8 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 TIMER_REFRESH => with_dock(hwnd, |d| d.refresh()),
                 TIMER_REGION => with_dock(hwnd, |d| d.on_region_timer()),
                 TIMER_AUTOHIDE => with_dock(hwnd, |d| d.tuck()),
+                TIMER_PREVIEW => with_dock(hwnd, |d| d.on_preview_timer()),
+                TIMER_PREVIEW_HIDE => with_dock(hwnd, |d| d.on_preview_hide_timer()),
                 _ => false,
             }
         }
@@ -120,6 +123,41 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         _ => false,
     };
     if handled && msg != WM_DPICHANGED {
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Runs  on the dock whose preview popup is hwnd.
+fn with_preview_dock(hwnd: HWND, f: impl FnOnce(&mut Dock)) -> bool {
+    DOCKS.with(|d| match d.try_borrow_mut() {
+        Ok(mut docks) => match docks.iter_mut().find(|d| d.preview.as_ref().is_some_and(|p| p.hwnd == hwnd)) {
+            Some(dock) => {
+                f(dock);
+                true
+            }
+            None => false,
+        },
+        Err(_) => false,
+    })
+}
+
+/// Messages for a window-preview popup.
+extern "system" fn preview_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = match msg {
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_point(lp);
+            with_preview_dock(hwnd, |d| d.on_preview_mouse_move(x, y))
+        }
+        WM_MOUSELEAVE => with_preview_dock(hwnd, |d| d.on_preview_mouse_leave()),
+        WM_LBUTTONUP => {
+            let (x, y) = lparam_point(lp);
+            with_preview_dock(hwnd, |d| d.on_preview_click(x, y))
+        }
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        _ => false,
+    };
+    if handled {
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -326,6 +364,13 @@ fn main() {
             lpfnWndProc: Some(controller_wndproc),
             hInstance: HINSTANCE(instance.0),
             lpszClassName: w!("HarborDockController"),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(preview_wndproc),
+            hInstance: HINSTANCE(instance.0),
+            lpszClassName: w!("HarborDockPreview"),
+            hCursor: cursor,
             ..Default::default()
         });
         // Hidden top-level window: receives display/setting broadcasts that message-only windows miss.

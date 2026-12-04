@@ -126,6 +126,83 @@ impl Gfx {
         Ok(coll)
     }
 
+    pub fn engine(&self) -> Rc<Engine> {
+        self.engine.clone()
+    }
+
+    /// Draws the window-preview card: a dark rounded panel, a highlight behind the hovered
+    /// window, each window's title, and a × on the hovered one. The live pictures are laid
+    /// on top by Windows (DWM thumbnails).
+    pub fn draw_preview_card(&self, surface: &CompositionDrawingSurface, w: f32, h: f32, s: f32, tiles: &[CardTile], hover: Option<usize>, hover_close: bool) -> Result<()> {
+        unsafe {
+            surface.Resize(SizeInt32 { Width: w.ceil() as i32, Height: h.ceil() as i32 })?;
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut off = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let result = (|| -> Result<()> {
+                let (ox, oy) = (off.x as f32, off.y as f32);
+                let brush = |r: f32, g: f32, b: f32, a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None);
+                let rr = |l: f32, t: f32, r: f32, b: f32, rad: f32| D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: ox + l, top: oy + t, right: ox + r, bottom: oy + b },
+                    radiusX: rad,
+                    radiusY: rad,
+                };
+                let panel = rr(0.5, 0.5, w - 0.5, h - 0.5, 14.0 * s);
+                ctx.FillRoundedRectangle(&panel, &brush(0.11, 0.11, 0.12, 0.94)?);
+                ctx.DrawRoundedRectangle(&panel, &brush(1.0, 1.0, 1.0, 0.14)?, 1.0, None);
+
+                let format = self.engine.dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    12.0 * s,
+                    w!("en-us"),
+                )?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                let ellipsis = self.engine.dwrite.CreateEllipsisTrimmingSign(&format)?;
+                format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &ellipsis)?;
+                let text = brush(1.0, 1.0, 1.0, 0.92)?;
+
+                for (i, t) in tiles.iter().enumerate() {
+                    let [l, top, r, b] = t.rect;
+                    let hovered = hover == Some(i);
+                    if hovered {
+                        ctx.FillRoundedRectangle(&rr(l, top, r, b, 10.0 * s), &brush(1.0, 1.0, 1.0, 0.10)?);
+                    }
+                    let title_right = if hovered { t.close[0] - 4.0 * s } else { r - 8.0 * s };
+                    let wide: Vec<u16> = t.title.encode_utf16().collect();
+                    ctx.DrawText(
+                        &wide,
+                        &format,
+                        &D2D_RECT_F { left: ox + l + 8.0 * s, top: oy + t.close[1], right: ox + title_right, bottom: oy + t.close[3] },
+                        &text,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    if hovered {
+                        let [cl, ct, cr, cb] = t.close;
+                        let (cx, cy, rad) = (ox + (cl + cr) / 2.0, oy + (ct + cb) / 2.0, (cr - cl) / 2.0);
+                        let disc = if hover_close { brush(0.90, 0.24, 0.22, 1.0)? } else { brush(1.0, 1.0, 1.0, 0.16)? };
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rad, radiusY: rad }, &disc);
+                        let k = rad * 0.42;
+                        let x = brush(1.0, 1.0, 1.0, 0.95)?;
+                        let lw = 1.4 * s;
+                        ctx.DrawLine(D2D_POINT_2F { x: cx - k, y: cy - k }, D2D_POINT_2F { x: cx + k, y: cy + k }, &x, lw, None);
+                        ctx.DrawLine(D2D_POINT_2F { x: cx - k, y: cy + k }, D2D_POINT_2F { x: cx + k, y: cy - k }, &x, lw, None);
+                    }
+                }
+                Ok(())
+            })();
+            interop.EndDraw()?;
+            result
+        }
+    }
+
     pub fn new_surface(&self, w: f32, h: f32) -> Result<CompositionDrawingSurface> {
         self.engine.device.CreateDrawingSurface(
             Size { Width: w.max(1.0), Height: h.max(1.0) },
@@ -344,6 +421,13 @@ impl Gfx {
             Ok((w, h))
         }
     }
+}
+
+/// One window in the preview card, in card pixels: [left, top, right, bottom].
+pub struct CardTile {
+    pub rect: [f32; 4],
+    pub close: [f32; 4],
+    pub title: String,
 }
 
 /// How icons are framed.
