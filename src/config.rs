@@ -44,6 +44,9 @@ pub struct Config {
     pub auto_hide: bool,
     /// How long the dock waits after the mouse leaves before hiding, in milliseconds.
     pub auto_hide_delay_ms: u32,
+    /// With auto_hide on: only hide when a window is in the dock's way (overlaps it).
+    /// When nothing covers the dock, it stays visible.
+    pub smart_hide: bool,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
@@ -83,6 +86,7 @@ impl Default for Config {
             hide_in_fullscreen: true,
             auto_hide: false,
             auto_hide_delay_ms: 400,
+            smart_hide: true,
             display: "main".into(),
             only_this_display_apps: false,
             pinned: Vec::new(),
@@ -215,6 +219,10 @@ SETTINGS
                      to the bottom edge of the screen to bring it back.
                      (Also in the right-click menu: "Auto-hide dock".)
   auto_hide_delay_ms How long to wait before hiding after the mouse leaves. 400 = default.
+  smart_hide         true/false (default true). With auto_hide on, only hide when a window is
+                     in the dock's way, e.g. a maximized app. When nothing covers the dock it
+                     stays visible. false = always hide when the mouse leaves.
+                     (Also in the right-click menu: "Only hide when a window is in the way".)
   display            Which screen(s) get a dock: "main", "all", or a display number such as "2"
                      (displays are numbered left to right). Easier: right-click the dock and use
                      "Show dock on".

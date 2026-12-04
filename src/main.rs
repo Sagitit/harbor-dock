@@ -34,6 +34,9 @@ use windows::core::*;
 const WM_APP_CONFIG_CHANGED: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+/// A smart-hide check is already scheduled (so window moves don't keep postponing it).
+static SMART_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 thread_local! {
     static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
     static ENGINE: RefCell<Option<Rc<gfx::Engine>>> = const { RefCell::new(None) };
@@ -137,6 +140,10 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     sync_docks();
                     for_each_dock(|d| d.rebuild());
                 }
+                TIMER_SMART => {
+                    SMART_PENDING.store(false, Ordering::Relaxed);
+                    for_each_dock(|d| d.update_smart_hide());
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -231,6 +238,17 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
         return;
     }
     unsafe {
+        if event == EVENT_OBJECT_LOCATIONCHANGE {
+            // A window moved or resized (also maximize/restore). Check smart hide at most
+            // every 100 ms, so it keeps up while a window is being dragged.
+            if hwnd.is_invalid() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+                return;
+            }
+            if !SMART_PENDING.swap(true, Ordering::Relaxed) {
+                SetTimer(controller(), TIMER_SMART, 100, None);
+            }
+            return;
+        }
         if event != EVENT_OBJECT_DESTROY && event != EVENT_SYSTEM_FOREGROUND {
             if hwnd.is_invalid() || GetAncestor(hwnd, GA_ROOT) != hwnd {
                 return;
@@ -324,6 +342,7 @@ fn main() {
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         ];
         for (lo, hi) in ranges {
             SetWinEventHook(lo, hi, None, Some(win_event), 0, 0, flags);

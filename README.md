@@ -18,6 +18,9 @@ engine (the same GPU animation layer WinUI is built on).
 - **Auto-hide:** when on, the dock slides off-screen once the mouse leaves it. Push the mouse to
   the bottom edge of the screen, under where the dock sits, to bring it back. Works best with
   the Windows taskbar also set to auto-hide.
+- **Smart hide** (on by default with auto-hide): the dock only hides when a window is in its way,
+  such as a maximized app. When nothing covers it, it stays visible. Turn it off in the
+  right-click menu ("Only hide when a window is in the way") to always hide.
 - **Several screens:** right-click the dock → **Show dock on** → Main display, All displays, or
   one specific display (numbered left to right). With a dock on every display, tick
   **Each dock shows only apps on its display** so each dock lists just the windows on that screen

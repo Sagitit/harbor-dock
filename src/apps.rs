@@ -261,6 +261,30 @@ fn is_app_window(hwnd: HWND, own_pid: u32) -> bool {
     }
 }
 
+/// The desktop or the taskbar (clicking these means "no app in front").
+pub fn is_desktop(hwnd: HWND) -> bool {
+    matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+/// Where a window really is on screen (without the invisible resize border), or None if
+/// it is minimized, hidden or cloaked (e.g. on another virtual desktop).
+pub fn visible_bounds(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+            return None;
+        }
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+            GetWindowRect(hwnd, &mut r).ok()?;
+        }
+        Some(r)
+    }
+}
+
 /// For a Store app window hosted by ApplicationFrameHost, find the real app's process.
 fn hosted_core_window_pid(frame: HWND, frame_pid: u32) -> Option<u32> {
     struct Ctx {

@@ -18,6 +18,8 @@ pub const TIMER_REGION: usize = 2;
 pub const TIMER_CONFIG: usize = 3;
 pub const TIMER_REBUILD: usize = 4;
 pub const TIMER_AUTOHIDE: usize = 5;
+/// Controller timer: windows moved or resized; docks re-check whether one is in their way.
+pub const TIMER_SMART: usize = 6;
 
 /// Sent to the controller window: re-check which displays should have a dock.
 pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
@@ -143,6 +145,8 @@ pub struct Dock {
     drag: Option<Drag>,
     /// Auto-hide: the dock has slid off-screen and only a thin strip at the edge listens for the mouse.
     tucked: bool,
+    /// App windows from the last scan, for smart hide's "is a window in the way?" check.
+    app_windows: Vec<HWND>,
     /// The display this dock lives on.
     pub hmon: HMONITOR,
 }
@@ -196,6 +200,7 @@ impl Dock {
             hidden: false,
             drag: None,
             tucked: false,
+            app_windows: Vec::new(),
             hmon,
         };
         config::write_help_file();
@@ -463,6 +468,7 @@ impl Dock {
             return;
         }
         let mut wins = self.scanner.scan();
+        self.app_windows = wins.iter().map(|w| w.hwnd).collect();
         if self.cfg.only_this_display_apps && self.cfg.display.trim().eq_ignore_ascii_case("all") {
             let me = self.hmon;
             wins.retain(|w| unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) } == me);
@@ -552,6 +558,7 @@ impl Dock {
             self.set_rest_region();
         }
         self.update_fullscreen();
+        self.update_smart_hide();
     }
 
     fn running_spec(&mut self, key: String, w: &WinInfo) -> ItemSpec {
@@ -859,6 +866,10 @@ impl Dock {
         if !self.cfg.auto_hide || self.tucked || self.hovering || self.drag.is_some() {
             return;
         }
+        if self.cfg.smart_hide && !self.window_in_the_way() {
+            // Smart hide: nothing covers the dock, so it stays.
+            return;
+        }
         let m = self.metrics();
         self.tucked = true;
         let _ = self.gfx.root.SetOffset(v3(0.0, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
@@ -878,6 +889,55 @@ impl Dock {
         self.tucked = false;
         let _ = self.gfx.root.SetOffset(v3(0.0, 0.0, 0.0));
         self.set_rest_region();
+    }
+
+    /// Does the app you're using have a window where the dock sits? Only the active app
+    /// counts (like Ubuntu's intellihide), so a maximized window left in the background
+    /// doesn't keep the dock hidden.
+    fn window_in_the_way(&self) -> bool {
+        let m = self.metrics();
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
+            return false;
+        }
+        // The dock's footprint on screen: the resting background plus the gap below it.
+        let dock = RECT {
+            left: wr.left + self.rest.left.round() as i32,
+            top: wr.top + (m.win_h - m.plate_h) as i32,
+            right: wr.left + self.rest.right.round() as i32,
+            bottom: wr.bottom,
+        };
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() || apps::is_desktop(fg) {
+            return false;
+        }
+        let pid_of = |h: HWND| {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            pid
+        };
+        let active_pid = pid_of(fg);
+        if active_pid == std::process::id() {
+            return false;
+        }
+        std::iter::once(fg)
+            .chain(self.app_windows.iter().copied().filter(|&h| h != fg && pid_of(h) == active_pid))
+            .filter_map(apps::visible_bounds)
+            .any(|r| r.left < dock.right && r.right > dock.left && r.top < dock.bottom && r.bottom > dock.top)
+    }
+
+    /// Smart hide: slide away when a window moves into the dock's spot, come back when it leaves.
+    pub fn update_smart_hide(&mut self) {
+        if !self.cfg.auto_hide || !self.cfg.smart_hide || self.hovering || self.drag.is_some() {
+            return;
+        }
+        if self.window_in_the_way() {
+            if !self.tucked {
+                self.tuck();
+            }
+        } else if self.tucked {
+            self.untuck();
+        }
     }
 
     fn schedule_tuck(&self) {
@@ -955,13 +1015,22 @@ impl Dock {
                 let _ = TrackMouseEvent(&mut tme);
             }
             self.set_hover_region();
-        } else if self.drag.is_none() && (x < self.layout.left || x > self.layout.right) {
+        } else if self.drag.is_none() && (x < self.layout.left || x > self.layout.right || y < self.hover_top()) {
+            // Moved off the side, or up past the top of the magnified icons.
             self.on_mouse_leave();
             return;
         }
         self.mouse = (x, y);
         self.apply(Some(x));
         self.update_label();
+    }
+
+    /// The mouse counts as "on the dock" up to the top of the tallest magnified icon,
+    /// plus a small allowance so a slight overshoot doesn't collapse it.
+    fn hover_top(&self) -> f32 {
+        let m = self.metrics();
+        let tallest = self.layout.scales.iter().cloned().fold(1.0f32, f32::max);
+        m.win_h - m.pad - m.base * tallest - 6.0 * m.s
     }
 
     pub fn on_mouse_leave(&mut self) {
@@ -1186,6 +1255,7 @@ impl Dock {
         const STARTUP: usize = 12;
         const QUIT: usize = 13;
         const AUTOHIDE: usize = 14;
+        const SMART: usize = 15;
         const DISPLAY_MAIN: usize = 20;
         const DISPLAY_ALL: usize = 21;
         const ONLY_HERE: usize = 22;
@@ -1214,6 +1284,9 @@ impl Dock {
             let startup_flag = if startup_enabled() { MF_CHECKED } else { MF_UNCHECKED };
             let hide_flag = if self.cfg.auto_hide { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, MF_STRING | hide_flag, AUTOHIDE, w!("Auto-hide dock"));
+            let smart_flags = (if self.cfg.smart_hide { MF_CHECKED } else { MF_UNCHECKED })
+                | if self.cfg.auto_hide { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let _ = AppendMenuW(menu, smart_flags, SMART, w!("    Only hide when a window is in the way"));
             let _ = AppendMenuW(menu, MF_STRING | startup_flag, STARTUP, w!("Start with Windows"));
             if let Ok(sub) = CreatePopupMenu() {
                 let setting = self.cfg.display.trim().to_lowercase();
@@ -1277,6 +1350,15 @@ impl Dock {
             (AUTOHIDE, _) => {
                 let on = !self.cfg.auto_hide;
                 self.set_auto_hide(on);
+            }
+            (SMART, _) => {
+                self.cfg.smart_hide = !self.cfg.smart_hide;
+                self.cfg_text = self.cfg.save();
+                if self.cfg.smart_hide {
+                    self.update_smart_hide();
+                } else if !self.hovering {
+                    self.schedule_tuck();
+                }
             }
             (QUIT, _) => unsafe { PostQuitMessage(0) },
             (DISPLAY_MAIN, _) => self.set_display("main".into()),
