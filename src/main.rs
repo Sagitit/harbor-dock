@@ -44,11 +44,12 @@ static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 /// The shell-hook message: Windows asks shell windows things such as where a window minimizes to.
 static SHELLHOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const HSHELL_GETMINRECT_ID: usize = 5;
-/// SHELLHOOKINFO: the window, and the rectangle its minimize animation heads for.
+/// SHELLHOOKINFO as Windows actually sends it for HSHELL_GETMINRECT: the window, then the
+/// rectangle its minimize animation heads for as four 16-bit numbers (a RECTS), not a RECT.
 #[repr(C)]
 struct ShellHookInfo {
     hwnd: HWND,
-    rc: RECT,
+    rc: [i16; 4],
 }
 
 thread_local! {
@@ -235,7 +236,8 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             });
             match rect {
                 Some(r) => {
-                    unsafe { (*info).rc = r };
+                    let s = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    unsafe { (*info).rc = [s(r.left), s(r.top), s(r.right), s(r.bottom)] };
                     LRESULT(1)
                 }
                 None => LRESULT(0),
