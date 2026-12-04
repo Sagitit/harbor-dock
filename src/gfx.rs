@@ -202,12 +202,20 @@ impl Gfx {
                 // else a soft tint of the icon's colour (light, or dark for very light icons).
                 let bg = match tile {
                     Some((r, g, b, a)) => [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0],
-                    None if info.full_bleed => [info.edge[0], info.edge[1], info.edge[2], 1.0],
-                    None if luminance(info.avg) > 0.72 => mix(info.avg, [0.17, 0.17, 0.18], 0.85),
-                    None => mix(info.avg, [0.95, 0.95, 0.96], 0.80),
+                    None if info.full_bleed || info.badge => [info.edge[0], info.edge[1], info.edge[2], 1.0],
+                    // Loose glyphs (gear, folder…): a solid tile that contrasts with the glyph,
+                    // tinted with its colour, so it looks as "filled" as the others.
+                    None if luminance(info.avg) > 0.45 => mix(info.avg, [0.13, 0.14, 0.16], 0.78),
+                    None => mix(info.avg, [0.97, 0.97, 0.98], 0.82),
                 };
                 let shade = |d: f32| D2D1_COLOR_F { r: (bg[0] + d).clamp(0.0, 1.0), g: (bg[1] + d).clamp(0.0, 1.0), b: (bg[2] + d).clamp(0.0, 1.0), a: bg[3] };
-                let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: shade(0.05) }, D2D1_GRADIENT_STOP { position: 1.0, color: shade(-0.05) }];
+                let stops = if info.badge && tile.is_none() {
+                    // Continue the badge's own top-to-bottom colours across the whole tile.
+                    let c = |v: [f32; 3]| D2D1_COLOR_F { r: v[0], g: v[1], b: v[2], a: 1.0 };
+                    [D2D1_GRADIENT_STOP { position: 0.0, color: c(info.badge_top) }, D2D1_GRADIENT_STOP { position: 1.0, color: c(info.badge_bottom) }]
+                } else {
+                    [D2D1_GRADIENT_STOP { position: 0.0, color: shade(0.05) }, D2D1_GRADIENT_STOP { position: 1.0, color: shade(-0.05) }]
+                };
                 let rt: &ID2D1RenderTarget = &ctx;
                 let stops = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
                 let fill = ctx.CreateLinearGradientBrush(
@@ -227,9 +235,10 @@ impl Gfx {
                 let bmp = ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const _), w * 4, &props)?;
                 let [bx0, by0, bx1, by1] = info.bbox;
                 let (bw, bh) = (bx1 - bx0, by1 - by0);
-                if info.full_bleed {
-                    // Fill the whole tile with the icon, trimmed to the tile's outline.
-                    let s = (ts / bw).max(ts / bh);
+                if info.full_bleed || info.badge {
+                    // Fill the whole tile with the icon, trimmed to the tile's outline. A badge is
+                    // fitted inside instead; its outline colour is the tile, so the edge vanishes.
+                    let s = if info.full_bleed { (ts / bw).max(ts / bh) } else { (ts / bw).min(ts / bh) * 1.02 };
                     let (dx, dy) = (l + (ts - bw * s) / 2.0 - bx0 * s, t + (ts - bh * s) / 2.0 - by0 * s);
                     let brush = ctx.CreateBitmapBrush(
                         &bmp,
@@ -243,7 +252,7 @@ impl Gfx {
                     ctx.FillGeometry(&geom, &brush, None::<&ID2D1Brush>);
                 } else {
                     // Centre the (trimmed) icon on the tile with some breathing room.
-                    let content = ts * if shape == IconShape::Circle { 0.62 } else { 0.68 };
+                    let content = ts * if shape == IconShape::Circle { 0.64 } else { 0.70 };
                     let s = (content / bw).min(content / bh);
                     let (dw, dh) = (bw * s, bh * s);
                     let (x, y) = (l + (ts - dw) / 2.0, t + (ts - dh) / 2.0);
@@ -364,6 +373,12 @@ struct IconInfo {
     bbox: [f32; 4],
     /// Already a solid square (fills its visible area), so it can be trimmed to the tile.
     full_bleed: bool,
+    /// A solid disc or rounded shape with one colour all round its outline: that colour
+    /// becomes the tile and the shape melts into it.
+    badge: bool,
+    /// A badge's outline colour at its top and bottom (for the tile's gradient).
+    badge_top: [f32; 3],
+    badge_bottom: [f32; 3],
     /// Average colour of the visible pixels, 0..1 RGB.
     avg: [f32; 3],
     /// Average colour along the edges of the visible area.
@@ -423,14 +438,91 @@ fn analyze(px: &[u8], w: u32, h: u32) -> Option<IconInfo> {
     let coverage = solid as f32 / (bw * bh) as f32;
     let aspect = bw as f32 / bh as f32;
     let avg = [(sum[0] / wsum) as f32, (sum[1] / wsum) as f32, (sum[2] / wsum) as f32];
-    let edge = if ecount > 0.0 {
+    let full_bleed = coverage >= 0.86 && (0.85..=1.18).contains(&aspect);
+
+    // Is the icon a solid "badge" (a circle, rounded square…) with one colour all round its
+    // outline, like Discord's or Steam's? Then that colour can become the tile, as the
+    // background layer of an Android adaptive icon.
+    let rgb = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        let al = px[i + 3].max(1) as f32;
+        [px[i + 2] as f32 / al, px[i + 1] as f32 / al, px[i] as f32 / al]
+    };
+    let inset = ((bw.min(bh) as f32) * 0.04).ceil().max(2.0) as usize;
+    // Outline samples: (height 0..1 within the icon, colour).
+    let mut outline: Vec<(f32, [f32; 3])> = Vec::new();
+    let yf = |y: usize| (y - y0) as f32 / (bh.max(2) - 1) as f32;
+    for y in y0..y1 {
+        if let (Some(l), Some(r)) = ((x0..x1).find(|&x| a(x, y) >= 200), (x0..x1).rev().find(|&x| a(x, y) >= 200)) {
+            if r >= l + inset * 2 {
+                outline.push((yf(y), rgb(l + inset, y)));
+                outline.push((yf(y), rgb(r - inset, y)));
+            }
+        }
+    }
+    for x in x0..x1 {
+        if let (Some(t), Some(b)) = ((y0..y1).find(|&y| a(x, y) >= 200), (y0..y1).rev().find(|&y| a(x, y) >= 200)) {
+            if b >= t + inset * 2 {
+                outline.push((yf(t + inset), rgb(x, t + inset)));
+                outline.push((yf(b - inset), rgb(x, b - inset)));
+            }
+        }
+    }
+    // Fit colour = top + (bottom - top) * height, so badges with a top-to-bottom gradient
+    // (like Steam's) still count as one colour, and the tile gets the same gradient.
+    // Fitted twice: the second time without samples far off the first fit, so a bit of logo
+    // touching the outline (Steam's arm) doesn't spoil it.
+    let fit = |pts: &[&(f32, [f32; 3])]| {
+        let n = pts.len().max(1) as f32;
+        let my = pts.iter().map(|o| o.0).sum::<f32>() / n;
+        let vy = pts.iter().map(|o| (o.0 - my).powi(2)).sum::<f32>().max(1e-6);
+        let (mut top, mut bottom) = ([0f32; 3], [0f32; 3]);
+        for k in 0..3 {
+            let mc = pts.iter().map(|o| o.1[k]).sum::<f32>() / n;
+            let slope = pts.iter().map(|o| (o.0 - my) * (o.1[k] - mc)).sum::<f32>() / vy;
+            top[k] = (mc - slope * my).clamp(0.0, 1.0);
+            bottom[k] = (mc + slope * (1.0 - my)).clamp(0.0, 1.0);
+        }
+        (top, bottom)
+    };
+    let off = |o: &(f32, [f32; 3]), top: [f32; 3], bottom: [f32; 3]| {
+        (0..3).map(|k| (o.1[k] - (top[k] + (bottom[k] - top[k]) * o.0)).powi(2)).sum::<f32>().sqrt()
+    };
+    let all: Vec<&(f32, [f32; 3])> = outline.iter().collect();
+    let (t1, b1) = fit(&all);
+    let near: Vec<&(f32, [f32; 3])> = outline.iter().filter(|o| off(o, t1, b1) < 0.2).collect();
+    let (top, bottom) = fit(if near.len() > 16 { &near } else { &all });
+    let on_fit = outline.iter().filter(|o| off(o, top, bottom) < 0.1).count() as f32 / outline.len().max(1) as f32;    // How completely the icon fills the ellipse that fits its visible area (1.0 for a disc
+    // or rounded square; lower for gears, stars and other shapes with notches).
+    let (cx, cy, rx, ry) = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0, bw as f32 / 2.0, bh as f32 / 2.0);
+    let (mut inside, mut filled) = (0usize, 0usize);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (dx, dy) = ((x as f32 + 0.5 - cx) / rx, (y as f32 + 0.5 - cy) / ry);
+            if dx * dx + dy * dy <= 0.92 * 0.92 {
+                inside += 1;
+                if a(x, y) >= 200 {
+                    filled += 1;
+                }
+            }
+        }
+    }
+    let ellipse_fill = filled as f32 / inside.max(1) as f32;
+    let badge = !full_bleed && outline.len() > 16 && ellipse_fill >= 0.985 && on_fit >= 0.85 && (0.8..=1.25).contains(&aspect);
+
+    let edge = if badge {
+        [(top[0] + bottom[0]) / 2.0, (top[1] + bottom[1]) / 2.0, (top[2] + bottom[2]) / 2.0]
+    } else if ecount > 0.0 {
         [(esum[0] / ecount) as f32, (esum[1] / ecount) as f32, (esum[2] / ecount) as f32]
     } else {
         avg
     };
     Some(IconInfo {
         bbox: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
-        full_bleed: coverage >= 0.86 && (0.85..=1.18).contains(&aspect),
+        full_bleed,
+        badge,
+        badge_top: top,
+        badge_bottom: bottom,
         avg,
         edge,
     })
