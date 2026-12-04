@@ -41,6 +41,15 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 static SMART_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Broadcast when Explorer (and so the taskbar) restarts.
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The shell-hook message: Windows asks shell windows things such as where a window minimizes to.
+static SHELLHOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const HSHELL_GETMINRECT_ID: usize = 5;
+/// SHELLHOOKINFO: the window, and the rectangle its minimize animation heads for.
+#[repr(C)]
+struct ShellHookInfo {
+    hwnd: HWND,
+    rc: RECT,
+}
 
 thread_local! {
     static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
@@ -211,6 +220,27 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetTimer(hwnd, TIMER_REBUILD, 400, None);
             DefWindowProcW(hwnd, msg, wp, lp)
         },
+        _ if msg != 0 && msg == SHELLHOOK.load(Ordering::Relaxed) && (wp.0 & 0x7FFF) == HSHELL_GETMINRECT_ID => {
+            // A window is minimizing or restoring: point the animation at its app's dock icon.
+            let info = lp.0 as *mut ShellHookInfo;
+            if info.is_null() {
+                return LRESULT(0);
+            }
+            let target = unsafe { (*info).hwnd };
+            let mut rect = None;
+            DOCKS.with(|d| {
+                if let Ok(docks) = d.try_borrow() {
+                    rect = docks.iter().find_map(|dock| dock.icon_rect_for(target));
+                }
+            });
+            match rect {
+                Some(r) => {
+                    unsafe { (*info).rc = r };
+                    LRESULT(1)
+                }
+                None => LRESULT(0),
+            }
+        }
         _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => unsafe {
             // Explorer restarted and brought a fresh taskbar: hide it again once it's settled.
             SetTimer(hwnd, TIMER_TASKBAR, 500, None);
@@ -416,6 +446,9 @@ fn main() {
             taskbar::ensure_visible();
         }
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        // Become a shell-hook window so Windows asks us where minimized windows go.
+        SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
+        let _ = RegisterShellHookWindow(ctl);
         sync_docks();
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;

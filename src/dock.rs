@@ -1089,6 +1089,24 @@ impl Dock {
         }
     }
 
+    /// Where on screen the icon of the app that owns `hwnd` sits, so minimizing that window
+    /// shrinks it into its own icon (like macOS), and restoring grows it back out of it.
+    pub fn icon_rect_for(&self, hwnd: HWND) -> Option<RECT> {
+        let i = self.items.iter().position(|it| it.windows.contains(&hwnd))?;
+        let m = self.metrics();
+        let mut wr = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut wr) }.ok()?;
+        let c = wr.left as f32 + *self.rest.centers.get(i)?;
+        let bottom = wr.top as f32 + m.win_h - m.pad;
+        let half = m.base / 2.0;
+        Some(RECT {
+            left: (c - half).round() as i32,
+            top: (bottom - m.base).round() as i32,
+            right: (c + half).round() as i32,
+            bottom: bottom.round() as i32,
+        })
+    }
+
     // ---------------------------------------------------------------- window previews
 
     fn preview_visible(&self) -> bool {
