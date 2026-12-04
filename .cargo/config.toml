@@ -1,0 +1,3 @@
+[build]
+# Short build folder path (long paths break some build steps on Windows).
+target-dir = "C:/Users/Faisal/.harbor-dock-build"

@@ -1,0 +1,340 @@
+//! Harbor Dock: a lightweight macOS/GNOME-style dock for Windows.
+//!
+//! Design for efficiency: the dock does nothing until something happens. Window changes arrive
+//! as system events, config changes as file-system notifications, and all animation runs on
+//! the system compositor's own thread (the same engine WinUI uses), so idle CPU stays at zero.
+//!
+//! Structure: one hidden "controller" window receives system-wide notifications (settings file
+//! changed, displays changed, apps opened/closed) and fans them out to the dock windows, one per
+//! display the user chose. All docks share a single graphics engine.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod apps;
+mod config;
+mod dock;
+mod gfx;
+
+use dock::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+const WM_APP_CONFIG_CHANGED: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+thread_local! {
+    static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
+    static ENGINE: RefCell<Option<Rc<gfx::Engine>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the dock that owns `hwnd`. Returns false if re-entered (e.g. while a menu is open).
+fn with_dock(hwnd: HWND, f: impl FnOnce(&mut Dock)) -> bool {
+    DOCKS.with(|d| match d.try_borrow_mut() {
+        Ok(mut docks) => match docks.iter_mut().find(|d| d.hwnd == hwnd) {
+            Some(dock) => {
+                f(dock);
+                true
+            }
+            None => false,
+        },
+        Err(_) => false,
+    })
+}
+
+fn for_each_dock(mut f: impl FnMut(&mut Dock)) {
+    DOCKS.with(|d| {
+        if let Ok(mut docks) = d.try_borrow_mut() {
+            docks.iter_mut().for_each(&mut f);
+        }
+    });
+}
+
+fn controller() -> HWND {
+    HWND(CONTROLLER_HWND.load(Ordering::Relaxed) as *mut _)
+}
+
+fn lparam_point(lp: LPARAM) -> (f32, f32) {
+    let x = (lp.0 & 0xFFFF) as u16 as i16 as f32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+    (x, y)
+}
+
+/// Messages for a dock window: mouse input and that dock's own timers.
+extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = match msg {
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_point(lp);
+            with_dock(hwnd, |d| d.on_mouse_move(x, y))
+        }
+        WM_MOUSELEAVE => with_dock(hwnd, |d| d.on_mouse_leave()),
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_point(lp);
+            with_dock(hwnd, |d| d.on_left_down(x, y))
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = lparam_point(lp);
+            with_dock(hwnd, |d| d.on_left_up(x, y))
+        }
+        WM_CAPTURECHANGED => with_dock(hwnd, |d| d.cancel_drag()),
+        WM_MBUTTONUP | WM_RBUTTONUP => {
+            let (x, y) = lparam_point(lp);
+            with_dock(hwnd, |d| d.on_click(x, y, msg))
+        }
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER => {
+            let id = wp.0;
+            if id != TIMER_REGION {
+                unsafe {
+                    let _ = KillTimer(hwnd, id);
+                }
+            }
+            match id {
+                TIMER_REFRESH => with_dock(hwnd, |d| d.refresh()),
+                TIMER_REGION => with_dock(hwnd, |d| d.on_region_timer()),
+                TIMER_AUTOHIDE => with_dock(hwnd, |d| d.tuck()),
+                _ => false,
+            }
+        }
+        WM_DPICHANGED => unsafe {
+            SetTimer(controller(), TIMER_REBUILD, 400, None);
+            false
+        },
+        _ => false,
+    };
+    if handled && msg != WM_DPICHANGED {
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Messages for the hidden controller window: things that concern every dock.
+extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            let id = wp.0;
+            unsafe {
+                let _ = KillTimer(hwnd, id);
+            }
+            match id {
+                TIMER_REFRESH => for_each_dock(|d| d.refresh()),
+                TIMER_CONFIG => {
+                    for_each_dock(|d| d.reload_config());
+                    sync_docks();
+                }
+                TIMER_REBUILD => {
+                    sync_docks();
+                    for_each_dock(|d| d.rebuild());
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_CONFIG_CHANGED => unsafe {
+            SetTimer(hwnd, TIMER_CONFIG, 250, None);
+            LRESULT(0)
+        },
+        WM_APP_SYNC_DOCKS => {
+            sync_docks();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => unsafe {
+            SetTimer(hwnd, TIMER_REBUILD, 400, None);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        },
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Makes sure there is exactly one dock on each display the settings ask for.
+fn sync_docks() {
+    let (cfg, _) = config::Config::load();
+    let displays = list_displays();
+    let wanted: Vec<HMONITOR> = wanted_displays(&cfg, &displays);
+    let Some(engine) = ENGINE.with(|e| e.borrow().clone()) else { return };
+    DOCKS.with(|d| {
+        let Ok(mut docks) = d.try_borrow_mut() else {
+            // Busy (menu open): try again in a moment.
+            unsafe {
+                let _ = PostMessageW(controller(), WM_APP_SYNC_DOCKS, WPARAM(0), LPARAM(0));
+            }
+            return;
+        };
+        docks.retain(|dock| {
+            let keep = wanted.contains(&dock.hmon);
+            if !keep {
+                unsafe {
+                    let _ = DestroyWindow(dock.hwnd);
+                }
+            }
+            keep
+        });
+        for mon in wanted {
+            if docks.iter().any(|d| d.hmon == mon) {
+                continue;
+            }
+            if let Some(dock) = create_dock(&engine, mon) {
+                docks.push(dock);
+            }
+        }
+    });
+}
+
+fn create_dock(engine: &Rc<gfx::Engine>, mon: HMONITOR) -> Option<Dock> {
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            w!("HarborDockWindow"),
+            w!("Harbor Dock"),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            None,
+            None,
+            HINSTANCE(instance.0),
+            None,
+        )
+        .ok()?;
+        // Let the compositor blur what's behind the dock (acrylic / frosted glass).
+        let on = BOOL(1);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as *const _, 4);
+        let no_round = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as *const _, 4);
+        let Ok(gfx) = gfx::Gfx::new(engine, hwnd) else {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        };
+        let dock = Dock::new(hwnd, gfx, mon);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Some(dock)
+    }
+}
+
+/// System notifications about windows opening, closing, hiding, gaining focus...
+/// We only schedule a (debounced) refresh here: no work happens per event.
+unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    unsafe {
+        if event != EVENT_OBJECT_DESTROY && event != EVENT_SYSTEM_FOREGROUND {
+            if hwnd.is_invalid() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+                return;
+            }
+        }
+        let c = controller();
+        if !c.is_invalid() {
+            SetTimer(c, TIMER_REFRESH, 120, None);
+        }
+    }
+}
+
+/// Watches the settings folder so edits to config.json apply instantly.
+fn watch_config(hwnd_raw: isize) {
+    std::thread::spawn(move || unsafe {
+        let dir = config::config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let Ok(handle) = FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME) else {
+            return;
+        };
+        loop {
+            if WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0 {
+                break;
+            }
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_CONFIG_CHANGED, WPARAM(0), LPARAM(0));
+            if FindNextChangeNotification(handle).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+fn fatal(msg: &str) -> ! {
+    unsafe {
+        MessageBoxW(HWND::default(), &HSTRING::from(msg), w!("Harbor Dock"), MB_ICONERROR);
+    }
+    std::process::exit(1);
+}
+
+fn main() {
+    unsafe {
+        // One copy of the app at a time.
+        let _mutex = CreateMutexW(None, true, w!("HarborDock.SingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(dock_wndproc),
+            hInstance: HINSTANCE(instance.0),
+            lpszClassName: w!("HarborDockWindow"),
+            hCursor: cursor,
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(controller_wndproc),
+            hInstance: HINSTANCE(instance.0),
+            lpszClassName: w!("HarborDockController"),
+            ..Default::default()
+        });
+        // Hidden top-level window: receives display/setting broadcasts that message-only windows miss.
+        let ctl = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("HarborDockController"),
+            w!("Harbor Dock Controller"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            HINSTANCE(instance.0),
+            None,
+        )
+        .unwrap_or_else(|e| fatal(&format!("Could not start Harbor Dock.\n\n{e}")));
+        CONTROLLER_HWND.store(ctl.0 as isize, Ordering::Relaxed);
+
+        let engine = gfx::Engine::new().unwrap_or_else(|e| fatal(&format!("Graphics setup failed.\n\n{e}")));
+        ENGINE.with(|e| *e.borrow_mut() = Some(engine));
+        config::Config::load(); // creates the settings file on first run
+        sync_docks();
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        for (lo, hi) in ranges {
+            SetWinEventHook(lo, hi, None, Some(win_event), 0, 0, flags);
+        }
+        watch_config(ctl.0 as isize);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        DOCKS.with(|d| d.borrow_mut().clear());
+    }
+}

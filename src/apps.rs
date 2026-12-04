@@ -1,0 +1,459 @@
+//! Everything about apps and their windows: finding open windows the way the taskbar does,
+//! working out which app each belongs to, launching, switching, minimizing and closing.
+
+use std::collections::HashMap;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::PropertiesSystem::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+pub const APPS_FOLDER: &str = "shell:AppsFolder\\";
+
+/// PKEY_AppUserModel_ID: the ID Windows uses to group a window under an app on the taskbar.
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 5,
+};
+
+/// What a pinned entry points at, used to match it with open windows.
+#[derive(Clone, Debug, Default)]
+pub struct Target {
+    pub exe: Option<String>,   // lowercase full path
+    pub aumid: Option<String>, // lowercase app ID
+    /// Program file name, e.g. "discord.exe". Catches apps started through an updater
+    /// (Discord, Slack, Teams...) whose shortcut points at Update.exe.
+    pub exe_name: Option<String>,
+}
+
+pub fn file_name(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase()
+}
+
+#[derive(Clone, Debug)]
+pub struct WinInfo {
+    pub hwnd: HWND,
+    pub exe: String,           // lowercase
+    pub aumid: Option<String>, // lowercase
+    pub packaged: bool,        // a Store/packaged app: launch it through shell:AppsFolder
+    pub aumid_raw: Option<String>,
+    pub exe_raw: String,
+}
+
+#[derive(Clone, Default)]
+struct ProcInfo {
+    exe: String,
+    packaged_aumid: Option<String>,
+}
+
+#[derive(Default)]
+pub struct WindowScanner {
+    procs: HashMap<u32, ProcInfo>,
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn pwstr_take(p: PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let s = unsafe { p.to_string().unwrap_or_default() };
+    unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+    s
+}
+
+/// Works out the program / app ID behind a pinned path (.exe, .lnk or shell:AppsFolder\ID).
+pub fn resolve_target(path: &str) -> Target {
+    let p = path.trim();
+    if p.len() > APPS_FOLDER.len() && p[..APPS_FOLDER.len()].eq_ignore_ascii_case(APPS_FOLDER) {
+        return Target { exe: None, aumid: Some(p[APPS_FOLDER.len()..].to_lowercase()), exe_name: None };
+    }
+    if p.to_lowercase().ends_with(".lnk") {
+        return resolve_shortcut(p).unwrap_or_default();
+    }
+    let exe = expand_env(p).to_lowercase();
+    Target { exe_name: Some(file_name(&exe)), exe: Some(exe), aumid: None }
+}
+
+fn expand_env(p: &str) -> String {
+    if !p.contains('%') {
+        return p.to_string();
+    }
+    let src = wide(p);
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(PCWSTR(src.as_ptr()), Some(&mut buf)) };
+    if n == 0 || n as usize > buf.len() {
+        return p.to_string();
+    }
+    String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
+}
+
+fn resolve_shortcut(path: &str) -> Option<Target> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut exe = None;
+        if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_ok() {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if len > 0 {
+                exe = Some(String::from_utf16_lossy(&buf[..len]).to_lowercase());
+            }
+        }
+        let mut aumid = None;
+        if let Ok(store) = link.cast::<IPropertyStore>() {
+            if let Ok(v) = store.GetValue(&PKEY_APP_USER_MODEL_ID) {
+                if let Ok(s) = PropVariantToStringAlloc(&v) {
+                    let s = pwstr_take(s);
+                    if !s.is_empty() {
+                        aumid = Some(s.to_lowercase());
+                    }
+                }
+            }
+        }
+        let mut exe_name = exe.as_deref().map(file_name);
+        let mut args = [0u16; 1024];
+        if link.GetArguments(&mut args).is_ok() {
+            let len = args.iter().position(|&c| c == 0).unwrap_or(0);
+            let args = String::from_utf16_lossy(&args[..len]);
+            let mut parts = args.split_whitespace();
+            while let Some(a) = parts.next() {
+                if a.eq_ignore_ascii_case("--processStart") {
+                    if let Some(n) = parts.next() {
+                        exe_name = Some(n.trim_matches('"').to_lowercase());
+                    }
+                }
+            }
+        }
+        Some(Target { exe, aumid, exe_name })
+    }
+}
+
+/// A friendly name for a program: its "File description", or else its file name.
+pub fn friendly_name(exe_path: &str) -> String {
+    let fallback = || {
+        let stem = std::path::Path::new(exe_path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let mut c = stem.chars();
+        match c.next() {
+            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+            None => stem,
+        }
+    };
+    unsafe {
+        let path = HSTRING::from(exe_path);
+        let size = GetFileVersionInfoSizeW(&path, None);
+        if size == 0 {
+            return fallback();
+        }
+        let mut data = vec![0u8; size as usize];
+        if GetFileVersionInfoW(&path, 0, size, data.as_mut_ptr() as *mut _).is_err() {
+            return fallback();
+        }
+        let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if !VerQueryValueW(data.as_ptr() as *const _, w!("\\VarFileInfo\\Translation"), &mut ptr, &mut len).as_bool() || len < 4 {
+            return fallback();
+        }
+        let lang = *(ptr as *const u16);
+        let cp = *(ptr as *const u16).add(1);
+        let key = HSTRING::from(format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", lang, cp));
+        if VerQueryValueW(data.as_ptr() as *const _, &key, &mut ptr, &mut len).as_bool() && len > 1 {
+            let slice = std::slice::from_raw_parts(ptr as *const u16, len as usize);
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        fallback()
+    }
+}
+
+/// Display name for a Store app, e.g. "Calculator".
+pub fn shell_display_name(parse_name: &str) -> Option<String> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(parse_name), None).ok()?;
+        let s = pwstr_take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?);
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn window_aumid(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let v = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let s = pwstr_take(PropVariantToStringAlloc(&v).ok()?);
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn process_info(pid: u32) -> ProcInfo {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return ProcInfo::default();
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let exe = if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        let mut alen = buf.len() as u32;
+        let packaged_aumid = if GetApplicationUserModelId(h, &mut alen, PWSTR(buf.as_mut_ptr())) == ERROR_SUCCESS && alen > 1 {
+            Some(String::from_utf16_lossy(&buf[..(alen - 1) as usize]))
+        } else {
+            None
+        };
+        let _ = CloseHandle(h);
+        ProcInfo { exe, packaged_aumid }
+    }
+}
+
+/// Is this a window the taskbar would show a button for?
+fn is_app_window(hwnd: HWND, own_pid: u32) -> bool {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let app_window = ex & WS_EX_APPWINDOW.0 != 0;
+        if !app_window {
+            if ex & WS_EX_TOOLWINDOW.0 != 0 || ex & WS_EX_NOACTIVATE.0 != 0 {
+                return false;
+            }
+            if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+                return false;
+            }
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+            return false;
+        }
+        if GetWindowTextLengthW(hwnd) == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == own_pid {
+            return false;
+        }
+        !matches!(
+            class_name(hwnd).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        )
+    }
+}
+
+/// For a Store app window hosted by ApplicationFrameHost, find the real app's process.
+fn hosted_core_window_pid(frame: HWND, frame_pid: u32) -> Option<u32> {
+    struct Ctx {
+        frame_pid: u32,
+        found: Option<u32>,
+    }
+    unsafe extern "system" fn cb(child: HWND, lp: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(child, Some(&mut pid)) };
+        if pid != ctx.frame_pid && class_name(child) == "Windows.UI.Core.CoreWindow" {
+            ctx.found = Some(pid);
+            return FALSE;
+        }
+        TRUE
+    }
+    let mut ctx = Ctx { frame_pid, found: None };
+    unsafe {
+        let _ = EnumChildWindows(frame, Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
+impl WindowScanner {
+    /// Lists app windows, topmost first.
+    pub fn scan(&mut self) -> Vec<WinInfo> {
+        let mut hwnds: Vec<HWND> = Vec::new();
+        unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
+            unsafe { (*(lp.0 as *mut Vec<HWND>)).push(hwnd) };
+            TRUE
+        }
+        unsafe {
+            let _ = EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut _ as isize));
+        }
+        let own_pid = std::process::id();
+        let mut seen_pids = Vec::new();
+        let mut out = Vec::new();
+        for hwnd in hwnds {
+            if !is_app_window(hwnd, own_pid) {
+                continue;
+            }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            let mut info = self.proc_cached(pid);
+            seen_pids.push(pid);
+            if info.exe.to_lowercase().ends_with("\\applicationframehost.exe") {
+                if let Some(app_pid) = hosted_core_window_pid(hwnd, pid) {
+                    info = self.proc_cached(app_pid);
+                    seen_pids.push(app_pid);
+                }
+            }
+            let prop_aumid = window_aumid(hwnd);
+            let packaged = info.packaged_aumid.is_some();
+            let aumid_raw = info.packaged_aumid.clone().or(prop_aumid);
+            out.push(WinInfo {
+                hwnd,
+                exe: info.exe.to_lowercase(),
+                aumid: aumid_raw.as_ref().map(|s| s.to_lowercase()),
+                packaged,
+                aumid_raw,
+                exe_raw: info.exe.clone(),
+            });
+        }
+        self.procs.retain(|pid, _| seen_pids.contains(pid));
+        out
+    }
+
+    fn proc_cached(&mut self, pid: u32) -> ProcInfo {
+        self.procs.entry(pid).or_insert_with(|| process_info(pid)).clone()
+    }
+}
+
+pub fn launch(path: &str, args: &str) {
+    unsafe {
+        let file = HSTRING::from(path);
+        let params = HSTRING::from(args);
+        let params_ptr = if args.is_empty() { PCWSTR::null() } else { PCWSTR(params.as_ptr()) };
+        ShellExecuteW(HWND::default(), w!("open"), &file, params_ptr, PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+pub fn activate(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            // Windows sometimes refuses focus changes; a no-op Alt press lifts that lock.
+            use windows::Win32::UI::Input::KeyboardAndMouse::*;
+            let inputs = [
+                INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, ..Default::default() } } },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: KEYEVENTF_KEYUP, ..Default::default() } },
+                },
+            ];
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn minimize(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+pub fn close(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// True if the window in front covers the whole monitor (a game, video, presentation...).
+pub fn foreground_is_fullscreen(monitor: RECT) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let cls = class_name(fg);
+        if cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let borderless = style & WS_CAPTION.0 != WS_CAPTION.0;
+        borderless && r.left <= monitor.left && r.top <= monitor.top && r.right >= monitor.right && r.bottom >= monitor.bottom
+    }
+}
+
+/// Loads an app's icon as top-down, premultiplied BGRA pixels.
+pub fn load_icon(path: &str, size: i32) -> Option<(Vec<u8>, u32, u32)> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        let factory: IShellItemImageFactory = item.cast().ok()?;
+        let hbmp = factory
+            .GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            .or_else(|_| factory.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY))
+            .ok()?;
+        let result = bitmap_pixels(hbmp);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        result
+    }
+}
+
+unsafe fn bitmap_pixels(hbmp: HBITMAP) -> Option<(Vec<u8>, u32, u32)> {
+    unsafe {
+        let mut bm = BITMAP::default();
+        if GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+            return None;
+        }
+        let (w, h) = (bm.bmWidth as u32, bm.bmHeight.unsigned_abs());
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // negative = top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let hdc = GetDC(HWND::default());
+        let lines = GetDIBits(hdc, hbmp, 0, h, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        ReleaseDC(HWND::default(), hdc);
+        if lines == 0 {
+            return None;
+        }
+        // Icons without any alpha are fully opaque.
+        if px.chunks_exact(4).all(|p| p[3] == 0) {
+            px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        }
+        // Shell bitmaps are normally premultiplied; if any colour exceeds its alpha, they aren't.
+        let straight = px.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
+        if straight {
+            for p in px.chunks_exact_mut(4) {
+                let a = p[3] as u32;
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * a + 127) / 255) as u8;
+                }
+            }
+        }
+        Some((px, w, h))
+    }
+}

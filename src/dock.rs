@@ -1,0 +1,1276 @@
+//! The dock itself: items, layout, magnification, labels, clicks and menus.
+
+use crate::apps::{self, APPS_FOLDER, Target, WinInfo, WindowScanner};
+use crate::config::{self, Config, PinnedApp, parse_color};
+use crate::gfx::{Gfx, color, ms, v2, v3};
+use std::collections::HashMap;
+use windows::UI::Composition::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+pub const TIMER_REFRESH: usize = 1;
+pub const TIMER_REGION: usize = 2;
+pub const TIMER_CONFIG: usize = 3;
+pub const TIMER_REBUILD: usize = 4;
+pub const TIMER_AUTOHIDE: usize = 5;
+
+/// Sent to the controller window: re-check which displays should have a dock.
+pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
+/// The hidden controller window (see main.rs).
+pub static CONTROLLER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub struct Display {
+    pub hmon: HMONITOR,
+    pub rect: RECT,
+    pub primary: bool,
+}
+
+/// All connected displays, numbered left to right (then top to bottom).
+pub fn list_displays() -> Vec<Display> {
+    unsafe extern "system" fn cb(hmon: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(lp.0 as *mut Vec<Display>) };
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+            list.push(Display { hmon, rect: mi.rcMonitor, primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0 });
+        }
+        TRUE
+    }
+    let mut list: Vec<Display> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(cb), LPARAM(&mut list as *mut _ as isize));
+    }
+    list.sort_by_key(|d| (d.rect.left, d.rect.top));
+    list
+}
+
+/// Which displays should have a dock, per the "display" setting.
+pub fn wanted_displays(cfg: &Config, displays: &[Display]) -> Vec<HMONITOR> {
+    let primary = displays.iter().find(|d| d.primary).or(displays.first()).map(|d| d.hmon);
+    let setting = cfg.display.trim().to_lowercase();
+    match setting.as_str() {
+        "all" => displays.iter().map(|d| d.hmon).collect(),
+        n => match n.parse::<usize>() {
+            Ok(i) if i >= 1 && i <= displays.len() => vec![displays[i - 1].hmon],
+            _ => primary.into_iter().collect(),
+        },
+    }
+}
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: PCWSTR = w!("HarborDock");
+
+pub struct Item {
+    key: String,
+    name: String,
+    launch: String,
+    args: String,
+    pin_index: Option<usize>,
+    windows: Vec<HWND>,
+    slot: ContainerVisual,
+    sprite: SpriteVisual,
+    dot: SpriteVisual,
+    fresh: bool,
+}
+
+#[derive(Default, Clone)]
+struct Layout {
+    centers: Vec<f32>,
+    scales: Vec<f32>,
+    sep_x: Option<f32>,
+    left: f32,
+    right: f32,
+}
+
+/// Sizes in physical pixels for the current display scaling.
+#[derive(Clone, Copy)]
+struct Metrics {
+    s: f32,
+    base: f32,
+    gap: f32,
+    pad: f32,
+    plate_h: f32,
+    mag: f32,
+    win_h: f32,
+}
+
+pub struct Dock {
+    pub hwnd: HWND,
+    cfg: Config,
+    cfg_text: String,
+    gfx: Gfx,
+    scale: f32,
+    win_w: f32,
+    monitor: RECT,
+    anims: Option<ImplicitAnimationCollection>,
+    plate: Option<ContainerVisual>,
+    separator: Option<SpriteVisual>,
+    label: Option<SpriteVisual>,
+    label_surface: Option<CompositionDrawingSurface>,
+    label_for: Option<String>,
+    items: Vec<Item>,
+    icon_cache: HashMap<String, CompositionDrawingSurface>,
+    icon_cache_px: f32,
+    names: HashMap<String, String>,
+    scanner: WindowScanner,
+    hovering: bool,
+    mouse: (f32, f32),
+    layout: Layout,
+    rest: Layout,
+    hidden: bool,
+    drag: Option<Drag>,
+    /// Auto-hide: the dock has slid off-screen and only a thin strip at the edge listens for the mouse.
+    tucked: bool,
+    /// The display this dock lives on.
+    pub hmon: HMONITOR,
+}
+
+/// A left-button press on an icon. It becomes a drag once the mouse moves a few pixels.
+#[derive(Clone, Copy)]
+struct Drag {
+    item: usize,
+    start: (f32, f32),
+    pos: (f32, f32),
+    active: bool,
+    /// Where in the pinned list the icon would land (None = not in the pinned area).
+    target: Option<usize>,
+    /// Dragged up and off the dock: dropping it unpins the app.
+    remove: bool,
+}
+
+impl Dock {
+    pub fn new(hwnd: HWND, gfx: Gfx, hmon: HMONITOR) -> Dock {
+        let (cfg, cfg_text) = Config::load();
+        let mut dock = Dock {
+            hwnd,
+            cfg,
+            cfg_text,
+            gfx,
+            scale: 1.0,
+            win_w: 0.0,
+            monitor: RECT::default(),
+            anims: None,
+            plate: None,
+            separator: None,
+            label: None,
+            label_surface: None,
+            label_for: None,
+            items: Vec::new(),
+            icon_cache: HashMap::new(),
+            icon_cache_px: 0.0,
+            names: HashMap::new(),
+            scanner: WindowScanner::default(),
+            hovering: false,
+            mouse: (0.0, 0.0),
+            layout: Layout::default(),
+            rest: Layout::default(),
+            hidden: false,
+            drag: None,
+            tucked: false,
+            hmon,
+        };
+        config::write_help_file();
+        dock.rebuild();
+        dock
+    }
+
+    fn metrics(&self) -> Metrics {
+        let s = self.scale;
+        let base = (self.cfg.icon_size * s).round();
+        let pad = (self.cfg.padding * s).round();
+        let mag = self.cfg.magnification;
+        Metrics {
+            s,
+            base,
+            gap: (self.cfg.spacing * s).round(),
+            pad,
+            plate_h: base + pad * 2.0,
+            mag,
+            win_h: (pad + base * mag + 52.0 * s).ceil(),
+        }
+    }
+
+    // ---------------------------------------------------------------- setup
+
+    /// Re-reads screen geometry and rebuilds every visual. Used at start-up and after
+    /// settings, resolution or scaling changes.
+    pub fn rebuild(&mut self) {
+        self.place_window();
+        let _ = self.build_scene();
+        self.refresh();
+        if self.cfg.auto_hide {
+            // Show briefly after start-up or a settings change, then slide away.
+            unsafe {
+                SetTimer(self.hwnd, TIMER_AUTOHIDE, 1500, None);
+            }
+        }
+    }
+
+    fn place_window(&mut self) {
+        unsafe {
+            let mut mon = self.hmon;
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+                // Display went away; fall back to the main one until the docks are re-synced.
+                mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                let _ = GetMonitorInfoW(mon, &mut mi);
+            }
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            self.scale = dx as f32 / 96.0;
+            self.monitor = mi.rcMonitor;
+            let work = mi.rcWork;
+            let m = self.metrics();
+            let w = work.right - work.left;
+            // The window reaches the bottom edge; the gap below the dock is part of it,
+            // so in auto-hide mode the mouse can touch the very edge to bring the dock back.
+            let h = (m.win_h + self.margin_px()) as i32;
+            let y = work.bottom - h;
+            self.win_w = w as f32;
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, work.left, y, w, h, SWP_NOACTIVATE);
+        }
+    }
+
+    fn build_scene(&mut self) -> Result<()> {
+        let m = self.metrics();
+        let c = self.gfx.compositor.clone();
+        let root = self.gfx.root.clone();
+        root.Children()?.RemoveAll()?;
+        self.items.clear();
+        self.label_for = None;
+        self.hovering = false;
+        let icon_px = (m.base * m.mag).ceil();
+        if (icon_px - self.icon_cache_px).abs() > 0.5 {
+            self.icon_cache.clear();
+            self.icon_cache_px = icon_px;
+        }
+        let anims = self.gfx.implicit_animations(self.cfg.animation_ms)?;
+
+        // Dock background ("plate"): blurred backdrop + tint + hairline border, rounded.
+        let plate = c.CreateContainerVisual()?;
+        plate.SetOffset(v3(self.win_w / 2.0, m.win_h - m.plate_h, 0.0))?;
+        plate.SetSize(v2(0.0, m.plate_h))?;
+        let r = self.cfg.corner_radius * m.s;
+        let rr = v2(r, r);
+        let clip = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, 0.0, m.plate_h, rr, rr, rr, rr)?;
+        for (prop, expr) in [("Right", "p.Size.X"), ("Bottom", "p.Size.Y")] {
+            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+            ex.SetReferenceParameter(&HSTRING::from("p"), &plate)?;
+            clip.StartAnimation(&HSTRING::from(prop), &ex)?;
+        }
+        plate.SetClip(&clip)?;
+        if self.cfg.background_blur {
+            if let Ok(backdrop) = c.CreateHostBackdropBrush() {
+                let blur = c.CreateSpriteVisual()?;
+                blur.SetBrush(&backdrop)?;
+                blur.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+                plate.Children()?.InsertAtTop(&blur)?;
+            }
+        }
+        let tint = c.CreateSpriteVisual()?;
+        tint.SetBrush(&c.CreateColorBrushWithColor(color(parse_color(&self.cfg.background_color, (28, 28, 30, 102))))?)?;
+        tint.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        plate.Children()?.InsertAtTop(&tint)?;
+        let border_col = parse_color(&self.cfg.border_color, (255, 255, 255, 46));
+        if border_col.3 > 0 {
+            let thick = m.s.max(1.0).round();
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            geo.SetCornerRadius(v2((r - thick / 2.0).max(0.0), (r - thick / 2.0).max(0.0)))?;
+            geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
+            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("p.Size - Vector2({thick}, {thick})")))?;
+            ex.SetReferenceParameter(&HSTRING::from("p"), &plate)?;
+            geo.StartAnimation(&HSTRING::from("Size"), &ex)?;
+            let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+            shape.SetStrokeBrush(&c.CreateColorBrushWithColor(color(border_col))?)?;
+            shape.SetStrokeThickness(thick)?;
+            let sv = c.CreateShapeVisual()?;
+            sv.Shapes()?.Append(&shape)?;
+            sv.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+            plate.Children()?.InsertAtTop(&sv)?;
+        }
+        plate.SetImplicitAnimations(&anims)?;
+        // The whole dock slides down/up as one piece for auto-hide.
+        self.tucked = false;
+        root.SetOffset(v3(0.0, 0.0, 0.0))?;
+        root.SetImplicitAnimations(&anims)?;
+        root.Children()?.InsertAtTop(&plate)?;
+
+        let sep = c.CreateSpriteVisual()?;
+        sep.SetBrush(&c.CreateColorBrushWithColor(color((border_col.0, border_col.1, border_col.2, border_col.3.max(60))))?)?;
+        sep.SetSize(v2(m.s.max(1.0).round(), (m.base * 0.62).round()))?;
+        sep.SetOpacity(0.0)?;
+        sep.SetImplicitAnimations(&anims)?;
+        root.Children()?.InsertAtTop(&sep)?;
+
+        let label_surface = self.gfx.new_surface(1.0, 1.0)?;
+        let label = c.CreateSpriteVisual()?;
+        label.SetBrush(&c.CreateSurfaceBrushWithSurface(&label_surface)?)?;
+        label.SetOpacity(0.0)?;
+        label.SetImplicitAnimations(&anims)?;
+        root.Children()?.InsertAtTop(&label)?;
+
+        self.plate = Some(plate);
+        self.separator = Some(sep);
+        self.label = Some(label);
+        self.label_surface = Some(label_surface);
+        self.anims = Some(anims);
+        Ok(())
+    }
+
+    fn icon_surface(&mut self, paths: &[String]) -> Option<CompositionDrawingSurface> {
+        let px = self.icon_cache_px;
+        for p in paths {
+            if let Some(s) = self.icon_cache.get(p) {
+                return Some(s.clone());
+            }
+            let request = (px as i32).clamp(32, 256);
+            if let Some((pixels, w, h)) = apps::load_icon(p, request) {
+                if let Ok(s) = self.gfx.icon_surface(&pixels, w, h, px) {
+                    self.icon_cache.insert(p.clone(), s.clone());
+                    return Some(s);
+                }
+            }
+        }
+        self.gfx.placeholder_surface(px).ok()
+    }
+
+    fn make_item(&mut self, spec: ItemSpec) -> Result<Item> {
+        let m = self.metrics();
+        let c = self.gfx.compositor.clone();
+        let slot = c.CreateContainerVisual()?;
+        slot.SetSize(v2(m.base, m.base))?;
+        slot.SetCenterPoint(v3(m.base / 2.0, m.base, 0.0))?;
+        slot.SetScale(v3(0.01, 0.01, 1.0))?;
+        let sprite = c.CreateSpriteVisual()?;
+        sprite.SetSize(v2(m.base, m.base))?;
+        if let Some(surface) = self.icon_surface(&spec.icon_paths) {
+            sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
+        }
+        slot.Children()?.InsertAtTop(&sprite)?;
+        let dot = c.CreateSpriteVisual()?;
+        let d = (4.0 * m.s).round();
+        dot.SetSize(v2(d, d))?;
+        dot.SetBrush(&c.CreateColorBrushWithColor(color(parse_color(&self.cfg.indicator_color, (255, 255, 255, 224))))?)?;
+        dot.SetClip(&c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, d, d, v2(d / 2.0, d / 2.0), v2(d / 2.0, d / 2.0), v2(d / 2.0, d / 2.0), v2(d / 2.0, d / 2.0))?)?;
+        dot.SetOpacity(0.0)?;
+        let label = self.label.clone().expect("scene built");
+        let children = self.gfx.root.Children()?;
+        children.InsertBelow(&slot, &label)?;
+        children.InsertBelow(&dot, &label)?;
+        Ok(Item {
+            key: spec.key,
+            name: spec.name,
+            launch: spec.launch,
+            args: spec.args,
+            pin_index: spec.pin_index,
+            windows: Vec::new(),
+            slot,
+            sprite,
+            dot,
+            fresh: true,
+        })
+    }
+
+    // ---------------------------------------------------------------- app tracking
+
+    /// Re-scans open windows and updates which apps are shown and which are running.
+    pub fn refresh(&mut self) {
+        if self.drag.is_some() {
+            // Don't reshuffle icons under the user's mouse; try again shortly.
+            unsafe {
+                SetTimer(self.hwnd, TIMER_REFRESH, 300, None);
+            }
+            return;
+        }
+        let mut wins = self.scanner.scan();
+        if self.cfg.only_this_display_apps && self.cfg.display.trim().eq_ignore_ascii_case("all") {
+            let me = self.hmon;
+            wins.retain(|w| unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) } == me);
+        }
+        let mut specs: Vec<ItemSpec> = self
+            .cfg
+            .pinned
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ItemSpec::pinned(i, p))
+            .collect();
+        // The same app pinned twice still needs two distinct icons.
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for s in &mut specs {
+            let n = seen.entry(s.key.clone()).or_insert(0);
+            if *n > 0 {
+                s.key = format!("{}#{n}", s.key);
+            }
+            *n += 1;
+        }
+        let mut win_lists: Vec<Vec<HWND>> = vec![Vec::new(); specs.len()];
+        let mut extra: Vec<(String, WinInfo)> = Vec::new();
+        let mut extra_windows: HashMap<String, Vec<HWND>> = HashMap::new();
+        for w in &wins {
+            if let Some(i) = specs.iter().position(|s| target_matches(&s.target, w)) {
+                win_lists[i].push(w.hwnd);
+                continue;
+            }
+            if !self.cfg.show_running_apps {
+                continue;
+            }
+            let key = format!("run:{}", w.aumid.clone().unwrap_or_else(|| w.exe.clone()));
+            if !extra_windows.contains_key(&key) {
+                extra.push((key.clone(), w.clone()));
+            }
+            extra_windows.entry(key).or_default().push(w.hwnd);
+        }
+        // Keep the existing order of running apps; newcomers go to the end.
+        let prev_order: Vec<String> = self.items.iter().filter(|i| i.pin_index.is_none()).map(|i| i.key.clone()).collect();
+        extra.sort_by_key(|(k, _)| prev_order.iter().position(|p| p == k).unwrap_or(usize::MAX));
+        for (key, w) in extra {
+            let spec = self.running_spec(key, &w);
+            specs.push(spec);
+        }
+        for (k, list) in extra_windows {
+            if let Some(i) = specs.iter().position(|s| s.key == k) {
+                if win_lists.len() <= i {
+                    win_lists.resize(i + 1, Vec::new());
+                }
+                win_lists[i] = list;
+            }
+        }
+        win_lists.resize(specs.len(), Vec::new());
+
+        let mut old: HashMap<String, Item> = self.items.drain(..).map(|i| (i.key.clone(), i)).collect();
+        let mut items = Vec::with_capacity(specs.len());
+        for (spec, windows) in specs.into_iter().zip(win_lists) {
+            let item = match old.remove(&spec.key) {
+                Some(mut it) => {
+                    it.pin_index = spec.pin_index;
+                    it
+                }
+                None => match self.make_item(spec) {
+                    Ok(it) => it,
+                    Err(_) => continue,
+                },
+            };
+            let mut item = item;
+            item.windows = windows;
+            let _ = item.dot.SetOpacity(if item.windows.is_empty() { 0.0 } else { 1.0 });
+            items.push(item);
+        }
+        if let Ok(children) = self.gfx.root.Children() {
+            for (_, gone) in old {
+                let _ = children.Remove(&gone.slot);
+                let _ = children.Remove(&gone.dot);
+            }
+        }
+        self.items = items;
+        self.rest = self.compute(None);
+        let mouse = self.hovering.then_some(self.mouse.0);
+        self.apply(mouse);
+        if self.hovering {
+            self.update_label();
+            self.set_hover_region();
+        } else {
+            self.set_rest_region();
+        }
+        self.update_fullscreen();
+    }
+
+    fn running_spec(&mut self, key: String, w: &WinInfo) -> ItemSpec {
+        let shell_path = w.aumid_raw.as_ref().map(|a| format!("{APPS_FOLDER}{a}"));
+        let launch = if w.packaged { shell_path.clone().unwrap_or_default() } else { w.exe_raw.clone() };
+        let name = self
+            .names
+            .entry(key.clone())
+            .or_insert_with(|| {
+                if w.packaged {
+                    shell_path.as_deref().and_then(apps::shell_display_name).unwrap_or_else(|| apps::friendly_name(&w.exe_raw))
+                } else {
+                    apps::friendly_name(&w.exe_raw)
+                }
+            })
+            .clone();
+        let mut icon_paths = Vec::new();
+        if w.packaged {
+            icon_paths.extend(shell_path);
+        }
+        icon_paths.push(w.exe_raw.clone());
+        ItemSpec {
+            key,
+            name,
+            launch,
+            args: String::new(),
+            icon_paths,
+            target: Target { exe: Some(w.exe.clone()), aumid: w.aumid.clone(), exe_name: Some(apps::file_name(&w.exe)) },
+            pin_index: None,
+        }
+    }
+
+    fn update_fullscreen(&mut self) {
+        let hide = self.cfg.hide_in_fullscreen && apps::foreground_is_fullscreen(self.monitor);
+        if hide != self.hidden {
+            self.hidden = hide;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- layout
+
+    /// The on-screen order: item indices, with `None` for the divider between pinned and
+    /// running apps. While dragging, the dragged icon is moved to where it would land.
+    fn display_order(&self) -> Vec<Option<usize>> {
+        let drag = self.drag.filter(|d| d.active && d.item < self.items.len());
+        let mut pinned: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].pin_index.is_some()).collect();
+        let mut running: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].pin_index.is_none()).collect();
+        if let Some(d) = drag {
+            let was_pinned = self.items[d.item].pin_index.is_some();
+            match d.target {
+                Some(k) if !d.remove => {
+                    pinned.retain(|&i| i != d.item);
+                    running.retain(|&i| i != d.item);
+                    pinned.insert(k.min(pinned.len()), d.item);
+                }
+                _ if was_pinned => pinned.retain(|&i| i != d.item),
+                _ => {}
+            }
+        }
+        let mut kinds: Vec<Option<usize>> = pinned.into_iter().map(Some).collect();
+        if !kinds.is_empty() && !running.is_empty() {
+            kinds.push(None);
+        }
+        kinds.extend(running.into_iter().map(Some));
+        kinds
+    }
+
+    /// Positions every icon. With a mouse x, icons near it grow (macOS-style) and the
+    /// row widens around the cursor so the icon under it stays put.
+    fn compute(&self, mouse: Option<f32>) -> Layout {
+        let m = self.metrics();
+        let sep_w = (m.s * 2.0).round();
+        let kinds = self.display_order();
+        let n = kinds.len();
+        let rest_w: Vec<f32> = kinds.iter().map(|k| if k.is_some() { m.base } else { sep_w }).collect();
+        let total_rest = rest_w.iter().sum::<f32>() + m.gap * (n.saturating_sub(1)) as f32;
+        let x0 = ((self.win_w - total_rest.max(m.base)) / 2.0).round();
+        let mut rest_start = Vec::with_capacity(n);
+        let mut x = 0.0;
+        for w in &rest_w {
+            rest_start.push(x);
+            x += w + m.gap;
+        }
+        let range = self.cfg.magnify_range * (m.base + m.gap);
+        let scales: Vec<f32> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, k)| match (k, mouse) {
+                (Some(_), Some(mx)) => {
+                    let t = ((mx - (x0 + rest_start[i] + m.base / 2.0)).abs() / range).min(1.0);
+                    1.0 + (m.mag - 1.0) * (0.5 + 0.5 * (std::f32::consts::PI * t).cos())
+                }
+                _ => 1.0,
+            })
+            .collect();
+        let mag_w: Vec<f32> = rest_w.iter().zip(&scales).map(|(w, s)| w * s).collect();
+        let mut mag_start = Vec::with_capacity(n);
+        let mut x = 0.0;
+        for w in &mag_w {
+            mag_start.push(x);
+            x += w + m.gap;
+        }
+        let total_mag = mag_w.iter().sum::<f32>() + m.gap * (n.saturating_sub(1)) as f32;
+        let x0m = match mouse {
+            None => x0,
+            Some(mx) => {
+                let u = mx - x0;
+                let mapped = if n == 0 || u <= 0.0 {
+                    u
+                } else if u >= total_rest {
+                    total_mag + (u - total_rest)
+                } else {
+                    let i = (0..n).rev().find(|&i| rest_start[i] <= u).unwrap_or(0);
+                    mag_start[i] + (u - rest_start[i]) * (mag_w[i] + m.gap) / (rest_w[i] + m.gap)
+                };
+                mx - mapped
+            }
+        };
+        let mut layout = Layout {
+            left: x0m - m.pad,
+            right: x0m + total_mag.max(m.base) + m.pad,
+            centers: vec![self.drag.map_or(0.0, |d| d.pos.0); self.items.len()],
+            scales: vec![1.0; self.items.len()],
+            sep_x: None,
+        };
+        for (i, k) in kinds.iter().enumerate() {
+            let center = x0m + mag_start[i] + mag_w[i] / 2.0;
+            match k {
+                Some(item) => {
+                    layout.centers[*item] = center;
+                    layout.scales[*item] = scales[i];
+                }
+                None => layout.sep_x = Some(center),
+            }
+        }
+        layout
+    }
+
+    fn apply(&mut self, mouse: Option<f32>) {
+        let l = self.compute(mouse);
+        let m = self.metrics();
+        let icon_y = m.win_h - m.pad - m.base;
+        let dot_d = (4.0 * m.s).round();
+        let dot_y = (m.win_h - m.pad / 2.0 - dot_d / 2.0).round().min(m.win_h - dot_d);
+        let anims = self.anims.clone();
+        let drag = self.drag.filter(|d| d.active);
+        for (i, it) in self.items.iter_mut().enumerate() {
+            let (c, s) = (l.centers[i], l.scales[i]);
+            if let Some(d) = drag.filter(|d| d.item == i) {
+                // The dragged icon sticks to the mouse, lifted slightly; faded when it will be removed.
+                let y = (d.pos.1 - m.base / 2.0).clamp(0.0, icon_y);
+                let _ = it.slot.SetOffset(v3(d.pos.0 - m.base / 2.0, y, 0.0));
+                let _ = it.slot.SetScale(v3(1.08, 1.08, 1.0));
+                let _ = it.slot.SetOpacity(if d.remove { 0.4 } else { 1.0 });
+                let _ = it.dot.SetOffset(v3((c - dot_d / 2.0).round(), dot_y, 0.0));
+                continue;
+            }
+            let _ = it.slot.SetOffset(v3(c - m.base / 2.0, icon_y, 0.0));
+            let _ = it.dot.SetOffset(v3((c - dot_d / 2.0).round(), dot_y, 0.0));
+            if it.fresh {
+                it.fresh = false;
+                if let Some(a) = &anims {
+                    let _ = it.slot.SetImplicitAnimations(a);
+                    let _ = it.dot.SetImplicitAnimations(a);
+                }
+            }
+            let _ = it.slot.SetScale(v3(s, s, 1.0));
+        }
+        if let Some(sep) = &self.separator {
+            match l.sep_x {
+                Some(x) => {
+                    let sz = sep.Size().unwrap_or_default();
+                    let _ = sep.SetOffset(v3((x - sz.X / 2.0).round(), (m.win_h - m.plate_h / 2.0 - sz.Y / 2.0).round(), 0.0));
+                    let _ = sep.SetOpacity(1.0);
+                }
+                None => {
+                    let _ = sep.SetOpacity(0.0);
+                }
+            }
+        }
+        if let Some(p) = &self.plate {
+            let _ = p.SetOffset(v3(l.left.round(), m.win_h - m.plate_h, 0.0));
+            let _ = p.SetSize(v2((l.right - l.left).round(), m.plate_h));
+        }
+        self.layout = l;
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        let m = self.metrics();
+        let l = &self.layout;
+        (0..self.items.len()).find(|&i| {
+            let (c, s) = (l.centers[i], l.scales[i]);
+            (x - c).abs() <= m.base * s / 2.0 + m.gap / 2.0 && y >= m.win_h - m.pad - m.base * s - m.gap
+        })
+    }
+
+    fn update_label(&mut self) {
+        let Some(label) = self.label.clone() else { return };
+        let hovered = if self.hovering && self.cfg.show_labels { self.hit(self.mouse.0, self.mouse.1) } else { None };
+        let Some(i) = hovered else {
+            let _ = label.SetOpacity(0.0);
+            return;
+        };
+        let m = self.metrics();
+        let key = self.items[i].key.clone();
+        if self.label_for.as_ref() != Some(&key) {
+            let first_show = self.label_for.is_none() || label.Opacity().unwrap_or(0.0) < 0.01;
+            if let Some(surface) = &self.label_surface {
+                if let Ok((w, h)) = self.gfx.draw_label(surface, &self.items[i].name, m.s) {
+                    let _ = label.SetSize(v2(w, h));
+                }
+            }
+            self.label_for = Some(key);
+            if first_show {
+                // Appear in place rather than sliding in from the previous position.
+                let _ = label.SetImplicitAnimations(None::<&ImplicitAnimationCollection>);
+                self.position_label(i);
+                if let Some(a) = &self.anims {
+                    let _ = label.SetImplicitAnimations(a);
+                }
+                let _ = label.SetOpacity(1.0);
+                return;
+            }
+        }
+        self.position_label(i);
+        let _ = label.SetOpacity(1.0);
+    }
+
+    fn position_label(&self, i: usize) {
+        let Some(label) = &self.label else { return };
+        let m = self.metrics();
+        let sz = label.Size().unwrap_or_default();
+        let (c, s) = (self.layout.centers[i], self.layout.scales[i]);
+        let x = (c - sz.X / 2.0).clamp(0.0, (self.win_w - sz.X).max(0.0)).round();
+        let y = (m.win_h - m.pad - m.base * s - 8.0 * m.s - sz.Y).max(0.0).round();
+        let _ = label.SetOffset(v3(x, y, 0.0));
+    }
+
+    // ---------------------------------------------------------------- input regions
+
+    fn margin_px(&self) -> f32 {
+        (self.cfg.bottom_margin * self.scale).round()
+    }
+
+    /// At rest only the dock background takes mouse clicks; everything around it is click-through.
+    /// With auto-hide, the gap below the dock is included; when hidden, only a thin strip
+    /// along the bottom edge remains, to catch the mouse.
+    fn set_rest_region(&self) {
+        let m = self.metrics();
+        let l = &self.rest;
+        let bottom = (m.win_h + self.margin_px()) as i32;
+        let r = (self.cfg.corner_radius * m.s * 2.0) as i32;
+        unsafe {
+            let rgn = if self.tucked {
+                let strip = (3.0 * m.s).round().max(2.0) as i32 + self.margin_px() as i32;
+                CreateRectRgn(l.left.round() as i32, bottom - strip, l.right.round() as i32, bottom)
+            } else if self.cfg.auto_hide {
+                CreateRoundRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.right.round() as i32 + 1, bottom + r, r, r)
+            } else {
+                CreateRoundRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.right.round() as i32 + 1, m.win_h as i32 + 1, r, r)
+            };
+            SetWindowRgn(self.hwnd, rgn, true);
+        }
+    }
+
+    // ---------------------------------------------------------------- auto-hide
+
+    /// Slide the dock off the bottom of the screen.
+    pub fn tuck(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
+        }
+        if !self.cfg.auto_hide || self.tucked || self.hovering || self.drag.is_some() {
+            return;
+        }
+        let m = self.metrics();
+        self.tucked = true;
+        let _ = self.gfx.root.SetOffset(v3(0.0, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
+        // Shrink the input area to the edge strip once the slide has finished.
+        unsafe {
+            SetTimer(self.hwnd, TIMER_REGION, self.cfg.animation_ms + 80, None);
+        }
+    }
+
+    fn untuck(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
+        }
+        if !self.tucked {
+            return;
+        }
+        self.tucked = false;
+        let _ = self.gfx.root.SetOffset(v3(0.0, 0.0, 0.0));
+        self.set_rest_region();
+    }
+
+    fn schedule_tuck(&self) {
+        if self.cfg.auto_hide {
+            unsafe {
+                SetTimer(self.hwnd, TIMER_AUTOHIDE, self.cfg.auto_hide_delay_ms.max(1), None);
+            }
+        }
+    }
+
+    fn set_auto_hide(&mut self, on: bool) {
+        self.cfg.auto_hide = on;
+        self.cfg_text = self.cfg.save();
+        if on {
+            self.set_rest_region();
+            self.schedule_tuck();
+        } else {
+            self.untuck();
+            self.set_rest_region();
+        }
+    }
+
+    /// While magnified, the input/drawing area grows to fit the enlarged icons.
+    fn set_hover_region(&self) {
+        let m = self.metrics();
+        let grow = (m.mag - 1.0) * m.base * (2.0 * self.cfg.magnify_range + 1.0) + m.pad;
+        unsafe {
+            let rgn = CreateRectRgn(
+                (self.rest.left - grow).max(0.0) as i32,
+                0,
+                (self.rest.right + grow).min(self.win_w) as i32,
+                (m.win_h + self.margin_px()) as i32,
+            );
+            SetWindowRgn(self.hwnd, rgn, true);
+        }
+    }
+
+    // ---------------------------------------------------------------- mouse
+
+    pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        let m = self.metrics();
+        if let Some(mut d) = self.drag {
+            if !d.active {
+                let moved = (x - d.start.0).hypot(y - d.start.1);
+                if moved >= 6.0 * m.s {
+                    d.active = true;
+                    self.drag = Some(d);
+                    self.start_drag(d.item);
+                }
+            }
+            if self.drag.is_some_and(|d| d.active) {
+                self.update_drag(x, y);
+                return;
+            }
+        }
+        if self.tucked {
+            // Mouse reached the screen edge under the hidden dock: slide it back up.
+            self.untuck();
+        }
+        if !self.hovering {
+            let in_plate = x >= self.rest.left && x <= self.rest.right && y >= m.win_h - m.plate_h;
+            if !in_plate {
+                return;
+            }
+            self.hovering = true;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_REGION);
+                let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.set_hover_region();
+        } else if self.drag.is_none() && (x < self.layout.left || x > self.layout.right) {
+            self.on_mouse_leave();
+            return;
+        }
+        self.mouse = (x, y);
+        self.apply(Some(x));
+        self.update_label();
+    }
+
+    pub fn on_mouse_leave(&mut self) {
+        if !self.hovering {
+            return;
+        }
+        self.hovering = false;
+        self.apply(None);
+        self.update_label();
+        unsafe {
+            SetTimer(self.hwnd, TIMER_REGION, self.cfg.animation_ms + 80, None);
+        }
+        self.schedule_tuck();
+    }
+
+    pub fn on_region_timer(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_REGION);
+        }
+        if !self.hovering {
+            self.set_rest_region();
+        }
+    }
+
+    // ---------------------------------------------------------------- drag to reorder
+
+    pub fn on_left_down(&mut self, x: f32, y: f32) {
+        if let Some(i) = self.hit(x, y) {
+            self.drag = Some(Drag { item: i, start: (x, y), pos: (x, y), active: false, target: None, remove: false });
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+        }
+    }
+
+    pub fn on_left_up(&mut self, x: f32, y: f32) {
+        let Some(d) = self.drag.take() else { return };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if d.active {
+            self.finish_drag(d);
+            self.after_drag(x, y);
+        } else if self.hit(x, y) == Some(d.item) {
+            self.activate_or_launch(d.item);
+        }
+    }
+
+    /// Capture lost mid-drag (e.g. Alt+Tab): put everything back.
+    pub fn cancel_drag(&mut self) {
+        if let Some(d) = self.drag.take() {
+            if d.active {
+                self.end_drag_visuals(d.item);
+                self.apply(None);
+                self.on_mouse_leave();
+            }
+        }
+    }
+
+    fn start_drag(&mut self, item: usize) {
+        // Follow the mouse directly (no easing lag) and allow drawing anywhere in the window.
+        let slot = self.items[item].slot.clone();
+        let _ = slot.SetImplicitAnimations(None::<&ImplicitAnimationCollection>);
+        if let Some(label) = &self.label {
+            let _ = label.SetOpacity(0.0);
+            // Draw the dragged icon above its neighbours.
+            if let Ok(children) = self.gfx.root.Children() {
+                let _ = children.Remove(&slot);
+                let _ = children.InsertBelow(&slot, label);
+            }
+        }
+        self.label_for = None;
+        let m = self.metrics();
+        unsafe {
+            let rgn = CreateRectRgn(0, 0, self.win_w as i32, (m.win_h + self.margin_px()) as i32);
+            SetWindowRgn(self.hwnd, rgn, true);
+        }
+    }
+
+    fn update_drag(&mut self, x: f32, y: f32) {
+        let Some(mut d) = self.drag else { return };
+        let m = self.metrics();
+        d.pos = (x, y);
+        let pinned = self.items[d.item].pin_index.is_some();
+        // Pulled well above the dock: drop to unpin (only for pinned apps).
+        d.remove = pinned && y < m.win_h - m.plate_h - m.base * 1.1;
+        // The pinned area ends at the divider (or the end of the dock if there are no running apps).
+        let pinned_end = self.layout.sep_x.unwrap_or(f32::INFINITY);
+        d.target = if d.remove || (!pinned && x > pinned_end) {
+            None
+        } else {
+            let k = (0..self.items.len())
+                .filter(|&i| i != d.item && self.items[i].pin_index.is_some())
+                .filter(|&i| self.layout.centers[i] < x)
+                .count();
+            Some(k)
+        };
+        self.drag = Some(d);
+        self.apply(None);
+    }
+
+    fn end_drag_visuals(&mut self, item: usize) {
+        if let Some(it) = self.items.get(item) {
+            if let Some(a) = &self.anims {
+                let _ = it.slot.SetImplicitAnimations(a);
+            }
+            let _ = it.slot.SetOpacity(1.0);
+        }
+    }
+
+    fn finish_drag(&mut self, d: Drag) {
+        self.end_drag_visuals(d.item);
+        let it = &self.items[d.item];
+        let changed = match (it.pin_index, d.target, d.remove) {
+            (Some(p), _, true) if p < self.cfg.pinned.len() => {
+                self.cfg.pinned.remove(p);
+                true
+            }
+            (Some(p), Some(k), false) if p < self.cfg.pinned.len() && k != p => {
+                let entry = self.cfg.pinned.remove(p);
+                let k = k.min(self.cfg.pinned.len());
+                self.cfg.pinned.insert(k, entry);
+                true
+            }
+            (None, Some(k), false) => {
+                let entry = PinnedApp { name: it.name.clone(), path: it.launch.clone(), args: it.args.clone() };
+                let k = k.min(self.cfg.pinned.len());
+                self.cfg.pinned.insert(k, entry);
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.save_and_apply();
+        } else {
+            self.apply(None);
+        }
+    }
+
+    /// After a drop, carry on magnifying if the mouse is still over the dock.
+    fn after_drag(&mut self, x: f32, y: f32) {
+        let m = self.metrics();
+        let over = x >= self.rest.left && x <= self.rest.right && y >= m.win_h - m.plate_h - m.base * (m.mag - 1.0);
+        if over && self.hovering {
+            self.set_hover_region();
+            self.mouse = (x, y);
+            self.apply(Some(x));
+            self.update_label();
+        } else {
+            self.hovering = true;
+            self.on_mouse_leave();
+        }
+    }
+
+    pub fn on_click(&mut self, x: f32, y: f32, button: u32) {
+        let hit = self.hit(x, y);
+        match (button, hit) {
+            (WM_MBUTTONUP, Some(i)) => self.launch(i),
+            (WM_RBUTTONUP, _) => self.show_menu(hit),
+            _ => {}
+        }
+    }
+
+    fn launch(&mut self, i: usize) {
+        let it = &self.items[i];
+        apps::launch(&it.launch, &it.args);
+        self.bounce(i);
+    }
+
+    /// Click behaviour, like the macOS dock / Windows taskbar:
+    /// not running: launch; in front: minimize (or cycle its windows); otherwise bring to front.
+    fn activate_or_launch(&mut self, i: usize) {
+        let windows = self.items[i].windows.clone();
+        if windows.is_empty() {
+            self.launch(i);
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if windows.contains(&fg) {
+            if windows.len() > 1 {
+                apps::activate(*windows.last().unwrap());
+            } else {
+                apps::minimize(fg);
+            }
+        } else {
+            apps::activate(windows[0]);
+        }
+    }
+
+    fn bounce(&self, i: usize) {
+        if !self.cfg.bounce_on_launch {
+            return;
+        }
+        let m = self.metrics();
+        let c = &self.gfx.compositor;
+        let run = || -> Result<()> {
+            let a = c.CreateVector3KeyFrameAnimation()?;
+            let up = c.CreateCubicBezierEasingFunction(v2(0.3, 0.7), v2(0.55, 1.0))?;
+            let down = c.CreateCubicBezierEasingFunction(v2(0.45, 0.0), v2(0.75, 0.35))?;
+            let h = m.base * 0.38;
+            let frames = [(0.18, -h, &up), (0.36, 0.0, &down), (0.54, -h * 0.55, &up), (0.72, 0.0, &down), (0.84, -h * 0.15, &up), (1.0, 0.0, &down)];
+            a.InsertKeyFrame(0.0, v3(0.0, 0.0, 0.0))?;
+            for (t, y, e) in frames {
+                a.InsertKeyFrameWithEasingFunction(t, v3(0.0, y, 0.0), e)?;
+            }
+            a.SetDuration(ms(1300))?;
+            self.items[i].sprite.StartAnimation(&HSTRING::from("Offset"), &a)?;
+            Ok(())
+        };
+        let _ = run();
+    }
+
+    // ---------------------------------------------------------------- menu & settings
+
+    fn show_menu(&mut self, item: Option<usize>) {
+        const OPEN: usize = 1;
+        const PIN: usize = 2;
+        const UNPIN: usize = 3;
+        const CLOSE: usize = 4;
+        const CUSTOMIZE: usize = 10;
+        const HELP: usize = 11;
+        const STARTUP: usize = 12;
+        const QUIT: usize = 13;
+        const AUTOHIDE: usize = 14;
+        const DISPLAY_MAIN: usize = 20;
+        const DISPLAY_ALL: usize = 21;
+        const ONLY_HERE: usize = 22;
+        const DISPLAY_N: usize = 100;
+        let displays = list_displays();
+        self.on_mouse_leave();
+        let cmd = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            if let Some(i) = item {
+                let it = &self.items[i];
+                let n = it.windows.len();
+                let _ = AppendMenuW(menu, MF_STRING, OPEN, &HSTRING::from(if n > 0 { "New window" } else { "Open" }));
+                if it.pin_index.is_some() {
+                    let _ = AppendMenuW(menu, MF_STRING, UNPIN, w!("Unpin from dock"));
+                } else {
+                    let _ = AppendMenuW(menu, MF_STRING, PIN, w!("Keep in dock"));
+                }
+                if n > 0 {
+                    let text = if n == 1 { "Close window".to_string() } else { format!("Close all {n} windows") };
+                    let _ = AppendMenuW(menu, MF_STRING, CLOSE, &HSTRING::from(text));
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            let _ = AppendMenuW(menu, MF_STRING, CUSTOMIZE, w!("Customize dock..."));
+            let _ = AppendMenuW(menu, MF_STRING, HELP, w!("Customization guide"));
+            let startup_flag = if startup_enabled() { MF_CHECKED } else { MF_UNCHECKED };
+            let hide_flag = if self.cfg.auto_hide { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | hide_flag, AUTOHIDE, w!("Auto-hide dock"));
+            let _ = AppendMenuW(menu, MF_STRING | startup_flag, STARTUP, w!("Start with Windows"));
+            if let Ok(sub) = CreatePopupMenu() {
+                let setting = self.cfg.display.trim().to_lowercase();
+                let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+                let is_num = setting.parse::<usize>().is_ok_and(|n| n >= 1 && n <= displays.len());
+                let _ = AppendMenuW(sub, MF_STRING | check(!is_num && setting != "all"), DISPLAY_MAIN, w!("Main display"));
+                let _ = AppendMenuW(sub, MF_STRING | check(setting == "all"), DISPLAY_ALL, w!("All displays"));
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                for (i, d) in displays.iter().enumerate() {
+                    let w = d.rect.right - d.rect.left;
+                    let h = d.rect.bottom - d.rect.top;
+                    let main = if d.primary { ", main" } else { "" };
+                    let text = format!("Display {} ({w} x {h}{main})", i + 1);
+                    let on = setting == (i + 1).to_string();
+                    let _ = AppendMenuW(sub, MF_STRING | check(on), DISPLAY_N + i, &HSTRING::from(text));
+                }
+                if displays.len() > 1 {
+                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                    let flags = if setting == "all" { MF_STRING } else { MF_STRING | MF_GRAYED };
+                    let _ = AppendMenuW(
+                        sub,
+                        flags | check(self.cfg.only_this_display_apps),
+                        ONLY_HERE,
+                        w!("Each dock shows only apps on its display"),
+                    );
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Show dock on"));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit Harbor Dock"));
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, self.hwnd, None);
+            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            if !self.hovering {
+                self.schedule_tuck();
+            }
+            cmd.0 as usize
+        };
+        match (cmd, item) {
+            (OPEN, Some(i)) => self.launch(i),
+            (PIN, Some(i)) => {
+                let it = &self.items[i];
+                self.cfg.pinned.push(PinnedApp { name: it.name.clone(), path: it.launch.clone(), args: it.args.clone() });
+                self.save_and_apply();
+            }
+            (UNPIN, Some(i)) => {
+                if let Some(p) = self.items[i].pin_index {
+                    if p < self.cfg.pinned.len() {
+                        self.cfg.pinned.remove(p);
+                    }
+                }
+                self.save_and_apply();
+            }
+            (CLOSE, Some(i)) => self.items[i].windows.iter().for_each(|w| apps::close(*w)),
+            (CUSTOMIZE, _) => apps::launch("notepad.exe", &format!("\"{}\"", config::config_path().display())),
+            (HELP, _) => apps::launch("notepad.exe", &format!("\"{}\"", config::config_dir().join("HOW-TO-CUSTOMIZE.txt").display())),
+            (STARTUP, _) => set_startup(!startup_enabled()),
+            (AUTOHIDE, _) => {
+                let on = !self.cfg.auto_hide;
+                self.set_auto_hide(on);
+            }
+            (QUIT, _) => unsafe { PostQuitMessage(0) },
+            (DISPLAY_MAIN, _) => self.set_display("main".into()),
+            (DISPLAY_ALL, _) => self.set_display("all".into()),
+            (ONLY_HERE, _) => {
+                self.cfg.only_this_display_apps = !self.cfg.only_this_display_apps;
+                self.cfg_text = self.cfg.save();
+                // The config watcher tells every dock to reload and re-filter its apps.
+            }
+            (n, _) if n >= DISPLAY_N && n < DISPLAY_N + displays.len() => self.set_display((n - DISPLAY_N + 1).to_string()),
+            _ => {}
+        }
+    }
+
+    /// Saves pin changes and updates the dock in place, so icons glide to their new spots.
+    fn save_and_apply(&mut self) {
+        self.cfg_text = self.cfg.save();
+        self.refresh();
+    }
+
+    /// Called (debounced) when config.json changes on disk.
+    pub fn reload_config(&mut self) {
+        let (cfg, text) = Config::load();
+        if text == self.cfg_text {
+            return;
+        }
+        // If only the pinned list changed (e.g. another dock pinned an app), update in place
+        // so icons glide instead of the whole dock being rebuilt.
+        let looks_same = Config { pinned: Vec::new(), ..cfg.clone() } == Config { pinned: Vec::new(), ..self.cfg.clone() };
+        self.cfg = cfg;
+        self.cfg_text = text;
+        if looks_same {
+            self.refresh();
+        } else {
+            self.rebuild();
+        }
+    }
+
+    /// Saves which display(s) get a dock and asks the controller to add/remove docks.
+    fn set_display(&mut self, value: String) {
+        self.cfg.display = value;
+        self.cfg_text = self.cfg.save();
+        let ctl = HWND(CONTROLLER_HWND.load(std::sync::atomic::Ordering::Relaxed) as _);
+        unsafe {
+            let _ = PostMessageW(ctl, WM_APP_SYNC_DOCKS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+struct ItemSpec {
+    key: String,
+    name: String,
+    launch: String,
+    args: String,
+    icon_paths: Vec<String>,
+    target: Target,
+    pin_index: Option<usize>,
+}
+
+impl ItemSpec {
+    fn pinned(i: usize, p: &PinnedApp) -> ItemSpec {
+        ItemSpec {
+            // Keyed by path (not position) so a reordered icon keeps its visual and glides.
+            key: format!("pin:{}", p.path.to_lowercase()),
+            name: if p.name.is_empty() { p.path.clone() } else { p.name.clone() },
+            launch: p.path.clone(),
+            args: p.args.clone(),
+            icon_paths: vec![p.path.clone()],
+            target: apps::resolve_target(&p.path),
+            pin_index: Some(i),
+        }
+    }
+}
+
+fn target_matches(t: &Target, w: &WinInfo) -> bool {
+    if let (Some(a), Some(b)) = (&t.aumid, &w.aumid) {
+        if a == b {
+            return true;
+        }
+    }
+    if t.exe.as_ref().is_some_and(|e| !e.is_empty() && *e == w.exe) {
+        return true;
+    }
+    // Same program file name: covers apps launched through an updater or kept in versioned folders.
+    t.exe_name.as_ref().is_some_and(|n| !n.is_empty() && n != "update.exe" && *n == apps::file_name(&w.exe))
+}
+
+fn startup_enabled() -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
+}
+
+fn set_startup(on: bool) {
+    unsafe {
+        if on {
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+            let data = apps::wide(&format!("\"{exe}\""));
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, REG_SZ.0, Some(data.as_ptr() as *const _), (data.len() * 2) as u32);
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
+        }
+    }
+}

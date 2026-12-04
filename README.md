@@ -1,0 +1,56 @@
+# Harbor Dock (prototype)
+
+A lightweight, macOS/GNOME-style dock for Windows 11, written in Rust on the Windows Composition
+engine (the same GPU animation layer WinUI is built on).
+
+## Using it
+
+- **Run:** double-click `dist\HarborDock.exe`. The dock appears at the bottom of your main screen.
+- **Click** an app: opens it, brings it to the front, or minimizes it if it's already in front.
+  If it has several windows, clicking again cycles through them.
+- **Middle-click:** opens a new window of that app.
+- **Drag** an icon left or right to reorder. Drag an open app (right of the divider) into the
+  pinned section to keep it in the dock. Drag a pinned icon up and off the dock (it fades)
+  and let go to remove it.
+- **Right-click** an app: New window, Keep in dock / Unpin, Close window(s).
+- **Right-click** anywhere on the dock: Customize, Customization guide, Auto-hide dock,
+  Start with Windows, Show dock on, Quit.
+- **Auto-hide:** when on, the dock slides off-screen once the mouse leaves it. Push the mouse to
+  the bottom edge of the screen, under where the dock sits, to bring it back. Works best with
+  the Windows taskbar also set to auto-hide.
+- **Several screens:** right-click the dock → **Show dock on** → Main display, All displays, or
+  one specific display (numbered left to right). With a dock on every display, tick
+  **Each dock shows only apps on its display** so each dock lists just the windows on that screen
+  (pinned apps always show). Docks appear and disappear by themselves as screens are plugged in
+  or removed.
+
+## Customizing
+
+Right-click the dock and choose **Customize dock…**. Change a value in the settings file and save it;
+the dock updates immediately. **Customization guide** explains every setting.
+
+Settings are stored in `%APPDATA%\HarborDock\config.json`.
+
+## Measured on this PC
+
+| | |
+|---|---|
+| Program size | ~540 KB, a single .exe with nothing to install |
+| Memory | ~14 MB private |
+| CPU when idle | ~0% (only wakes up when windows open or close) |
+
+## Rebuilding from source
+
+Needs Rust (rustup, GNU toolchain). From this folder:
+
+```
+cargo build --release
+```
+
+The new .exe is written to `C:\Users\<you>\.harbor-dock-build\release\harbor-dock.exe`.
+
+## Known limits (prototype)
+
+- Bottom edge only.
+- The Windows taskbar stays. To hide it, turn on "Automatically hide the taskbar" in Windows Settings.
+- No right-click jump lists (recent files) yet.

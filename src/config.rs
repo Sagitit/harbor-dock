@@ -1,0 +1,234 @@
+//! User settings, stored as JSON in %APPDATA%\HarborDock\config.json.
+//! The file is watched while the dock runs: saving it applies changes instantly.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    /// Icon size at rest, in pixels (at 100% display scaling).
+    pub icon_size: f32,
+    /// How big the icon under the mouse grows (1.0 = no magnification).
+    pub magnification: f32,
+    /// How many neighbouring icons are affected by magnification.
+    pub magnify_range: f32,
+    /// Space between icons.
+    pub spacing: f32,
+    /// Space between icons and the edge of the dock background.
+    pub padding: f32,
+    /// Roundness of the dock background corners.
+    pub corner_radius: f32,
+    /// Gap between the dock and the bottom of the screen (or taskbar).
+    pub bottom_margin: f32,
+    /// Blur whatever is behind the dock (frosted glass look).
+    pub background_blur: bool,
+    /// Dock background colour as #RRGGBBAA (AA = opacity, 00 to FF).
+    pub background_color: String,
+    /// Thin outline around the dock, #RRGGBBAA.
+    pub border_color: String,
+    /// Colour of the "app is running" dot, #RRGGBBAA.
+    pub indicator_color: String,
+    /// Show the app name above the icon under the mouse.
+    pub show_labels: bool,
+    /// Animation speed in milliseconds (lower = snappier).
+    pub animation_ms: u32,
+    /// Bounce the icon when an app is launching.
+    pub bounce_on_launch: bool,
+    /// Also show open apps that are not pinned (after a divider).
+    pub show_running_apps: bool,
+    /// Hide the dock while a full-screen app (game, video) is in front.
+    pub hide_in_fullscreen: bool,
+    /// Slide the dock off-screen when the mouse isn't on it; push the mouse to the
+    /// bottom edge of the screen to bring it back.
+    pub auto_hide: bool,
+    /// How long the dock waits after the mouse leaves before hiding, in milliseconds.
+    pub auto_hide_delay_ms: u32,
+    /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
+    pub display: String,
+    /// With docks on several displays: each dock only shows apps whose windows are on its display.
+    pub only_this_display_apps: bool,
+    /// Your pinned apps, in order.
+    pub pinned: Vec<PinnedApp>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct PinnedApp {
+    pub name: String,
+    /// A program (.exe), a shortcut (.lnk), or a Store app as "shell:AppsFolder\<AppID>".
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub args: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            icon_size: 52.0,
+            magnification: 1.75,
+            magnify_range: 2.5,
+            spacing: 8.0,
+            padding: 9.0,
+            corner_radius: 20.0,
+            bottom_margin: 8.0,
+            background_blur: true,
+            background_color: "#1C1C1E66".into(),
+            border_color: "#FFFFFF2E".into(),
+            indicator_color: "#FFFFFFE0".into(),
+            show_labels: true,
+            animation_ms: 140,
+            bounce_on_launch: true,
+            show_running_apps: true,
+            hide_in_fullscreen: true,
+            auto_hide: false,
+            auto_hide_delay_ms: 400,
+            display: "main".into(),
+            only_this_display_apps: false,
+            pinned: Vec::new(),
+        }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    Path::new(&base).join("HarborDock")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+impl Config {
+    /// Loads the config, creating a default one (seeded from the taskbar's pins) on first run.
+    /// Returns the config and the raw text it was loaded from.
+    pub fn load() -> (Config, String) {
+        let path = config_path();
+        match std::fs::read_to_string(&path) {
+            // Some editors put an invisible byte-order mark at the start; JSON readers reject it.
+            Ok(text) => match serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}')) {
+                Ok(cfg) => (cfg.sanitized(), text),
+                // A typo in the file must not kill the dock: keep defaults but don't overwrite the file.
+                Err(_) => (Config { pinned: default_pins(), ..Config::default() }, text),
+            },
+            Err(_) => {
+                let cfg = Config { pinned: default_pins(), ..Config::default() };
+                let text = cfg.save();
+                write_help_file();
+                (cfg, text)
+            }
+        }
+    }
+
+    pub fn save(&self) -> String {
+        let _ = std::fs::create_dir_all(config_dir());
+        let text = serde_json::to_string_pretty(self).unwrap_or_default();
+        let _ = std::fs::write(config_path(), &text);
+        text
+    }
+
+    fn sanitized(mut self) -> Config {
+        self.icon_size = self.icon_size.clamp(16.0, 256.0);
+        self.magnification = self.magnification.clamp(1.0, 4.0);
+        self.magnify_range = self.magnify_range.clamp(0.5, 10.0);
+        self.spacing = self.spacing.clamp(0.0, 100.0);
+        self.padding = self.padding.clamp(0.0, 100.0);
+        self.corner_radius = self.corner_radius.max(0.0);
+        self.bottom_margin = self.bottom_margin.clamp(0.0, 500.0);
+        self.animation_ms = self.animation_ms.clamp(0, 2000);
+        self.auto_hide_delay_ms = self.auto_hide_delay_ms.clamp(0, 10_000);
+        self
+    }
+}
+
+/// Parses "#RRGGBB" or "#RRGGBBAA" into (r, g, b, a).
+pub fn parse_color(s: &str, fallback: (u8, u8, u8, u8)) -> (u8, u8, u8, u8) {
+    let h = s.trim().trim_start_matches('#');
+    let byte = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok();
+    match h.len() {
+        6 => (|| Some((byte(0)?, byte(2)?, byte(4)?, 255)))().unwrap_or(fallback),
+        8 => (|| Some((byte(0)?, byte(2)?, byte(4)?, byte(6)?)))().unwrap_or(fallback),
+        _ => fallback,
+    }
+}
+
+/// First-run pins: File Explorer, whatever is pinned on the Windows taskbar, and Settings.
+fn default_pins() -> Vec<PinnedApp> {
+    let mut pins = vec![PinnedApp {
+        name: "File Explorer".into(),
+        path: r"C:\Windows\explorer.exe".into(),
+        args: String::new(),
+    }];
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let dir = Path::new(&appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut links: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")))
+                .collect();
+            links.sort();
+            for p in links {
+                let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                if name.eq_ignore_ascii_case("File Explorer") {
+                    continue;
+                }
+                pins.push(PinnedApp { name, path: p.to_string_lossy().to_string(), args: String::new() });
+            }
+        }
+    }
+    pins.push(PinnedApp {
+        name: "Settings".into(),
+        path: r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into(),
+        args: String::new(),
+    });
+    pins
+}
+
+pub fn write_help_file() {
+    let help = r#"HARBOR DOCK - HOW TO CUSTOMIZE
+================================
+
+Right-click the dock and choose "Customize..." to open config.json.
+Change a value, save the file, and the dock updates instantly.
+If you make a typo the dock keeps working with default settings until you fix it.
+
+SETTINGS
+  icon_size          Icon size in pixels. Try 40 (small) to 72 (large).
+  magnification      How much icons grow under the mouse. 1.0 = off, 1.75 = default, 2.5 = big.
+  magnify_range      How many neighbouring icons grow too. 1.5 = tight, 2.5 = default, 4 = wide wave.
+  spacing            Gap between icons.
+  padding            Gap between icons and the edge of the dock.
+  corner_radius      Roundness of the dock corners. 0 = square.
+  bottom_margin      Gap between the dock and the bottom of the screen.
+  background_blur    true = frosted glass, false = plain colour.
+  background_color   Colour as #RRGGBBAA. The last two digits are opacity (00 clear, FF solid).
+                     Dark glass: #1C1C1E66   Light glass: #F2F2F799   Solid black: #000000FF
+  border_color       Outline colour (#RRGGBBAA). Use #00000000 for no outline.
+  indicator_color    Colour of the dot under running apps.
+  show_labels        true/false: show app names when hovering.
+  animation_ms       Animation length. 80 = snappy, 140 = default, 250 = floaty. 0 = no animation.
+  bounce_on_launch   true/false: bounce icons when starting an app.
+  show_running_apps  true/false: show open apps that are not pinned.
+  hide_in_fullscreen true/false: hide the dock while a game or video is full screen.
+  auto_hide          true/false: slide the dock away when you're not using it. Push the mouse
+                     to the bottom edge of the screen to bring it back.
+                     (Also in the right-click menu: "Auto-hide dock".)
+  auto_hide_delay_ms How long to wait before hiding after the mouse leaves. 400 = default.
+  display            Which screen(s) get a dock: "main", "all", or a display number such as "2"
+                     (displays are numbered left to right). Easier: right-click the dock and use
+                     "Show dock on".
+  only_this_display_apps
+                     true/false: with a dock on every display, each dock only shows apps whose
+                     windows are on that display (pinned apps always show).
+
+PINNED APPS
+  Easiest: right-click any open app on the dock and choose "Pin to dock".
+  Or edit the "pinned" list. Each entry has a "name" and a "path":
+    {"name": "Notepad", "path": "C:\\Windows\\notepad.exe"}
+  Note the double backslashes. Paths can be a program (.exe), a shortcut (.lnk),
+  or a Store app as shell:AppsFolder\<AppID>.
+  Change the order of the entries to change the order on the dock.
+"#;
+    let _ = std::fs::write(config_dir().join("HOW-TO-CUSTOMIZE.txt"), help);
+}
