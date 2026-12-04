@@ -2,7 +2,7 @@
 
 use crate::apps::{self, APPS_FOLDER, Target, WinInfo, WindowScanner};
 use crate::config::{self, Config, PinnedApp, parse_color};
-use crate::gfx::{Gfx, color, ms, v2, v3};
+use crate::gfx::{Gfx, IconShape, color, ms, v2, v3};
 use std::collections::HashMap;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
@@ -20,6 +20,8 @@ pub const TIMER_REBUILD: usize = 4;
 pub const TIMER_AUTOHIDE: usize = 5;
 /// Controller timer: windows moved or resized; docks re-check whether one is in their way.
 pub const TIMER_SMART: usize = 6;
+/// Controller timer: hide the Windows taskbar again after Windows showed it.
+pub const TIMER_TASKBAR: usize = 7;
 
 /// Sent to the controller window: re-check which displays should have a dock.
 pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
@@ -135,6 +137,8 @@ pub struct Dock {
     items: Vec<Item>,
     icon_cache: HashMap<String, CompositionDrawingSurface>,
     icon_cache_px: f32,
+    /// Icon shape + tile colour the cache was drawn with.
+    icon_cache_style: String,
     names: HashMap<String, String>,
     scanner: WindowScanner,
     hovering: bool,
@@ -191,6 +195,7 @@ impl Dock {
             items: Vec::new(),
             icon_cache: HashMap::new(),
             icon_cache_px: 0.0,
+            icon_cache_style: String::new(),
             names: HashMap::new(),
             scanner: WindowScanner::default(),
             hovering: false,
@@ -274,9 +279,11 @@ impl Dock {
         self.label_for = None;
         self.hovering = false;
         let icon_px = (m.base * m.mag).ceil();
-        if (icon_px - self.icon_cache_px).abs() > 0.5 {
+        let icon_style = format!("{}|{}", self.cfg.icon_shape.trim().to_lowercase(), self.cfg.icon_background.trim().to_lowercase());
+        if (icon_px - self.icon_cache_px).abs() > 0.5 || icon_style != self.icon_cache_style {
             self.icon_cache.clear();
             self.icon_cache_px = icon_px;
+            self.icon_cache_style = icon_style;
         }
         let anims = self.gfx.implicit_animations(self.cfg.animation_ms)?;
         let label_anims = self.gfx.implicit_animations(self.cfg.animation_ms)?;
@@ -392,7 +399,12 @@ impl Dock {
             }
             let request = (px as i32).clamp(32, 256);
             if let Some((pixels, w, h)) = apps::load_icon(p, request) {
-                if let Ok(s) = self.gfx.icon_surface(&pixels, w, h, px) {
+                let shape = IconShape::from_setting(&self.cfg.icon_shape);
+                let tile = match self.cfg.icon_background.trim() {
+                    "" | "auto" => None,
+                    c => Some(parse_color(c, (44, 44, 46, 255))),
+                };
+                if let Ok(s) = self.gfx.icon_surface(&pixels, w, h, px, shape, tile) {
                     self.icon_cache.insert(p.clone(), s.clone());
                     return Some(s);
                 }
@@ -1256,6 +1268,10 @@ impl Dock {
         const QUIT: usize = 13;
         const AUTOHIDE: usize = 14;
         const SMART: usize = 15;
+        const HIDE_TASKBAR: usize = 16;
+        const SHAPE_SQUIRCLE: usize = 30;
+        const SHAPE_CIRCLE: usize = 31;
+        const SHAPE_ORIGINAL: usize = 32;
         const DISPLAY_MAIN: usize = 20;
         const DISPLAY_ALL: usize = 21;
         const ONLY_HERE: usize = 22;
@@ -1287,6 +1303,20 @@ impl Dock {
             let smart_flags = (if self.cfg.smart_hide { MF_CHECKED } else { MF_UNCHECKED })
                 | if self.cfg.auto_hide { MF_STRING } else { MF_STRING | MF_GRAYED };
             let _ = AppendMenuW(menu, smart_flags, SMART, w!("    Only hide when a window is in the way"));
+            let tb_flag = if self.cfg.hide_taskbar { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | tb_flag, HIDE_TASKBAR, w!("Hide Windows taskbar"));
+            if let Ok(sub) = CreatePopupMenu() {
+                let current = IconShape::from_setting(&self.cfg.icon_shape);
+                for (id, shape, text) in [
+                    (SHAPE_SQUIRCLE, IconShape::Squircle, w!("Rounded square")),
+                    (SHAPE_CIRCLE, IconShape::Circle, w!("Circle")),
+                    (SHAPE_ORIGINAL, IconShape::Original, w!("Original (each app's own)")),
+                ] {
+                    let flag = if current == shape { MF_CHECKED } else { MF_UNCHECKED };
+                    let _ = AppendMenuW(sub, MF_STRING | flag, id, text);
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Icon shape"));
+            }
             let _ = AppendMenuW(menu, MF_STRING | startup_flag, STARTUP, w!("Start with Windows"));
             if let Ok(sub) = CreatePopupMenu() {
                 let setting = self.cfg.display.trim().to_lowercase();
@@ -1359,6 +1389,21 @@ impl Dock {
                 } else if !self.hovering {
                     self.schedule_tuck();
                 }
+            }
+            (HIDE_TASKBAR, _) => {
+                self.cfg.hide_taskbar = !self.cfg.hide_taskbar;
+                self.cfg_text = self.cfg.save();
+                crate::taskbar::apply(self.cfg.hide_taskbar);
+            }
+            (SHAPE_SQUIRCLE | SHAPE_CIRCLE | SHAPE_ORIGINAL, _) => {
+                self.cfg.icon_shape = match cmd {
+                    SHAPE_CIRCLE => "circle",
+                    SHAPE_ORIGINAL => "original",
+                    _ => "squircle",
+                }
+                .into();
+                self.cfg_text = self.cfg.save();
+                self.rebuild();
             }
             (QUIT, _) => unsafe { PostQuitMessage(0) },
             (DISPLAY_MAIN, _) => self.set_display("main".into()),

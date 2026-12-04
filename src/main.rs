@@ -14,6 +14,7 @@ mod apps;
 mod config;
 mod dock;
 mod gfx;
+mod taskbar;
 
 use dock::*;
 use std::cell::RefCell;
@@ -36,6 +37,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// A smart-hide check is already scheduled (so window moves don't keep postponing it).
 static SMART_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Broadcast when Explorer (and so the taskbar) restarts.
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 thread_local! {
     static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
@@ -135,7 +138,9 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 TIMER_CONFIG => {
                     for_each_dock(|d| d.reload_config());
                     sync_docks();
+                    taskbar::apply(config::Config::load().0.hide_taskbar);
                 }
+                TIMER_TASKBAR => taskbar::rehide(),
                 TIMER_REBUILD => {
                     sync_docks();
                     for_each_dock(|d| d.rebuild());
@@ -159,6 +164,11 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => unsafe {
             SetTimer(hwnd, TIMER_REBUILD, 400, None);
             DefWindowProcW(hwnd, msg, wp, lp)
+        },
+        _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => unsafe {
+            // Explorer restarted and brought a fresh taskbar: hide it again once it's settled.
+            SetTimer(hwnd, TIMER_TASKBAR, 500, None);
+            LRESULT(0)
         },
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -238,6 +248,11 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
         return;
     }
     unsafe {
+        if event == EVENT_OBJECT_SHOW && taskbar::is_hidden() && taskbar::is_taskbar(hwnd) {
+            // Windows brought the taskbar back (e.g. Win key): hide it again right away.
+            SetTimer(controller(), TIMER_TASKBAR, 30, None);
+            return;
+        }
         if event == EVENT_OBJECT_LOCATIONCHANGE {
             // A window moved or resized (also maximize/restore). Check smart hide at most
             // every 100 ms, so it keeps up while a window is being dragged.
@@ -333,7 +348,13 @@ fn main() {
 
         let engine = gfx::Engine::new().unwrap_or_else(|e| fatal(&format!("Graphics setup failed.\n\n{e}")));
         ENGINE.with(|e| *e.borrow_mut() = Some(engine));
-        config::Config::load(); // creates the settings file on first run
+        let (cfg, _) = config::Config::load(); // creates the settings file on first run
+        if cfg.hide_taskbar {
+            taskbar::apply(true);
+        } else {
+            taskbar::ensure_visible();
+        }
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         sync_docks();
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -355,5 +376,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
         DOCKS.with(|d| d.borrow_mut().clear());
+        // Always give the taskbar back on the way out.
+        taskbar::apply(false);
     }
 }

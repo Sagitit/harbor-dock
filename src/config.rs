@@ -47,6 +47,12 @@ pub struct Config {
     /// With auto_hide on: only hide when a window is in the dock's way (overlaps it).
     /// When nothing covers the dock, it stays visible.
     pub smart_hide: bool,
+    /// Give every app icon the same outline: "squircle" (rounded square), "circle" or "original".
+    pub icon_shape: String,
+    /// Tile colour behind icons when icon_shape isn't "original": "auto" (from each icon) or #RRGGBBAA.
+    pub icon_background: String,
+    /// Hide the Windows taskbar completely while Harbor Dock runs (it comes back when you quit).
+    pub hide_taskbar: bool,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
@@ -87,6 +93,9 @@ impl Default for Config {
             auto_hide: false,
             auto_hide_delay_ms: 400,
             smart_hide: true,
+            icon_shape: "squircle".into(),
+            icon_background: "auto".into(),
+            hide_taskbar: false,
             display: "main".into(),
             only_this_display_apps: false,
             pinned: Vec::new(),
@@ -190,7 +199,7 @@ fn default_pins() -> Vec<PinnedApp> {
 }
 
 pub fn write_help_file() {
-    let help = r#"HARBOR DOCK - HOW TO CUSTOMIZE
+    let help = r##"HARBOR DOCK - HOW TO CUSTOMIZE
 ================================
 
 Right-click the dock and choose "Customize..." to open config.json.
@@ -223,6 +232,16 @@ SETTINGS
                      in the dock's way, e.g. a maximized app. When nothing covers the dock it
                      stays visible. false = always hide when the mouse leaves.
                      (Also in the right-click menu: "Only hide when a window is in the way".)
+  icon_shape         Give every app icon the same outline:
+                       "squircle"  rounded square, like macOS / iPhone (default)
+                       "circle"    round tiles
+                       "original"  each app's own icon, untouched
+                     (Also in the right-click menu: "Icon shape".)
+  icon_background    Tile colour behind icons: "auto" picks a colour from each icon,
+                     or set one colour for all, e.g. "#2C2C2EFF" (dark) or "#F2F2F7FF" (light).
+  hide_taskbar       true/false: hide the Windows taskbar while the dock runs. It comes back
+                     when you quit the dock or turn this off.
+                     (Also in the right-click menu: "Hide Windows taskbar".)
   display            Which screen(s) get a dock: "main", "all", or a display number such as "2"
                      (displays are numbered left to right). Easier: right-click the dock and use
                      "Show dock on".
@@ -237,6 +256,6 @@ PINNED APPS
   Note the double backslashes. Paths can be a program (.exe), a shortcut (.lnk),
   or a Store app as shell:AppsFolder\<AppID>.
   Change the order of the entries to change the order on the dock.
-"#;
+"##;
     let _ = std::fs::write(config_dir().join("HOW-TO-CUSTOMIZE.txt"), help);
 }

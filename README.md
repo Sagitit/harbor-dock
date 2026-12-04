@@ -21,6 +21,10 @@ engine (the same GPU animation layer WinUI is built on).
 - **Smart hide** (on by default with auto-hide): the dock only hides when a window is in its way,
   such as a maximized app. When nothing covers it, it stays visible. Turn it off in the
   right-click menu ("Only hide when a window is in the way") to always hide.
+- **Icon shape:** every app icon sits on the same rounded-square tile by default, so the dock
+  looks tidy. Right-click → **Icon shape** to pick Rounded square, Circle, or Original.
+- **Hide Windows taskbar:** right-click → **Hide Windows taskbar** to hide it while the dock runs.
+  It comes back when you untick it or quit the dock.
 - **Several screens:** right-click the dock → **Show dock on** → Main display, All displays, or
   one specific display (numbered left to right). With a dock on every display, tick
   **Each dock shows only apps on its display** so each dock lists just the windows on that screen
@@ -55,5 +59,4 @@ The new .exe is written to `C:\Users\<you>\.harbor-dock-build\release\harbor-doc
 ## Known limits (prototype)
 
 - Bottom edge only.
-- The Windows taskbar stays. To hide it, turn on "Automatically hide the taskbar" in Windows Settings.
 - No right-click jump lists (recent files) yet.

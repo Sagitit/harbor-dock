@@ -134,8 +134,14 @@ impl Gfx {
         )
     }
 
-    /// Draws an icon (premultiplied BGRA pixels) scaled into a square surface of `px` pixels.
-    pub fn icon_surface(&self, pixels: &[u8], w: u32, h: u32, px: f32) -> Result<CompositionDrawingSurface> {
+    /// Draws an icon (premultiplied BGRA pixels) into a square surface of `px` pixels,
+    /// either as-is or on a uniform tile so every app has the same outline.
+    pub fn icon_surface(&self, pixels: &[u8], w: u32, h: u32, px: f32, shape: IconShape, tile: Option<(u8, u8, u8, u8)>) -> Result<CompositionDrawingSurface> {
+        if shape != IconShape::Original {
+            if let Some(info) = analyze(pixels, w, h) {
+                return self.tiled_icon(pixels, w, h, px, shape, tile, &info);
+            }
+        }
         let surface = self.new_surface(px, px)?;
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
@@ -166,6 +172,98 @@ impl Gfx {
                 );
             }
             interop.EndDraw()?;
+        }
+        Ok(surface)
+    }
+
+    /// The tile look: a rounded-square (or round) tile in a colour taken from the icon.
+    /// Icons that already fill a square are trimmed to the tile; others sit centred on it.
+    fn tiled_icon(&self, pixels: &[u8], w: u32, h: u32, px: f32, shape: IconShape, tile: Option<(u8, u8, u8, u8)>, info: &IconInfo) -> Result<CompositionDrawingSurface> {
+        let surface = self.new_surface(px, px)?;
+        unsafe {
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut off = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let result = (|| -> Result<()> {
+                let inset = (px * 0.04).round();
+                let (l, t) = (off.x as f32 + inset, off.y as f32 + inset);
+                let ts = px - inset * 2.0;
+                let factory = ctx.GetFactory()?;
+                let geom: ID2D1Geometry = match shape {
+                    IconShape::Circle => factory
+                        .CreateEllipseGeometry(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: l + ts / 2.0, y: t + ts / 2.0 }, radiusX: ts / 2.0, radiusY: ts / 2.0 })?
+                        .cast()?,
+                    _ => squircle(&factory, l, t, ts)?.cast()?,
+                };
+
+                // Tile colour: the setting, else the icon's own edge colour (full-square icons),
+                // else a soft tint of the icon's colour (light, or dark for very light icons).
+                let bg = match tile {
+                    Some((r, g, b, a)) => [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0],
+                    None if info.full_bleed => [info.edge[0], info.edge[1], info.edge[2], 1.0],
+                    None if luminance(info.avg) > 0.72 => mix(info.avg, [0.17, 0.17, 0.18], 0.85),
+                    None => mix(info.avg, [0.95, 0.95, 0.96], 0.80),
+                };
+                let shade = |d: f32| D2D1_COLOR_F { r: (bg[0] + d).clamp(0.0, 1.0), g: (bg[1] + d).clamp(0.0, 1.0), b: (bg[2] + d).clamp(0.0, 1.0), a: bg[3] };
+                let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: shade(0.05) }, D2D1_GRADIENT_STOP { position: 1.0, color: shade(-0.05) }];
+                let rt: &ID2D1RenderTarget = &ctx;
+                let stops = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                let fill = ctx.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: l, y: t }, endPoint: D2D_POINT_2F { x: l, y: t + ts } },
+                    None,
+                    &stops,
+                )?;
+                ctx.FillGeometry(&geom, &fill, None::<&ID2D1Brush>);
+
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: ManuallyDrop::new(None),
+                };
+                let bmp = ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const _), w * 4, &props)?;
+                let [bx0, by0, bx1, by1] = info.bbox;
+                let (bw, bh) = (bx1 - bx0, by1 - by0);
+                if info.full_bleed {
+                    // Fill the whole tile with the icon, trimmed to the tile's outline.
+                    let s = (ts / bw).max(ts / bh);
+                    let (dx, dy) = (l + (ts - bw * s) / 2.0 - bx0 * s, t + (ts - bh * s) / 2.0 - by0 * s);
+                    let brush = ctx.CreateBitmapBrush(
+                        &bmp,
+                        Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                            interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        }),
+                        Some(&D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: dx, M32: dy } }),
+                    )?;
+                    ctx.FillGeometry(&geom, &brush, None::<&ID2D1Brush>);
+                } else {
+                    // Centre the (trimmed) icon on the tile with some breathing room.
+                    let content = ts * if shape == IconShape::Circle { 0.62 } else { 0.68 };
+                    let s = (content / bw).min(content / bh);
+                    let (dw, dh) = (bw * s, bh * s);
+                    let (x, y) = (l + (ts - dw) / 2.0, t + (ts - dh) / 2.0);
+                    ctx.DrawBitmap(
+                        &bmp,
+                        Some(&D2D_RECT_F { left: x, top: y, right: x + dw, bottom: y + dh }),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        Some(&D2D_RECT_F { left: bx0, top: by0, right: bx1, bottom: by1 }),
+                        None,
+                    );
+                }
+                // A faint rim so tiles stay distinct from a similar-coloured dock.
+                let rim = if luminance([bg[0], bg[1], bg[2]]) > 0.5 { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.10 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.12 } };
+                let rim = ctx.CreateSolidColorBrush(&rim, None)?;
+                ctx.DrawGeometry(&geom, &rim, (px / 128.0).max(1.0), None::<&ID2D1StrokeStyle>);
+                Ok(())
+            })();
+            interop.EndDraw()?;
+            result?;
         }
         Ok(surface)
     }
@@ -237,6 +335,136 @@ impl Gfx {
             Ok((w, h))
         }
     }
+}
+
+/// How icons are framed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum IconShape {
+    /// Each app's own icon, untouched.
+    Original,
+    /// Every icon on the same rounded-square tile (macOS / iOS style).
+    Squircle,
+    /// Every icon on the same round tile.
+    Circle,
+}
+
+impl IconShape {
+    pub fn from_setting(s: &str) -> IconShape {
+        match s.trim().to_lowercase().as_str() {
+            "original" | "none" => IconShape::Original,
+            "circle" | "round" => IconShape::Circle,
+            _ => IconShape::Squircle,
+        }
+    }
+}
+
+/// What an icon looks like: where its visible part is and what colours it has.
+struct IconInfo {
+    /// Visible area [left, top, right, bottom] in pixels (transparent padding trimmed).
+    bbox: [f32; 4],
+    /// Already a solid square (fills its visible area), so it can be trimmed to the tile.
+    full_bleed: bool,
+    /// Average colour of the visible pixels, 0..1 RGB.
+    avg: [f32; 3],
+    /// Average colour along the edges of the visible area.
+    edge: [f32; 3],
+}
+
+fn analyze(px: &[u8], w: u32, h: u32) -> Option<IconInfo> {
+    let (w, h) = (w as usize, h as usize);
+    if px.len() < w * h * 4 || w == 0 || h == 0 {
+        return None;
+    }
+    let a = |x: usize, y: usize| px[(y * w + x) * 4 + 3];
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    let mut sum = [0f64; 3];
+    let mut wsum = 0f64;
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let al = px[i + 3];
+            if al > 20 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+                // Premultiplied BGRA: summing the raw channels weights each pixel by its alpha.
+                sum[0] += px[i + 2] as f64;
+                sum[1] += px[i + 1] as f64;
+                sum[2] += px[i] as f64;
+                wsum += al as f64;
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 || wsum == 0.0 {
+        return None;
+    }
+    let (bw, bh) = (x1 - x0, y1 - y0);
+    let mut solid = 0usize;
+    let mut esum = [0f64; 3];
+    let mut ecount = 0f64;
+    let ring = ((bw.min(bh) as f32) * 0.06).ceil().max(1.0) as usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if a(x, y) >= 200 {
+                solid += 1;
+                let on_edge = x < x0 + ring || x >= x1 - ring || y < y0 + ring || y >= y1 - ring;
+                if on_edge {
+                    let i = (y * w + x) * 4;
+                    let al = px[i + 3] as f64;
+                    esum[0] += px[i + 2] as f64 / al;
+                    esum[1] += px[i + 1] as f64 / al;
+                    esum[2] += px[i] as f64 / al;
+                    ecount += 1.0;
+                }
+            }
+        }
+    }
+    let coverage = solid as f32 / (bw * bh) as f32;
+    let aspect = bw as f32 / bh as f32;
+    let avg = [(sum[0] / wsum) as f32, (sum[1] / wsum) as f32, (sum[2] / wsum) as f32];
+    let edge = if ecount > 0.0 {
+        [(esum[0] / ecount) as f32, (esum[1] / ecount) as f32, (esum[2] / ecount) as f32]
+    } else {
+        avg
+    };
+    Some(IconInfo {
+        bbox: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+        full_bleed: coverage >= 0.86 && (0.85..=1.18).contains(&aspect),
+        avg,
+        edge,
+    })
+}
+
+/// A "squircle": the smooth rounded square used by iOS / macOS app icons.
+fn squircle(factory: &ID2D1Factory, l: f32, t: f32, size: f32) -> Result<ID2D1PathGeometry> {
+    unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        let (r, cx, cy) = (size / 2.0, l + size / 2.0, t + size / 2.0);
+        let n = 5.0f32; // superellipse exponent: higher = squarer
+        let pts: Vec<D2D_POINT_2F> = (0..128)
+            .map(|i| {
+                let th = i as f32 / 128.0 * std::f32::consts::TAU;
+                let (c, s) = (th.cos(), th.sin());
+                D2D_POINT_2F { x: cx + r * c.signum() * c.abs().powf(2.0 / n), y: cy + r * s.signum() * s.abs().powf(2.0 / n) }
+            })
+            .collect();
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&pts[1..]);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(path)
+    }
+}
+
+fn luminance(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Blend colour `a` toward `b` by `t` (0..1); returns RGBA with full opacity.
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 4] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 1.0]
 }
 
 fn create_d3d_device() -> Result<ID3D11Device> {
