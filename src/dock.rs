@@ -718,10 +718,14 @@ impl Dock {
             x += w + m.gap;
         }
         let range = self.cfg.magnify_range * (m.base + m.gap);
+        // Past the last app (over the clock and tray) the magnification dies away quickly,
+        // so the last icon doesn't grow while you're using the tray.
+        let apps_end = x0 + total_rest;
+        let mouse_mag = mouse.map(|mx| if extra > 0.0 && mx > apps_end { mx + 4.0 * (mx - apps_end) } else { mx });
         let scales: Vec<f32> = kinds
             .iter()
             .enumerate()
-            .map(|(i, k)| match (k, mouse) {
+            .map(|(i, k)| match (k, mouse_mag) {
                 (Some(_), Some(mx)) => {
                     let t = ((mx - (x0 + rest_start[i] + m.base / 2.0)).abs() / range).min(1.0);
                     1.0 + (m.mag - 1.0) * (0.5 + 0.5 * (std::f32::consts::PI * t).cos())
