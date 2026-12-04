@@ -75,6 +75,14 @@ pub struct Item {
     sprite: SpriteVisual,
     dot: SpriteVisual,
     fresh: bool,
+    /// Live values the compositor reads every frame (see `bind_item`):
+    /// R = resting centre x, C = magnified centre x, S = magnified scale,
+    /// Y = top of the icon, Lift = extra scale while dragged, A = appear (0..1).
+    props: CompositionPropertySet,
+    r: f32,
+    y: f32,
+    lift: f32,
+    appear: f32,
 }
 
 #[derive(Default, Clone)]
@@ -107,6 +115,16 @@ pub struct Dock {
     win_w: f32,
     monitor: RECT,
     anims: Option<ImplicitAnimationCollection>,
+    /// Fade-only animations for the label (it jumps straight to the icon under the mouse).
+    label_anims: Option<ImplicitAnimationCollection>,
+    /// Shared live values: H = hover amount (0 rest .. 1 magnified), L/R = resting plate
+    /// edges, ML/MR = magnified plate edges, SR/SC = divider x at rest / magnified.
+    g: Option<CompositionPropertySet>,
+    h: f32,
+    pl: f32,
+    pr: f32,
+    sr: f32,
+    sep_visible: bool,
     plate: Option<ContainerVisual>,
     separator: Option<SpriteVisual>,
     label: Option<SpriteVisual>,
@@ -154,6 +172,13 @@ impl Dock {
             win_w: 0.0,
             monitor: RECT::default(),
             anims: None,
+            label_anims: None,
+            g: None,
+            h: 0.0,
+            pl: 0.0,
+            pr: 0.0,
+            sr: 0.0,
+            sep_visible: false,
             plate: None,
             separator: None,
             label: None,
@@ -249,11 +274,32 @@ impl Dock {
             self.icon_cache_px = icon_px;
         }
         let anims = self.gfx.implicit_animations(self.cfg.animation_ms)?;
+        let label_anims = self.gfx.implicit_animations(self.cfg.animation_ms)?;
+        for k in ["Offset", "Scale", "Size"] {
+            let _ = label_anims.Remove(&HSTRING::from(k));
+        }
+
+        // Shared live values. Magnification is evaluated by the compositor every frame from
+        // these, so it tracks the mouse exactly instead of restarting an animation per move.
+        let g = c.CreatePropertySet()?;
+        let mid = self.win_w / 2.0;
+        for (k, v) in [("H", 0.0), ("L", mid), ("R", mid), ("ML", mid), ("MR", mid), ("SR", 0.0), ("SC", 0.0)] {
+            g.InsertScalar(&HSTRING::from(k), v)?;
+        }
+        self.h = 0.0;
+        self.pl = mid;
+        self.pr = mid;
+        self.sr = 0.0;
+        self.sep_visible = false;
 
         // Dock background ("plate"): blurred backdrop + tint + hairline border, rounded.
         let plate = c.CreateContainerVisual()?;
-        plate.SetOffset(v3(self.win_w / 2.0, m.win_h - m.plate_h, 0.0))?;
+        plate.SetOffset(v3(mid, m.win_h - m.plate_h, 0.0))?;
         plate.SetSize(v2(0.0, m.plate_h))?;
+        let left = "(g.L + g.H * (g.ML - g.L))";
+        let right = "(g.R + g.H * (g.MR - g.R))";
+        bind(&c, &plate, "Offset", &format!("Vector3({left}, {}, 0)", m.win_h - m.plate_h), &[("g", &g)])?;
+        bind(&c, &plate, "Size", &format!("Vector2({right} - {left}, {})", m.plate_h), &[("g", &g)])?;
         let r = self.cfg.corner_radius * m.s;
         let rr = v2(r, r);
         let clip = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, 0.0, m.plate_h, rr, rr, rr, rr)?;
@@ -292,7 +338,6 @@ impl Dock {
             sv.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
             plate.Children()?.InsertAtTop(&sv)?;
         }
-        plate.SetImplicitAnimations(&anims)?;
         // The whole dock slides down/up as one piece for auto-hide.
         self.tucked = false;
         root.SetOffset(v3(0.0, 0.0, 0.0))?;
@@ -301,8 +346,11 @@ impl Dock {
 
         let sep = c.CreateSpriteVisual()?;
         sep.SetBrush(&c.CreateColorBrushWithColor(color((border_col.0, border_col.1, border_col.2, border_col.3.max(60))))?)?;
-        sep.SetSize(v2(m.s.max(1.0).round(), (m.base * 0.62).round()))?;
+        let sep_size = v2(m.s.max(1.0).round(), (m.base * 0.62).round());
+        sep.SetSize(sep_size)?;
         sep.SetOpacity(0.0)?;
+        let sep_y = (m.win_h - m.plate_h / 2.0 - sep_size.Y / 2.0).round();
+        bind(&c, &sep, "Offset", &format!("Vector3(g.SR + g.H * (g.SC - g.SR) - {}, {sep_y}, 0)", sep_size.X / 2.0), &[("g", &g)])?;
         sep.SetImplicitAnimations(&anims)?;
         root.Children()?.InsertAtTop(&sep)?;
 
@@ -310,7 +358,7 @@ impl Dock {
         let label = c.CreateSpriteVisual()?;
         label.SetBrush(&c.CreateSurfaceBrushWithSurface(&label_surface)?)?;
         label.SetOpacity(0.0)?;
-        label.SetImplicitAnimations(&anims)?;
+        label.SetImplicitAnimations(&label_anims)?;
         root.Children()?.InsertAtTop(&label)?;
 
         self.plate = Some(plate);
@@ -318,7 +366,17 @@ impl Dock {
         self.label = Some(label);
         self.label_surface = Some(label_surface);
         self.anims = Some(anims);
+        self.label_anims = Some(label_anims);
+        self.g = Some(g);
         Ok(())
+    }
+
+    /// Vertical positions: (top of a resting icon, running-dot diameter, running-dot top).
+    fn rows(&self) -> (f32, f32, f32) {
+        let m = self.metrics();
+        let dot_d = (4.0 * m.s).round();
+        let dot_y = (m.win_h - m.pad / 2.0 - dot_d / 2.0).round().min(m.win_h - dot_d);
+        (m.win_h - m.pad - m.base, dot_d, dot_y)
     }
 
     fn icon_surface(&mut self, paths: &[String]) -> Option<CompositionDrawingSurface> {
@@ -344,7 +402,6 @@ impl Dock {
         let slot = c.CreateContainerVisual()?;
         slot.SetSize(v2(m.base, m.base))?;
         slot.SetCenterPoint(v3(m.base / 2.0, m.base, 0.0))?;
-        slot.SetScale(v3(0.01, 0.01, 1.0))?;
         let sprite = c.CreateSpriteVisual()?;
         sprite.SetSize(v2(m.base, m.base))?;
         if let Some(surface) = self.icon_surface(&spec.icon_paths) {
@@ -361,7 +418,26 @@ impl Dock {
         let children = self.gfx.root.Children()?;
         children.InsertBelow(&slot, &label)?;
         children.InsertBelow(&dot, &label)?;
+
+        // Position and size are formulas the compositor evaluates each frame.
+        let (icon_y, dot_d, dot_y) = self.rows();
+        let g = self.g.clone().expect("scene built");
+        let props = c.CreatePropertySet()?;
+        for (k, v) in [("R", self.win_w / 2.0), ("C", self.win_w / 2.0), ("S", 1.0), ("Y", icon_y), ("Lift", 0.0), ("A", 0.0)] {
+            props.InsertScalar(&HSTRING::from(k), v)?;
+        }
+        let x = "(p.R + g.H * (p.C - p.R))";
+        let k = "(p.A * (1 + g.H * (p.S - 1) + p.Lift))";
+        let refs: [(&str, &CompositionPropertySet); 2] = [("p", &props), ("g", &g)];
+        bind(&c, &slot, "Offset", &format!("Vector3({x} - {}, p.Y, 0)", m.base / 2.0), &refs)?;
+        bind(&c, &slot, "Scale", &format!("Vector3({k}, {k}, 1)"), &refs)?;
+        bind(&c, &dot, "Offset", &format!("Vector3({x} - {}, {dot_y}, 0)", dot_d / 2.0), &refs)?;
         Ok(Item {
+            props,
+            r: f32::NAN,
+            y: icon_y,
+            lift: 0.0,
+            appear: 0.0,
             key: spec.key,
             name: spec.name,
             launch: spec.launch,
@@ -617,51 +693,80 @@ impl Dock {
         layout
     }
 
+    /// Feeds the layout to the compositor. Resting positions glide when they change (apps
+    /// opening, reordering); magnified positions are written directly on every mouse move and
+    /// blended in by the hover amount H, which itself glides once on enter and once on leave.
     fn apply(&mut self, mouse: Option<f32>) {
         let l = self.compute(mouse);
+        let rest = if mouse.is_some() { self.compute(None) } else { l.clone() };
         let m = self.metrics();
-        let icon_y = m.win_h - m.pad - m.base;
-        let dot_d = (4.0 * m.s).round();
-        let dot_y = (m.win_h - m.pad / 2.0 - dot_d / 2.0).round().min(m.win_h - dot_d);
+        let (icon_y, _, _) = self.rows();
+        let Some(g) = self.g.clone() else { return };
+        let c = self.gfx.compositor.clone();
+        let dur = self.cfg.animation_ms;
         let anims = self.anims.clone();
         let drag = self.drag.filter(|d| d.active);
+
+        glide(&c, &g, "H", &mut self.h, if mouse.is_some() { 1.0 } else { 0.0 }, dur);
+
         for (i, it) in self.items.iter_mut().enumerate() {
-            let (c, s) = (l.centers[i], l.scales[i]);
+            let p = &it.props;
             if let Some(d) = drag.filter(|d| d.item == i) {
                 // The dragged icon sticks to the mouse, lifted slightly; faded when it will be removed.
-                let y = (d.pos.1 - m.base / 2.0).clamp(0.0, icon_y);
-                let _ = it.slot.SetOffset(v3(d.pos.0 - m.base / 2.0, y, 0.0));
-                let _ = it.slot.SetScale(v3(1.08, 1.08, 1.0));
+                snap(p, "R", &mut it.r, d.pos.0);
+                set(p, "C", d.pos.0);
+                snap(p, "Y", &mut it.y, (d.pos.1 - m.base / 2.0).clamp(0.0, icon_y));
+                snap(p, "Lift", &mut it.lift, 0.08);
                 let _ = it.slot.SetOpacity(if d.remove { 0.4 } else { 1.0 });
-                let _ = it.dot.SetOffset(v3((c - dot_d / 2.0).round(), dot_y, 0.0));
                 continue;
             }
-            let _ = it.slot.SetOffset(v3(c - m.base / 2.0, icon_y, 0.0));
-            let _ = it.dot.SetOffset(v3((c - dot_d / 2.0).round(), dot_y, 0.0));
             if it.fresh {
+                // New icon: appear in place, growing from nothing.
                 it.fresh = false;
+                snap(p, "R", &mut it.r, rest.centers[i]);
+                set(p, "C", l.centers[i]);
+                glide(&c, p, "A", &mut it.appear, 1.0, dur);
                 if let Some(a) = &anims {
                     let _ = it.slot.SetImplicitAnimations(a);
                     let _ = it.dot.SetImplicitAnimations(a);
                 }
+            } else {
+                glide(&c, p, "R", &mut it.r, rest.centers[i], dur);
             }
-            let _ = it.slot.SetScale(v3(s, s, 1.0));
+            if mouse.is_some() {
+                set(p, "C", l.centers[i]);
+                set(p, "S", l.scales[i]);
+            }
+            glide(&c, p, "Y", &mut it.y, icon_y, dur);
+            glide(&c, p, "Lift", &mut it.lift, 0.0, dur);
         }
+
         if let Some(sep) = &self.separator {
-            match l.sep_x {
-                Some(x) => {
-                    let sz = sep.Size().unwrap_or_default();
-                    let _ = sep.SetOffset(v3((x - sz.X / 2.0).round(), (m.win_h - m.plate_h / 2.0 - sz.Y / 2.0).round(), 0.0));
+            match (l.sep_x, rest.sep_x) {
+                (Some(x), Some(rx)) => {
+                    if self.sep_visible {
+                        glide(&c, &g, "SR", &mut self.sr, rx, dur);
+                    } else {
+                        snap(&g, "SR", &mut self.sr, rx);
+                    }
+                    if mouse.is_some() || !self.sep_visible {
+                        set(&g, "SC", x);
+                    }
+                    self.sep_visible = true;
                     let _ = sep.SetOpacity(1.0);
                 }
-                None => {
+                _ => {
+                    self.sep_visible = false;
                     let _ = sep.SetOpacity(0.0);
                 }
             }
         }
-        if let Some(p) = &self.plate {
-            let _ = p.SetOffset(v3(l.left.round(), m.win_h - m.plate_h, 0.0));
-            let _ = p.SetSize(v2((l.right - l.left).round(), m.plate_h));
+
+        glide(&c, &g, "L", &mut self.pl, rest.left.round(), dur);
+        glide(&c, &g, "R", &mut self.pr, rest.right.round(), dur);
+        if mouse.is_some() {
+            set(&g, "ML", l.left);
+            set(&g, "MR", l.right);
         }
         self.layout = l;
     }
@@ -696,7 +801,7 @@ impl Dock {
                 // Appear in place rather than sliding in from the previous position.
                 let _ = label.SetImplicitAnimations(None::<&ImplicitAnimationCollection>);
                 self.position_label(i);
-                if let Some(a) = &self.anims {
+                if let Some(a) = &self.label_anims {
                     let _ = label.SetImplicitAnimations(a);
                 }
                 let _ = label.SetOpacity(1.0);
@@ -1257,6 +1362,52 @@ fn target_matches(t: &Target, w: &WinInfo) -> bool {
     }
     // Same program file name: covers apps launched through an updater or kept in versioned folders.
     t.exe_name.as_ref().is_some_and(|n| !n.is_empty() && n != "update.exe" && *n == apps::file_name(&w.exe))
+}
+
+// ---------------------------------------------------------------- live values
+
+/// Makes `property` of `target` follow `expr`, evaluated by the compositor every frame.
+fn bind<T: Interface>(c: &Compositor, target: &T, property: &str, expr: &str, refs: &[(&str, &CompositionPropertySet)]) -> Result<()> {
+    let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+    for (name, set) in refs {
+        ex.SetReferenceParameter(&HSTRING::from(*name), *set)?;
+    }
+    target.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from(property), &ex)
+}
+
+/// Writes a live value immediately (shown on the next frame).
+fn set(p: &CompositionPropertySet, name: &str, v: f32) {
+    let _ = p.InsertScalar(&HSTRING::from(name), v);
+}
+
+/// Jumps a live value to `v`, cancelling any glide in progress.
+fn snap(p: &CompositionPropertySet, name: &str, last: &mut f32, v: f32) {
+    let n = HSTRING::from(name);
+    let _ = p.StopAnimation(&n);
+    let _ = p.InsertScalar(&n, v);
+    *last = v;
+}
+
+/// Glides a live value to `v` (from wherever it is now). Does nothing if already heading there.
+fn glide(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32, v: f32, duration_ms: u32) {
+    if (*last - v).abs() < 0.01 {
+        return;
+    }
+    if duration_ms == 0 {
+        snap(p, name, last, v);
+        return;
+    }
+    *last = v;
+    let run = || -> Result<()> {
+        let ease = c.CreateCubicBezierEasingFunction(v2(0.2, 0.8), v2(0.25, 1.0))?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrameWithEasingFunction(1.0, v, &ease)?;
+        a.SetDuration(ms(duration_ms))?;
+        p.StartAnimation(&HSTRING::from(name), &a)
+    };
+    if run().is_err() {
+        snap(p, name, last, v);
+    }
 }
 
 fn startup_enabled() -> bool {
