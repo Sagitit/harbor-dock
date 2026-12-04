@@ -15,6 +15,7 @@ mod config;
 mod dock;
 mod gfx;
 mod preview;
+mod minanim;
 mod snapshot;
 mod taskbar;
 
@@ -175,6 +176,19 @@ extern "system" fn preview_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+/// The minimize-effect window: shows the animation only; never takes the mouse or focus.
+extern "system" fn lamp_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            minanim::on_timer(hwnd);
+            LRESULT(0)
+        }
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
 /// Messages for the hidden controller window: things that concern every dock.
 extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -228,12 +242,11 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return LRESULT(0);
             }
             let target = unsafe { (*info).hwnd };
-            let mut rect = None;
-            DOCKS.with(|d| {
-                if let Ok(docks) = d.try_borrow() {
-                    rect = docks.iter().find_map(|dock| dock.icon_rect_for(target));
-                }
-            });
+            let rect = dock::icon_spot(target);
+            if let (Some(r), Some(engine)) = (rect, ENGINE.with(|e| e.borrow().clone())) {
+                // Draw the magic-lamp effect into (or out of) the icon.
+                minanim::play(&engine, target, r);
+            }
             match rect {
                 Some(r) => {
                     let s = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
@@ -269,6 +282,7 @@ fn sync_docks() {
         docks.retain(|dock| {
             let keep = wanted.contains(&dock.hmon);
             if !keep {
+                dock::forget_icon_spots(dock.hwnd);
                 unsafe {
                     let _ = DestroyWindow(dock.hwnd);
                 }
@@ -421,6 +435,12 @@ fn main() {
             hCursor: cursor,
             ..Default::default()
         });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(lamp_wndproc),
+            hInstance: HINSTANCE(instance.0),
+            lpszClassName: w!("HarborDockLamp"),
+            ..Default::default()
+        });
         // Hidden top-level window: receives display/setting broadcasts that message-only windows miss.
         let ctl = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -440,6 +460,7 @@ fn main() {
         CONTROLLER_HWND.store(ctl.0 as isize, Ordering::Relaxed);
 
         let engine = gfx::Engine::new().unwrap_or_else(|e| fatal(&format!("Graphics setup failed.\n\n{e}")));
+        minanim::prepare(&engine);
         ENGINE.with(|e| *e.borrow_mut() = Some(engine));
         let (cfg, _) = config::Config::load(); // creates the settings file on first run
         if cfg.hide_taskbar {

@@ -35,6 +35,22 @@ pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
 /// The hidden controller window (see main.rs).
 pub static CONTROLLER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+thread_local! {
+    /// Where each open window's app icon sits on screen, per dock: kept ready so Windows can be
+    /// told at any moment (even mid-click, while a dock is busy) where a window minimizes to.
+    static ICON_SPOTS: std::cell::RefCell<HashMap<isize, Vec<(isize, RECT)>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// The dock icon a window minimizes into, if any dock shows its app.
+pub fn icon_spot(hwnd: HWND) -> Option<RECT> {
+    ICON_SPOTS.with(|s| s.borrow().values().flatten().find(|(h, _)| *h == hwnd.0 as isize).map(|(_, r)| *r))
+}
+
+/// A dock went away: forget its icon spots.
+pub fn forget_icon_spots(dock: HWND) {
+    ICON_SPOTS.with(|s| s.borrow_mut().remove(&(dock.0 as isize)));
+}
+
 pub struct Display {
     pub hmon: HMONITOR,
     pub rect: RECT,
@@ -586,6 +602,18 @@ impl Dock {
         self.update_fullscreen();
         self.update_smart_hide();
         self.sync_preview();
+        self.publish_icon_spots();
+    }
+
+    /// Records where each open window's icon sits (see icon_spot).
+    fn publish_icon_spots(&self) {
+        let spots: Vec<(isize, RECT)> = self
+            .items
+            .iter()
+            .flat_map(|it| it.windows.iter())
+            .filter_map(|&w| self.icon_rect_for(w).map(|r| (w.0 as isize, r)))
+            .collect();
+        ICON_SPOTS.with(|s| s.borrow_mut().insert(self.hwnd.0 as isize, spots));
     }
 
     fn running_spec(&mut self, key: String, w: &WinInfo) -> ItemSpec {
@@ -1091,7 +1119,7 @@ impl Dock {
 
     /// Where on screen the icon of the app that owns `hwnd` sits, so minimizing that window
     /// shrinks it into its own icon (like macOS), and restoring grows it back out of it.
-    pub fn icon_rect_for(&self, hwnd: HWND) -> Option<RECT> {
+    fn icon_rect_for(&self, hwnd: HWND) -> Option<RECT> {
         let i = self.items.iter().position(|it| it.windows.contains(&hwnd))?;
         let m = self.metrics();
         let mut wr = RECT::default();

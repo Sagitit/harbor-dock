@@ -1,0 +1,257 @@
+//! The "magic lamp" minimize effect (as in Compiz and macOS's genie): a minimizing window
+//! narrows into a funnel and pours into its app's dock icon; restoring plays it backwards.
+//!
+//! How: the dock takes a picture of the window the moment Windows asks where it minimizes to
+//! (it's still fully on screen then), cuts it into thin horizontal strips, and lets the
+//! compositor move them. Each strip's path is worked out up front from one progress value
+//! P (0 = window, 1 = inside the icon) and handed over as keyframes:
+//!   - first the window bends: rows near the icon narrow towards the icon's width,
+//!   - then it slides down into the icon, each row narrowing more the closer it gets.
+
+use crate::gfx::{Engine, Gfx, ms, v2, v3};
+use crate::snapshot;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+use windows::UI::Composition::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+/// Strips are about this many pixels tall: thinner = smoother curve.
+const STRIP_PX: f32 = 6.0;
+const MAX_STRIPS: usize = 140;
+/// Length of the whole effect.
+const DURATION_MS: u32 = 480;
+/// Share of the effect spent bending before the slide starts.
+const BEND: f32 = 0.35;
+const TIMER_DONE: usize = 1;
+/// Keyframes per strip path (the compositor draws straight lines between them).
+const STEPS: usize = 24;
+
+/// Ease-in-out timing (cubic bezier 0.45, 0, 0.55, 1): how far along the effect is at time t.
+fn ease(t: f32) -> f32 {
+    let (x1, y1, x2, y2) = (0.45f32, 0.0f32, 0.55f32, 1.0f32);
+    let bez = |a: f32, b: f32, u: f32| 3.0 * a * u * (1.0 - u) * (1.0 - u) + 3.0 * b * u * u * (1.0 - u) + u * u * u;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if bez(x1, x2, mid) < t { lo = mid } else { hi = mid }
+    }
+    bez(y1, y2, (lo + hi) / 2.0)
+}
+
+struct Lamp {
+    hwnd: HWND,
+    gfx: Gfx,
+    /// Last run (window, minimizing?, when): Windows asks twice per minimize.
+    last: Option<(isize, bool, Instant)>,
+}
+
+thread_local! {
+    static LAMP: RefCell<Option<Lamp>> = const { RefCell::new(None) };
+}
+
+/// `target` is about to minimize into (or restore out of) the dock icon at `icon`.
+pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT) {
+    unsafe {
+        // Windows switches the window's state just before asking: a window that is already
+        // marked minimized is on its way down; one that isn't is coming back up.
+        let minimizing = IsIconic(target).as_bool();
+        let Some(win) = (if minimizing { restored_rect(target) } else { frame_bounds(target) }) else { return };
+        let recent = LAMP.with(|l| {
+            l.borrow().as_ref().and_then(|l| l.last).is_some_and(|(h, m, t)| h == target.0 as isize && m == minimizing && t.elapsed().as_millis() < 400)
+        });
+        if recent {
+            return;
+        }
+        if minimizing {
+            // It's still showing where it was: grab that part of the screen right now.
+            snapshot::capture_screen_area(target, win);
+        }
+        let Some(snap) = snapshot::get(target) else {
+            return;
+        };
+        LAMP.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.is_none() {
+                *l = Lamp::new(engine);
+            }
+            if let Some(lamp) = l.as_mut() {
+                lamp.last = Some((target.0 as isize, minimizing, Instant::now()));
+                let _ = lamp.run(&snap, win, icon, minimizing);
+            }
+        });
+    }
+}
+
+/// Makes the effect window ahead of time, so it's ready the first time a window minimizes.
+pub fn prepare(engine: &Rc<Engine>) {
+    LAMP.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.is_none() {
+            *l = Lamp::new(engine);
+        }
+    });
+}
+
+/// TIMER_DONE on the effect window: put it away.
+pub fn on_timer(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_DONE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    LAMP.with(|l| {
+        if let Ok(l) = l.try_borrow() {
+            if let Some(lamp) = l.as_ref() {
+                let _ = lamp.gfx.root.Children().map(|k| k.RemoveAll());
+            }
+        }
+    });
+}
+
+impl Lamp {
+    fn new(engine: &Rc<Engine>) -> Option<Lamp> {
+        unsafe {
+            let instance = GetModuleHandleW(None).ok()?;
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                w!("HarborDockLamp"),
+                w!("Harbor Dock minimize effect"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                HINSTANCE(instance.0),
+                None,
+            )
+            .ok()?;
+            let no_round = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as *const _, 4);
+            let gfx = Gfx::new(engine, hwnd).ok()?;
+            Some(Lamp { hwnd, gfx, last: None })
+        }
+    }
+
+    fn run(&self, snap: &snapshot::Snap, win: RECT, icon: RECT, minimizing: bool) -> Result<()> {
+        let c = &self.gfx.compositor;
+        // The effect window covers the window and the icon.
+        let bx = win.left.min(icon.left) - 4;
+        let by = win.top.min(icon.top) - 4;
+        let bw = win.right.max(icon.right) + 4 - bx;
+        let bh = win.bottom.max(icon.bottom) + 4 - by;
+        let (wx, wy, ww, wh) = ((win.left - bx) as f32, (win.top - by) as f32, (win.right - win.left) as f32, (win.bottom - win.top) as f32);
+        let (ix, iy, iw, ih) = ((icon.left - bx) as f32, (icon.top - by) as f32, (icon.right - icon.left) as f32, (icon.bottom - icon.top) as f32);
+        let (wcx, icx) = (wx + ww / 2.0, ix + iw / 2.0);
+        // How far the funnel reaches: from the window's top down to the icon's top.
+        let span = (iy - wy).max(1.0);
+
+        let kids = self.gfx.root.Children()?;
+        kids.RemoveAll()?;
+
+        let n = ((wh / STRIP_PX) as usize).clamp(24, MAX_STRIPS).min(snap.h as usize).max(1);
+        let (hs, he) = (wh / n as f32, ih / n as f32);
+        // Each strip gets its own path, worked out here from one progress value P
+        // (0 = window, 1 = inside the icon) and handed to the compositor as keyframes.
+        let linear = c.CreateLinearEasingFunction()?;
+        for i in 0..n {
+            // This strip's rows of the snapshot.
+            let r0 = (i * snap.h as usize) / n;
+            let r1 = (((i + 1) * snap.h as usize) / n).max(r0 + 1).min(snap.h as usize);
+            let row_bytes = snap.w as usize * 4;
+            let pixels = &snap.pixels[r0 * row_bytes..r1 * row_bytes];
+            let surface = self.gfx.image_surface(pixels, snap.w, (r1 - r0) as u32)?;
+            let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+            brush.SetStretch(CompositionStretch::Fill)?;
+            let strip = c.CreateSpriteVisual()?;
+            strip.SetBrush(&brush)?;
+
+            let (ys, ye) = (wy + i as f32 * hs, iy + i as f32 * he);
+            // Where the strip is and how wide, at progress p.
+            let at = |p: f32| -> (windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector2) {
+                let bend = (p / BEND).clamp(0.0, 1.0);
+                let slide = ((p - BEND) / (1.0 - BEND)).clamp(0.0, 1.0);
+                let y = ys + (ye - ys) * slide;
+                let h = hs + (he - hs) * slide;
+                // How close the strip is to the icon, shaped into a smooth funnel.
+                let f = ((y + h / 2.0 - wy) / span).clamp(0.0, 1.0);
+                let k = bend * f * f * (3.0 - 2.0 * f);
+                let w = ww + (iw - ww) * k;
+                let cx = wcx + (icx - wcx) * k;
+                (v3(cx - w / 2.0, y, 0.0), v2(w, h + 1.0))
+            };
+            let offset = c.CreateVector3KeyFrameAnimation()?;
+            let size = c.CreateVector2KeyFrameAnimation()?;
+            for s in 0..=STEPS {
+                let t = s as f32 / STEPS as f32;
+                let e = ease(t);
+                let (o, z) = at(if minimizing { e } else { 1.0 - e });
+                offset.InsertKeyFrameWithEasingFunction(t, o, &linear)?;
+                size.InsertKeyFrameWithEasingFunction(t, z, &linear)?;
+            }
+            let (o, z) = at(if minimizing { 0.0 } else { 1.0 });
+            strip.SetOffset(o)?;
+            strip.SetSize(z)?;
+            for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Size", size.cast::<CompositionAnimation>()?)] {
+                anim.cast::<KeyFrameAnimation>()?.SetDuration(ms(DURATION_MS))?;
+                strip.StartAnimation(&HSTRING::from(prop), &anim)?;
+            }
+            kids.InsertAtTop(&strip)?;
+        }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        // Fade the last bit as it disappears into the icon (or appears out of it).
+        let fade = c.CreateScalarKeyFrameAnimation()?;
+        if minimizing {
+            fade.InsertKeyFrame(0.0, 1.0)?;
+            fade.InsertKeyFrame(0.85, 1.0)?;
+            fade.InsertKeyFrame(1.0, 0.0)?;
+        } else {
+            fade.InsertKeyFrame(0.0, 0.0)?;
+            fade.InsertKeyFrame(0.15, 1.0)?;
+            fade.InsertKeyFrame(1.0, 1.0)?;
+        }
+        fade.SetDuration(ms(DURATION_MS))?;
+        self.gfx.root.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
+        unsafe {
+            SetTimer(self.hwnd, TIMER_DONE, DURATION_MS + 30, None);
+        }
+        Ok(())
+    }
+}
+
+/// The window's visible rectangle on screen.
+fn frame_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe {
+        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+            GetWindowRect(hwnd, &mut r).ok()?;
+        }
+    }
+    (r.right - r.left > 40 && r.bottom - r.top > 40).then_some(r)
+}
+
+/// Where a minimized window will reappear.
+fn restored_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(hwnd, &mut wp).ok()?;
+        let mon = MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        if wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 {
+            return Some(mi.rcWork);
+        }
+        // The saved position is relative to the work area, not the screen.
+        let (dx, dy) = (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+        let r = wp.rcNormalPosition;
+        Some(RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy })
+    }
+}

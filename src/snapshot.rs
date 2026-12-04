@@ -13,7 +13,7 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Snapshots are kept small: they're only shown at preview size.
-const MAX_W: i32 = 480;
+const MAX_W: i32 = 960;
 
 pub struct Snap {
     /// Premultiplied BGRA (fully opaque).
@@ -37,7 +37,17 @@ pub fn keep_only(alive: &[HWND]) {
 
 /// Takes a snapshot of `hwnd` if it's showing on screen. Returns true if one was saved.
 pub fn capture(hwnd: HWND) -> bool {
-    match unsafe { grab(hwnd) } {
+    store(hwnd, unsafe { grab(hwnd, false, None) })
+}
+
+/// Copies what's on screen inside rea as the snapshot of hwnd (for a window that has just
+/// been marked minimized but is still showing where it was).
+pub fn capture_screen_area(hwnd: HWND, area: RECT) -> bool {
+    store(hwnd, unsafe { grab(hwnd, true, Some(area)) })
+}
+
+fn store(hwnd: HWND, snap: Option<Snap>) -> bool {
+    match snap {
         Some(snap) => {
             SNAPS.with(|s| s.borrow_mut().insert(hwnd.0 as isize, Rc::new(snap)));
             true
@@ -46,17 +56,22 @@ pub fn capture(hwnd: HWND) -> bool {
     }
 }
 
-unsafe fn grab(hwnd: HWND) -> Option<Snap> {
+unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap> {
     unsafe {
         if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
             return None;
         }
         let mut wr = RECT::default();
-        GetWindowRect(hwnd, &mut wr).ok()?;
         // The visible part (without the invisible resize borders around it).
         let mut fr = RECT::default();
-        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut fr as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
-            fr = wr;
+        if let Some(a) = area {
+            wr = a;
+            fr = a;
+        } else {
+            GetWindowRect(hwnd, &mut wr).ok()?;
+            if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut fr as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+                fr = wr;
+            }
         }
         let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
         let (cw, ch) = (fr.right - fr.left, fr.bottom - fr.top);
@@ -72,8 +87,12 @@ unsafe fn grab(hwnd: HWND) -> Option<Snap> {
         let full_dc = CreateCompatibleDC(screen);
         let full = CreateCompatibleBitmap(screen, ww, wh);
         let old_full = SelectObject(full_dc, full);
-        // PW_RENDERFULLCONTENT (2): also captures GPU-drawn content (browsers, modern apps).
-        let ok = PrintWindow(hwnd, full_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+        let ok = if from_screen {
+            BitBlt(full_dc, 0, 0, ww, wh, screen, wr.left, wr.top, SRCCOPY).is_ok()
+        } else {
+            // PW_RENDERFULLCONTENT (2): also captures GPU-drawn content (browsers, modern apps).
+            PrintWindow(hwnd, full_dc, PRINT_WINDOW_FLAGS(2)).as_bool()
+        };
 
         let small_dc = CreateCompatibleDC(screen);
         let bi = BITMAPINFO {
