@@ -16,6 +16,8 @@ mod dock;
 mod gfx;
 mod preview;
 mod minanim;
+mod status;
+mod tray;
 mod snapshot;
 mod taskbar;
 
@@ -111,6 +113,15 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let (x, y) = lparam_point(lp);
             with_dock(hwnd, |d| d.on_click(x, y, msg))
         }
+        WM_MOUSEWHEEL => {
+            // Wheel messages carry screen coordinates.
+            let mut pt = POINT { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32 };
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            }
+            let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
+            with_dock(hwnd, |d| d.on_wheel(pt.x as f32, pt.y as f32, delta))
+        }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER => {
             let id = wp.0;
@@ -125,6 +136,7 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 TIMER_AUTOHIDE => with_dock(hwnd, |d| d.tuck()),
                 TIMER_PREVIEW => with_dock(hwnd, |d| d.on_preview_timer()),
                 TIMER_PREVIEW_HIDE => with_dock(hwnd, |d| d.on_preview_hide_timer()),
+                TIMER_STATUS => with_dock(hwnd, |d| d.on_status_timer()),
                 _ => false,
             }
         }
@@ -227,6 +239,10 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetTimer(hwnd, TIMER_CONFIG, 250, None);
             LRESULT(0)
         },
+        WM_APP_TRAY => {
+            for_each_dock(|d| d.redraw_status());
+            LRESULT(0)
+        }
         WM_APP_SYNC_DOCKS => {
             sync_docks();
             LRESULT(0)
@@ -473,6 +489,10 @@ fn main() {
         // Become a shell-hook window so Windows asks us where minimized windows go.
         SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
         let _ = RegisterShellHookWindow(ctl);
+        if cfg.status_area {
+            // Show the tray icons in the dock: apps now tell the dock about them too.
+            tray::start(ctl, WM_APP_TRAY);
+        }
         sync_docks();
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -495,6 +515,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
         DOCKS.with(|d| d.borrow_mut().clear());
+        tray::stop();
         // Always give the taskbar back on the way out.
         taskbar::apply(false);
     }

@@ -57,6 +57,8 @@ pub struct Config {
     pub window_previews: bool,
     /// Magic-lamp effect: minimizing windows funnel into their dock icon and pour back out on restore.
     pub magic_lamp: bool,
+    /// Clock, date, tray icons and network/sound/battery at the dock's right end.
+    pub status_area: bool,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
@@ -102,6 +104,7 @@ impl Default for Config {
             hide_taskbar: false,
             window_previews: true,
             magic_lamp: true,
+            status_area: true,
             display: "main".into(),
             only_this_display_apps: false,
             pinned: Vec::new(),
@@ -255,6 +258,11 @@ SETTINGS
                      pours into its dock icon, and restoring pours it back out (like Compiz's
                      magic lamp). Off: windows shrink straight into the icon instead.
                      (Also in the right-click menu: "Magic-lamp minimize effect".)
+  status_area        true/false (default true): the clock and date, tray icons, and network,
+                     sound and battery icons at the right end of the dock. Click the clock for
+                     notifications and the calendar, the network/sound/battery icons for Quick
+                     Settings, and tray icons as on the taskbar. Scroll on them to change volume.
+                     (Also in the right-click menu: "Show clock and tray".)
   display            Which screen(s) get a dock: "main", "all", or a display number such as "2"
                      (displays are numbered left to right). Easier: right-click the dock and use
                      "Show dock on".

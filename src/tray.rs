@@ -1,0 +1,439 @@
+//! The notification area ("system tray"): the little icons apps keep next to the clock.
+//!
+//! Apps add, change and remove their icons by sending messages to the taskbar's window
+//! ("Shell_TrayWnd"). Harbor Dock opens a hidden window of its own with that name, placed in
+//! front of Windows' one so apps find it first. It keeps a copy of every icon for the dock
+//! to draw, and passes each message on to Windows' taskbar, so nothing changes for it.
+//! Clicking an icon in the dock sends the app the same messages the taskbar would.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+/// Host-window timer: make sure apps still find our window first.
+const TIMER_FRONT: usize = 1;
+/// Host-window timer: ask apps to add their icons again (now they reach us).
+const TIMER_ANNOUNCE: usize = 2;
+
+const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
+const NIM_DELETE: u32 = 2;
+const NIM_SETVERSION: u32 = 4;
+const NIF_MESSAGE: u32 = 0x1;
+const NIF_ICON: u32 = 0x2;
+const NIF_TIP: u32 = 0x4;
+const NIF_STATE: u32 = 0x8;
+const NIF_GUID: u32 = 0x20;
+const NIS_HIDDEN: u32 = 0x1;
+const NIN_SELECT: u32 = WM_USER;
+
+/// One tray icon.
+pub struct TrayIcon {
+    /// Identifies the icon: its GUID, or its window + number.
+    pub key: String,
+    owner: HWND,
+    uid: u32,
+    callback: u32,
+    version: u32,
+    pub tip: String,
+    hidden: bool,
+    /// Premultiplied BGRA picture of the icon, and its size.
+    pub image: Option<Rc<(Vec<u8>, u32, u32)>>,
+}
+
+thread_local! {
+    static ICONS: RefCell<Vec<TrayIcon>> = const { RefCell::new(Vec::new()) };
+    static HOST: Cell<isize> = const { Cell::new(0) };
+    /// Who to tell when icons change: (window, message).
+    static NOTIFY: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
+    /// Where each icon is on screen (published by the dock), for apps that ask.
+    static SPOTS: RefCell<HashMap<String, RECT>> = RefCell::new(HashMap::new());
+}
+
+/// Opens the tray window. `notify`/`msg` are posted whenever the icons change.
+pub fn start(notify: HWND, msg: u32) {
+    NOTIFY.with(|n| n.set((notify.0 as isize, msg)));
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else { return };
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(host_wndproc),
+            hInstance: HINSTANCE(instance.0),
+            lpszClassName: w!("Shell_TrayWnd"),
+            ..Default::default()
+        });
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("Shell_TrayWnd"),
+            w!("Harbor Dock notification area"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            HINSTANCE(instance.0),
+            None,
+        ) else {
+            return;
+        };
+        HOST.with(|h| h.set(hwnd.0 as isize));
+        bring_to_front(hwnd);
+        SetTimer(hwnd, TIMER_FRONT, 1000, None);
+        SetTimer(hwnd, TIMER_ANNOUNCE, 300, None);
+    }
+}
+
+/// Closes the tray window (apps keep talking to Windows' taskbar, which has every icon).
+pub fn stop() {
+    let h = HOST.with(|h| h.replace(0));
+    if h != 0 {
+        unsafe {
+            let _ = DestroyWindow(HWND(h as *mut _));
+        }
+    }
+}
+
+/// Icons to show, in the order apps added them.
+pub fn visible() -> Vec<(String, String, Option<Rc<(Vec<u8>, u32, u32)>>)> {
+    ICONS.with(|i| i.borrow().iter().filter(|t| !t.hidden).map(|t| (t.key.clone(), t.tip.clone(), t.image.clone())).collect())
+}
+
+/// The dock tells us where it drew each icon (screen pixels).
+pub fn set_spots(spots: Vec<(String, RECT)>) {
+    SPOTS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.clear();
+        s.extend(spots);
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Click {
+    Left,
+    Right,
+    Hover,
+}
+
+/// Sends an icon's app the messages the taskbar sends when its icon is clicked.
+/// `at` is the icon's centre on screen (where the app opens its menu or window).
+pub fn click(key: &str, kind: Click, at: POINT) {
+    let Some((owner, uid, callback, version)) = ICONS.with(|i| i.borrow().iter().find(|t| t.key == key).map(|t| (t.owner, t.uid, t.callback, t.version))) else {
+        return;
+    };
+    if callback == 0 || !unsafe { IsWindow(owner) }.as_bool() {
+        return;
+    }
+    unsafe {
+        if kind != Click::Hover {
+            // Let the app bring its window or menu to the front.
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(owner, Some(&mut pid));
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let send = |msg: u32| {
+            let (w, l) = if version >= 4 {
+                let xy = (at.x as u16 as u32) | ((at.y as u16 as u32) << 16);
+                (WPARAM(xy as usize), LPARAM(((msg & 0xFFFF) | ((uid & 0xFFFF) << 16)) as isize))
+            } else {
+                (WPARAM(uid as usize), LPARAM(msg as isize))
+            };
+            let _ = SendNotifyMessageW(owner, callback, w, l);
+        };
+        match kind {
+            Click::Left => {
+                send(WM_LBUTTONDOWN);
+                send(WM_LBUTTONUP);
+                if version >= 4 {
+                    send(NIN_SELECT);
+                }
+            }
+            Click::Right => {
+                send(WM_RBUTTONDOWN);
+                send(WM_RBUTTONUP);
+                if version >= 4 {
+                    send(WM_CONTEXTMENU);
+                }
+            }
+            Click::Hover => send(WM_MOUSEMOVE),
+        }
+    }
+}
+
+fn notify() {
+    let (h, msg) = NOTIFY.with(|n| n.get());
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Keeps our window ahead of Windows' taskbar window, so apps find ours first.
+fn bring_to_front(hwnd: HWND) {
+    unsafe {
+        if FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(hwnd) {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Windows' own taskbar window.
+pub fn windows_taskbar() -> Option<HWND> {
+    let host = HOST.with(|h| h.get());
+    let mut after = HWND::default();
+    unsafe {
+        while let Ok(h) = FindWindowExW(HWND::default(), after, w!("Shell_TrayWnd"), None) {
+            if h.is_invalid() {
+                return None;
+            }
+            if h.0 as isize != host {
+                return Some(h);
+            }
+            after = h;
+        }
+    }
+    None
+}
+
+/// Passes a message on to Windows' taskbar and returns its answer.
+fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let tb = windows_taskbar()?;
+    let mut result = 0usize;
+    let ok = unsafe { SendMessageTimeoutW(tb, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, Some(&mut result)) };
+    (ok.0 != 0).then_some(LRESULT(result as isize))
+}
+
+extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COPYDATA => {
+            let cds = lp.0 as *const COPYDATASTRUCT;
+            if cds.is_null() {
+                return LRESULT(0);
+            }
+            let (kind, data, len) = unsafe { ((*cds).dwData, (*cds).lpData as *const u8, (*cds).cbData as usize) };
+            let added = if kind == 1 && !data.is_null() { unsafe { on_icon_message(std::slice::from_raw_parts(data, len)) } } else { false };
+            if kind == 3 && !data.is_null() {
+                if let Some(r) = unsafe { icon_rect_answer(std::slice::from_raw_parts(data, len)) } {
+                    return r;
+                }
+            }
+            let answer = forward(msg, wp, lp);
+            // An icon we now show counts as added even if Windows already had it.
+            if added {
+                return LRESULT(1);
+            }
+            answer.unwrap_or(LRESULT(if kind == 1 { 1 } else { 0 }))
+        }
+        WM_TIMER => {
+            if wp.0 == TIMER_ANNOUNCE {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_ANNOUNCE);
+                }
+                bring_to_front(hwnd);
+
+                let created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+                unsafe {
+                    let _ = PostMessageW(HWND_BROADCAST, created, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            if wp.0 == TIMER_FRONT {
+                bring_to_front(hwnd);
+                // Drop icons whose apps have gone.
+                let before = ICONS.with(|i| i.borrow().len());
+                ICONS.with(|i| i.borrow_mut().retain(|t| unsafe { IsWindow(t.owner) }.as_bool()));
+                if ICONS.with(|i| i.borrow().len()) != before {
+                    notify();
+                }
+            }
+            LRESULT(0)
+        }
+        _ => {
+            // Anything else meant for the taskbar goes on to it.
+            if msg >= WM_USER {
+                if let Some(r) = forward(msg, wp, lp) {
+                    return r;
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+    }
+}
+
+fn read_u32(b: &[u8], at: usize) -> Option<u32> {
+    b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_text(b: &[u8], at: usize, chars: usize) -> String {
+    let Some(s) = b.get(at..at + chars * 2) else { return String::new() };
+    let w: Vec<u16> = s.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+    String::from_utf16_lossy(&w)
+}
+
+/// A 32-bit handle value as sent in the message (handles are shared between 32/64-bit apps).
+fn handle(v: u32) -> isize {
+    v as i32 as isize
+}
+
+/// Shell_NotifyIcon's message: a signature, the command, then NOTIFYICONDATA with 32-bit handles.
+/// Returns true if an icon was added or kept.
+unsafe fn on_icon_message(b: &[u8]) -> bool {
+    let (Some(0x3475_3423), Some(cmd)) = (read_u32(b, 0), read_u32(b, 4)) else { return false };
+    let nid = &b[8.min(b.len())..];
+    let size = read_u32(nid, 0).unwrap_or(0) as usize;
+    let nid = &nid[..size.min(nid.len())];
+    let field = |at: usize| read_u32(nid, at);
+    let (Some(hwnd), Some(uid), Some(flags)) = (field(4), field(8), field(12)) else { return false };
+    let owner = HWND(handle(hwnd) as *mut _);
+    // Icons can be identified by a GUID instead of window + number.
+    let guid = (flags & NIF_GUID != 0).then(|| nid.get(936..952)).flatten().filter(|g| g.iter().any(|&x| x != 0));
+    let key = match guid {
+        Some(g) => format!("guid:{}", g.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        None => format!("{hwnd:x}:{uid}"),
+    };
+    let mut changed = false;
+    let mut kept = false;
+    ICONS.with(|icons| {
+        let mut icons = icons.borrow_mut();
+        let pos = icons.iter().position(|t| t.key == key);
+        match cmd {
+            NIM_ADD | NIM_MODIFY => {
+                let i = match pos {
+                    Some(i) => i,
+                    // A change to an icon we missed (added before the dock started): take it in.
+                    None => {
+                        icons.push(TrayIcon { key: key.clone(), owner, uid, callback: 0, version: 0, tip: String::new(), hidden: false, image: None });
+                        icons.len() - 1
+                    }
+                };
+                let t = &mut icons[i];
+                t.owner = owner;
+                t.uid = uid;
+                if flags & NIF_MESSAGE != 0 {
+                    t.callback = field(16).unwrap_or(0);
+                }
+                if flags & NIF_ICON != 0 {
+                    if let Some(h) = field(20) {
+                        t.image = unsafe { icon_pixels(HICON(handle(h) as *mut _)) }.map(Rc::new);
+                    }
+                }
+                if flags & NIF_TIP != 0 {
+                    // Older apps send a 64-character tip.
+                    t.tip = read_text(nid, 24, if size >= 280 { 128 } else { 64 });
+                }
+                if flags & NIF_STATE != 0 {
+                    if let (Some(state), Some(mask)) = (field(280), field(284)) {
+                        if mask & NIS_HIDDEN != 0 {
+                            t.hidden = state & NIS_HIDDEN != 0;
+                        }
+                    }
+                }
+                changed = true;
+                kept = true;
+            }
+            NIM_DELETE => {
+                if let Some(i) = pos {
+                    icons.remove(i);
+                    changed = true;
+                }
+            }
+            NIM_SETVERSION => {
+                if let Some(i) = pos {
+                    icons[i].version = field(800).unwrap_or(0);
+                    kept = true;
+                }
+            }
+            _ => {}
+        }
+    });
+    if changed {
+        notify();
+    }
+    kept
+}
+
+/// Shell_NotifyIconGetRect: an app asks where its icon is (to place a popup next to it).
+unsafe fn icon_rect_answer(b: &[u8]) -> Option<LRESULT> {
+    let (Some(0x3475_3423), Some(part), Some(hwnd), Some(uid)) = (read_u32(b, 0), read_u32(b, 4), read_u32(b, 16), read_u32(b, 20)) else { return None };
+    let guid = b.get(24..40).filter(|g| g.iter().any(|&x| x != 0));
+    let key = match guid {
+        Some(g) => format!("guid:{}", g.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        None => format!("{hwnd:x}:{uid}"),
+    };
+    let r = SPOTS.with(|s| s.borrow().get(&key).copied())?;
+    let pack = |x: i32, y: i32| LRESULT(((x as u16 as u32) | ((y as u16 as u32) << 16)) as i32 as isize);
+    Some(if part == 1 { pack(r.left, r.top) } else { pack(r.right, r.bottom) })
+}
+
+/// The icon's picture as premultiplied BGRA.
+unsafe fn icon_pixels(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {
+    unsafe {
+        if icon.is_invalid() {
+            return None;
+        }
+        let mut ii = ICONINFO::default();
+        GetIconInfo(icon, &mut ii).ok()?;
+        let src = if ii.hbmColor.is_invalid() { ii.hbmMask } else { ii.hbmColor };
+        let mut bm = BITMAP::default();
+        GetObjectW(src, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+        let w = bm.bmWidth.max(1);
+        let h = if ii.hbmColor.is_invalid() { bm.bmHeight / 2 } else { bm.bmHeight }.max(1);
+        let _ = DeleteObject(ii.hbmColor);
+        let _ = DeleteObject(ii.hbmMask);
+        if w > 256 || h > 256 {
+            return None;
+        }
+        let draw = |flags: DI_FLAGS| -> Option<Vec<u8>> {
+            let screen = GetDC(HWND::default());
+            let dc = CreateCompatibleDC(screen);
+            ReleaseDC(HWND::default(), screen);
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let out = match CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0) {
+                Ok(bmp) if !bits.is_null() => {
+                    let old = SelectObject(dc, bmp);
+                    let _ = DrawIconEx(dc, 0, 0, icon, w, h, 0, None, flags);
+                    let _ = GdiFlush();
+                    let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(bmp);
+                    Some(px)
+                }
+                _ => None,
+            };
+            let _ = DeleteDC(dc);
+            out
+        };
+        let mut px = draw(DI_NORMAL)?;
+        if px.chunks_exact(4).all(|p| p[3] == 0) {
+            // An old-style icon without transparency info: the mask says what's see-through.
+            let mask = draw(DI_MASK)?;
+            for (p, m) in px.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                if m[0] < 128 {
+                    p[3] = 255;
+                } else {
+                    p.copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        Some((px, w as u32, h as u32))
+    }
+}

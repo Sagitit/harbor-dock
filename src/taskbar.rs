@@ -33,7 +33,8 @@ pub fn is_taskbar(hwnd: HWND) -> bool {
 fn taskbars() -> Vec<HWND> {
     let mut out = Vec::new();
     unsafe {
-        if let Ok(main) = FindWindowW(w!("Shell_TrayWnd"), None) {
+        // Windows' own taskbar, not the dock's tray window of the same name.
+        if let Some(main) = crate::tray::windows_taskbar() {
             out.push(main);
         }
         let mut after = HWND::default();

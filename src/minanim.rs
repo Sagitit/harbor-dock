@@ -299,17 +299,6 @@ impl Lamp {
     }
 }
 
-/// The window's visible rectangle on screen.
-fn frame_bounds(hwnd: HWND) -> Option<RECT> {
-    let mut r = RECT::default();
-    unsafe {
-        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
-            GetWindowRect(hwnd, &mut r).ok()?;
-        }
-    }
-    (r.right - r.left > 40 && r.bottom - r.top > 40).then_some(r)
-}
-
 /// Where a minimized window will reappear.
 fn restored_rect(hwnd: HWND) -> Option<RECT> {
     unsafe {

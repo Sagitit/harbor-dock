@@ -453,6 +453,132 @@ impl Gfx {
     }
 }
 
+/// What the status area at the dock's right end shows (tray icons, system icons, clock).
+pub struct StatusLook<'a> {
+    pub tray: Vec<Option<&'a (Vec<u8>, u32, u32)>>,
+    /// Segoe Fluent Icons glyphs: network, sound, battery.
+    pub glyphs: Vec<String>,
+    pub time: &'a str,
+    pub date: &'a str,
+    /// Zone under the mouse (tray icons first, then the system icons, then the clock).
+    pub hover: Option<usize>,
+    pub pressed: Option<usize>,
+}
+
+impl Gfx {
+    fn text_size(&self, text: &str, family: PCWSTR, size: f32) -> Result<(f32, f32)> {
+        unsafe {
+            let f = self.engine.dwrite.CreateTextFormat(family, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let layout = self.engine.dwrite.CreateTextLayout(&wide, &f, 2000.0, 200.0)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m)?;
+            Ok((m.width, m.height))
+        }
+    }
+
+    /// Where each zone of the status area goes: its width and each zone's [left, right].
+    pub fn status_layout(&self, look: &StatusLook, s: f32) -> (f32, Vec<[f32; 2]>) {
+        let mut zones = Vec::new();
+        let mut x = 12.0 * s; // room for the divider
+        for _ in &look.tray {
+            zones.push([x, x + 32.0 * s]);
+            x += 32.0 * s;
+        }
+        if !look.tray.is_empty() {
+            x += 4.0 * s;
+        }
+        let sys_w = 24.0 * s * look.glyphs.len() as f32 + 16.0 * s;
+        zones.push([x, x + sys_w]);
+        x += sys_w + 2.0 * s;
+        let font = 12.5 * s;
+        let tw = self.text_size(look.time, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(40.0 * s);
+        let dw = self.text_size(look.date, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(60.0 * s);
+        let clock_w = (tw.max(dw) + 24.0 * s).ceil();
+        zones.push([x, x + clock_w]);
+        x += clock_w;
+        (x.ceil(), zones)
+    }
+
+    /// Draws the status area into `surface` (resizing it to fit). Returns its width and zones.
+    pub fn draw_status(&self, surface: &CompositionDrawingSurface, look: &StatusLook, h: f32, s: f32) -> Result<(f32, Vec<[f32; 2]>)> {
+        let (w, zones) = self.status_layout(look, s);
+        unsafe {
+            surface.Resize(SizeInt32 { Width: w as i32, Height: h.ceil() as i32 })?;
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut off = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let result = (|| -> Result<()> {
+                let (ox, oy) = (off.x as f32, off.y as f32);
+                let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a }, None);
+                // Divider between the apps and the status area.
+                let line_h = (h * 0.5).round();
+                ctx.FillRectangle(&D2D_RECT_F { left: ox + 4.0 * s, top: oy + (h - line_h) / 2.0, right: ox + 4.0 * s + s.max(1.0).round(), bottom: oy + (h + line_h) / 2.0 }, &brush(0.18)?);
+                // Hover highlight (WinUI subtle fill), pill-shaped like the taskbar's.
+                let pill_h = (h - 14.0 * s).min(44.0 * s);
+                let pill_top = (h - pill_h) / 2.0;
+                if let Some(z) = look.hover.and_then(|i| zones.get(i)) {
+                    let a = if look.pressed == look.hover { 0.045 } else { 0.08 };
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: ox + z[0] + 1.0 * s, top: oy + pill_top, right: ox + z[1] - 1.0 * s, bottom: oy + pill_top + pill_h },
+                            radiusX: 6.0 * s,
+                            radiusY: 6.0 * s,
+                        },
+                        &brush(a)?,
+                    );
+                }
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: ManuallyDrop::new(None),
+                };
+                let icon = 18.0 * s;
+                for (i, img) in look.tray.iter().enumerate() {
+                    let Some((px, iw, ih)) = img else { continue };
+                    let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) else { continue };
+                    let z = zones[i];
+                    let (x, y) = (ox + (z[0] + z[1] - icon) / 2.0, oy + (h - icon) / 2.0);
+                    ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + icon, bottom: y + icon }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                }
+                let white = brush(0.96)?;
+                let centred = |family: PCWSTR, size: f32| -> Result<IDWriteTextFormat> {
+                    let f = self.engine.dwrite.CreateTextFormat(family, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+                    f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    Ok(f)
+                };
+                // Network, sound, battery.
+                let glyphs = centred(w!("Segoe Fluent Icons"), 15.0 * s)?;
+                let sz = zones[look.tray.len()];
+                for (k, g) in look.glyphs.iter().enumerate() {
+                    let l = sz[0] + 8.0 * s + 24.0 * s * k as f32;
+                    let wide: Vec<u16> = g.encode_utf16().collect();
+                    ctx.DrawText(&wide, &glyphs, &D2D_RECT_F { left: ox + l, top: oy, right: ox + l + 24.0 * s, bottom: oy + h }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
+                // Clock: time over date, like the taskbar's.
+                let text = centred(w!("Segoe UI Variable Text"), 12.5 * s)?;
+                let cz = zones[look.tray.len() + 1];
+                let line = 17.0 * s;
+                for (k, t) in [look.time, look.date].iter().enumerate() {
+                    let top = h / 2.0 - line + k as f32 * line;
+                    let wide: Vec<u16> = t.encode_utf16().collect();
+                    ctx.DrawText(&wide, &text, &D2D_RECT_F { left: ox + cz[0], top: oy + top, right: ox + cz[1], bottom: oy + top + line }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
+                Ok(())
+            })();
+            interop.EndDraw()?;
+            result?;
+        }
+        Ok((w, zones))
+    }
+}
+
 /// One window in the preview card, in card pixels: [left, top, right, bottom].
 pub struct CardTile {
     pub rect: [f32; 4],

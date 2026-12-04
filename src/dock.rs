@@ -29,9 +29,13 @@ pub const TIMER_PREVIEW: usize = 8;
 pub const TIMER_PREVIEW_HIDE: usize = 9;
 /// Controller timer: take a snapshot of the window in front (for minimized-window previews).
 pub const TIMER_SNAP: usize = 10;
+/// Dock timer: check the clock, network, sound and battery (once a second).
+pub const TIMER_STATUS: usize = 11;
 
 /// Sent to the controller window: re-check which displays should have a dock.
 pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
+/// Sent to the controller window: tray icons changed.
+pub const WM_APP_TRAY: u32 = WM_APP + 3;
 /// The hidden controller window (see main.rs).
 pub static CONTROLLER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -117,6 +121,8 @@ struct Layout {
     centers: Vec<f32>,
     scales: Vec<f32>,
     sep_x: Option<f32>,
+    /// Left edge of the status area.
+    status_left: f32,
     left: f32,
     right: f32,
 }
@@ -180,6 +186,9 @@ pub struct Dock {
     pub preview: Option<Preview>,
     /// The app the mouse is resting on, waiting for its previews to appear.
     preview_wait: Option<String>,
+    /// Clock, tray icons and network/sound/battery at the right end (when turned on).
+    status: Option<StatusArea>,
+    sys: crate::status::State,
 }
 
 /// A left-button press on an icon. It becomes a drag once the mouse moves a few pixels.
@@ -236,6 +245,8 @@ impl Dock {
             hmon,
             preview: None,
             preview_wait: None,
+            status: None,
+            sys: Default::default(),
         };
         config::write_help_file();
         dock.rebuild();
@@ -324,7 +335,8 @@ impl Dock {
         // these, so it tracks the mouse exactly instead of restarting an animation per move.
         let g = c.CreatePropertySet()?;
         let mid = self.win_w / 2.0;
-        for (k, v) in [("H", 0.0), ("L", mid), ("R", mid), ("ML", mid), ("MR", mid), ("SR", 0.0), ("SC", 0.0)] {
+        self.status = None;
+        for (k, v) in [("H", 0.0), ("L", mid), ("R", mid), ("ML", mid), ("MR", mid), ("SR", 0.0), ("SC", 0.0), ("TL", mid), ("TM", mid)] {
             g.InsertScalar(&HSTRING::from(k), v)?;
         }
         self.h = 0.0;
@@ -409,6 +421,9 @@ impl Dock {
         self.anims = Some(anims);
         self.label_anims = Some(label_anims);
         self.g = Some(g);
+        if self.cfg.status_area {
+            let _ = self.make_status();
+        }
         Ok(())
     }
 
@@ -693,7 +708,9 @@ impl Dock {
         let n = kinds.len();
         let rest_w: Vec<f32> = kinds.iter().map(|k| if k.is_some() { m.base } else { sep_w }).collect();
         let total_rest = rest_w.iter().sum::<f32>() + m.gap * (n.saturating_sub(1)) as f32;
-        let x0 = ((self.win_w - total_rest.max(m.base)) / 2.0).round();
+        // The status area (clock, tray) follows the apps at the right end.
+        let extra = self.status_width();
+        let x0 = ((self.win_w - total_rest.max(m.base) - extra) / 2.0).round();
         let mut rest_start = Vec::with_capacity(n);
         let mut x = 0.0;
         for w in &rest_w {
@@ -737,10 +754,11 @@ impl Dock {
         };
         let mut layout = Layout {
             left: x0m - m.pad,
-            right: x0m + total_mag.max(m.base) + m.pad,
+            right: x0m + total_mag.max(m.base) + extra + m.pad,
             centers: vec![self.drag.map_or(0.0, |d| d.pos.0); self.items.len()],
             scales: vec![1.0; self.items.len()],
             sep_x: None,
+            status_left: x0m + total_mag.max(m.base) + m.gap,
         };
         for (i, k) in kinds.iter().enumerate() {
             let center = x0m + mag_start[i] + mag_w[i] / 2.0;
@@ -824,6 +842,16 @@ impl Dock {
             }
         }
 
+        if let Some(st) = self.status.as_mut() {
+            if st.tl.is_nan() {
+                snap(&g, "TL", &mut st.tl, rest.status_left.round());
+            } else {
+                glide(&c, &g, "TL", &mut st.tl, rest.status_left.round(), dur);
+            }
+            if mouse.is_some() {
+                set(&g, "TM", l.status_left);
+            }
+        }
         glide(&c, &g, "L", &mut self.pl, rest.left.round(), dur);
         glide(&c, &g, "R", &mut self.pr, rest.right.round(), dur);
         if mouse.is_some() {
@@ -845,17 +873,28 @@ impl Dock {
     fn update_label(&mut self) {
         let Some(label) = self.label.clone() else { return };
         // The previews show the app's windows with their titles, so the name label steps aside.
-        let hovered = if self.hovering && self.cfg.show_labels && !self.preview_visible() { self.hit(self.mouse.0, self.mouse.1) } else { None };
-        let Some(i) = hovered else {
+        let m = self.metrics();
+        let active = self.hovering && !self.preview_visible();
+        // (identity, text, centre x, top of what it labels)
+        let target = if !active {
+            None
+        } else if let Some(i) = self.hit(self.mouse.0, self.mouse.1).filter(|_| self.cfg.show_labels) {
+            let it = &self.items[i];
+            Some((it.key.clone(), it.name.clone(), self.layout.centers[i], m.win_h - m.pad - m.base * self.layout.scales[i]))
+        } else if let Some(z) = self.status_zone(self.mouse.0, self.mouse.1) {
+            let tip = self.zone_tip(z);
+            (!tip.is_empty()).then(|| (format!("status:{z}:{tip}"), tip, self.zone_center(z), m.win_h - m.plate_h + 4.0 * m.s))
+        } else {
+            None
+        };
+        let Some((key, text, cx, top)) = target else {
             let _ = label.SetOpacity(0.0);
             return;
         };
-        let m = self.metrics();
-        let key = self.items[i].key.clone();
         if self.label_for.as_ref() != Some(&key) {
             let first_show = self.label_for.is_none() || label.Opacity().unwrap_or(0.0) < 0.01;
             if let Some(surface) = &self.label_surface {
-                if let Ok((w, h)) = self.gfx.draw_label(surface, &self.items[i].name, m.s) {
+                if let Ok((w, h)) = self.gfx.draw_label(surface, &text, m.s) {
                     let _ = label.SetSize(v2(w, h));
                 }
             }
@@ -863,7 +902,7 @@ impl Dock {
             if first_show {
                 // Appear in place rather than sliding in from the previous position.
                 let _ = label.SetImplicitAnimations(None::<&ImplicitAnimationCollection>);
-                self.position_label(i);
+                self.position_label(cx, top);
                 if let Some(a) = &self.label_anims {
                     let _ = label.SetImplicitAnimations(a);
                 }
@@ -871,17 +910,17 @@ impl Dock {
                 return;
             }
         }
-        self.position_label(i);
+        self.position_label(cx, top);
         let _ = label.SetOpacity(1.0);
     }
 
-    fn position_label(&self, i: usize) {
+    /// Puts the label centred above `cx`, ending a little above `top`.
+    fn position_label(&self, cx: f32, top: f32) {
         let Some(label) = &self.label else { return };
         let m = self.metrics();
         let sz = label.Size().unwrap_or_default();
-        let (c, s) = (self.layout.centers[i], self.layout.scales[i]);
-        let x = (c - sz.X / 2.0).clamp(0.0, (self.win_w - sz.X).max(0.0)).round();
-        let y = (m.win_h - m.pad - m.base * s - 8.0 * m.s - sz.Y).max(0.0).round();
+        let x = (cx - sz.X / 2.0).clamp(0.0, (self.win_w - sz.X).max(0.0)).round();
+        let y = (top - 8.0 * m.s - sz.Y).max(0.0).round();
         let _ = label.SetOffset(v3(x, y, 0.0));
     }
 
@@ -1078,6 +1117,7 @@ impl Dock {
         }
         self.mouse = (x, y);
         self.apply(Some(x));
+        self.update_status_hover(x, y);
         self.update_label();
         self.update_preview();
     }
@@ -1096,6 +1136,7 @@ impl Dock {
         }
         self.hovering = false;
         self.apply(None);
+        self.update_status_hover(-1.0, -1.0);
         self.update_label();
         self.preview_wait = None;
         unsafe {
@@ -1324,10 +1365,15 @@ impl Dock {
             unsafe {
                 SetCapture(self.hwnd);
             }
+        } else {
+            self.status_press(x, y);
         }
     }
 
     pub fn on_left_up(&mut self, x: f32, y: f32) {
+        if self.drag.is_none() && self.status_release(x, y) {
+            return;
+        }
         let Some(d) = self.drag.take() else { return };
         unsafe {
             let _ = ReleaseCapture();
@@ -1448,6 +1494,9 @@ impl Dock {
 
     pub fn on_click(&mut self, x: f32, y: f32, button: u32) {
         let hit = self.hit(x, y);
+        if hit.is_none() && button == WM_RBUTTONUP && self.status_click(x, y, true) {
+            return;
+        }
         match (button, hit) {
             (WM_MBUTTONUP, Some(i)) => self.launch(i),
             (WM_RBUTTONUP, _) => self.show_menu(hit),
@@ -1534,6 +1583,7 @@ impl Dock {
         const HIDE_TASKBAR: usize = 16;
         const PREVIEWS: usize = 17;
         const LAMP: usize = 18;
+        const STATUS: usize = 19;
         const SHAPE_SQUIRCLE: usize = 30;
         const SHAPE_CIRCLE: usize = 31;
         const SHAPE_ORIGINAL: usize = 32;
@@ -1575,6 +1625,8 @@ impl Dock {
             let _ = AppendMenuW(menu, MF_STRING | pv_flag, PREVIEWS, w!("Show window previews"));
             let lamp_flag = if self.cfg.magic_lamp { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, MF_STRING | lamp_flag, LAMP, w!("Magic-lamp minimize effect"));
+            let st_flag = if self.cfg.status_area { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | st_flag, STATUS, w!("Show clock and tray"));
             if let Ok(sub) = CreatePopupMenu() {
                 let current = IconShape::from_setting(&self.cfg.icon_shape);
                 for (id, shape, text) in [
@@ -1668,6 +1720,14 @@ impl Dock {
             (PREVIEWS, _) => {
                 self.cfg.window_previews = !self.cfg.window_previews;
                 self.cfg_text = self.cfg.save();
+            }
+            (STATUS, _) => {
+                self.cfg.status_area = !self.cfg.status_area;
+                self.cfg_text = self.cfg.save();
+                if self.cfg.status_area {
+                    crate::tray::start(HWND(CONTROLLER_HWND.load(std::sync::atomic::Ordering::Relaxed) as *mut _), WM_APP_TRAY);
+                }
+                self.rebuild();
             }
             (LAMP, _) => {
                 self.cfg.magic_lamp = !self.cfg.magic_lamp;
@@ -1830,5 +1890,295 @@ fn set_startup(on: bool) {
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
         }
+    }
+}
+
+// -------------------------------------------------------------------- status area
+
+/// The right end of the dock: tray icons, network/sound/battery and the clock, drawn as one
+/// picture that is redrawn when something in it changes.
+pub struct StatusArea {
+    sprite: SpriteVisual,
+    surface: CompositionDrawingSurface,
+    width: f32,
+    /// Each zone's [left, right] within the area: tray icons, then system icons, then clock.
+    zones: Vec<[f32; 2]>,
+    /// Tray icon keys and tooltips, in zone order.
+    tray_keys: Vec<String>,
+    tray_tips: Vec<String>,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    /// Resting left edge, as last given to the compositor.
+    tl: f32,
+}
+
+/// What a status-area zone is.
+#[derive(Clone, PartialEq)]
+enum Zone {
+    Tray(String),
+    System,
+    Clock,
+}
+
+impl Dock {
+    fn make_status(&mut self) -> Result<()> {
+        let m = self.metrics();
+        let c = self.gfx.compositor.clone();
+        let g = self.g.clone().expect("scene built");
+        let surface = self.gfx.new_surface(1.0, m.plate_h)?;
+        let sprite = c.CreateSpriteVisual()?;
+        sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
+        sprite.SetSize(v2(1.0, m.plate_h))?;
+        bind(&c, &sprite, "Offset", &format!("Vector3(g.TL + g.H * (g.TM - g.TL), {}, 0)", m.win_h - m.plate_h), &[("g", &g)])?;
+        if let Some(label) = &self.label {
+            self.gfx.root.Children()?.InsertBelow(&sprite, label)?;
+        }
+        self.status = Some(StatusArea { sprite, surface, width: 0.0, zones: Vec::new(), tray_keys: Vec::new(), tray_tips: Vec::new(), hover: None, pressed: None, tl: f32::NAN });
+        self.sys = crate::status::read();
+        self.redraw_status();
+        unsafe {
+            SetTimer(self.hwnd, TIMER_STATUS, 1000, None);
+        }
+        Ok(())
+    }
+
+    /// Width the status area takes in the row (0 when it's off).
+    fn status_width(&self) -> f32 {
+        self.status.as_ref().map_or(0.0, |s| s.width + self.metrics().gap)
+    }
+
+    /// Redraws the status area; if its width changed, the dock re-lays itself out around it.
+    pub fn redraw_status(&mut self) {
+        let m = self.metrics();
+        let tray = crate::tray::visible();
+        let glyphs = self.sys.glyphs();
+        let Some(st) = self.status.as_mut() else { return };
+        let look = crate::gfx::StatusLook {
+            tray: tray.iter().map(|t| t.2.as_deref()).collect(),
+            glyphs,
+            time: &self.sys.time,
+            date: &self.sys.date,
+            hover: st.hover,
+            pressed: st.pressed,
+        };
+        let Ok((w, zones)) = self.gfx.draw_status(&st.surface, &look, m.plate_h, m.s) else { return };
+        let _ = st.sprite.SetSize(v2(w, m.plate_h));
+        st.tray_keys = tray.iter().map(|t| t.0.clone()).collect();
+        st.tray_tips = tray.into_iter().map(|t| t.1).collect();
+        st.zones = zones;
+        if (w - st.width).abs() > 0.5 {
+            st.width = w;
+            let mouse = self.hovering.then_some(self.mouse.0);
+            self.apply(mouse);
+            if !self.hovering {
+                self.set_rest_region();
+            }
+        }
+        self.publish_tray_spots();
+    }
+
+    /// Once a second: has the time, network, sound or battery changed?
+    pub fn on_status_timer(&mut self) {
+        if self.status.is_none() {
+            return;
+        }
+        let now = crate::status::read();
+        if now != self.sys {
+            self.sys = now;
+            self.redraw_status();
+            self.update_label();
+        }
+        unsafe {
+            SetTimer(self.hwnd, TIMER_STATUS, 1000, None);
+        }
+    }
+
+    /// Which zone of the status area is at (x, y) in dock-window pixels.
+    fn status_zone(&self, x: f32, y: f32) -> Option<usize> {
+        let st = self.status.as_ref()?;
+        let m = self.metrics();
+        if y < m.win_h - m.plate_h {
+            return None;
+        }
+        let u = x - self.layout.status_left;
+        st.zones.iter().position(|z| u >= z[0] && u < z[1])
+    }
+
+    fn zone_kind(&self, i: usize) -> Option<Zone> {
+        let st = self.status.as_ref()?;
+        let n = st.tray_keys.len();
+        Some(if i < n {
+            Zone::Tray(st.tray_keys[i].clone())
+        } else if i == n {
+            Zone::System
+        } else {
+            Zone::Clock
+        })
+    }
+
+    /// The tooltip for a zone.
+    fn zone_tip(&self, i: usize) -> String {
+        match self.zone_kind(i) {
+            Some(Zone::Tray(_)) => self.status.as_ref().and_then(|s| s.tray_tips.get(i).cloned()).unwrap_or_default(),
+            Some(Zone::System) => self.sys.system_tip(),
+            Some(Zone::Clock) => self.sys.long_date.clone(),
+            None => String::new(),
+        }
+    }
+
+    /// A zone's centre in dock-window pixels.
+    fn zone_center(&self, i: usize) -> f32 {
+        let z = self.status.as_ref().and_then(|s| s.zones.get(i).copied()).unwrap_or([0.0, 0.0]);
+        self.layout.status_left + (z[0] + z[1]) / 2.0
+    }
+
+    /// A zone's centre on screen.
+    fn zone_point(&self, i: usize) -> POINT {
+        let m = self.metrics();
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        POINT { x: wr.left + self.zone_center(i) as i32, y: wr.top + (m.win_h - m.plate_h / 2.0) as i32 }
+    }
+
+    /// Mouse moved: highlight the zone under it.
+    fn update_status_hover(&mut self, x: f32, y: f32) {
+        let zone = if self.hovering { self.status_zone(x, y) } else { None };
+        let Some(st) = self.status.as_mut() else { return };
+        if st.hover == zone {
+            return;
+        }
+        st.hover = zone;
+        if st.pressed != zone {
+            st.pressed = None;
+        }
+        if let Some(i) = zone {
+            if let Some(Zone::Tray(key)) = self.zone_kind(i) {
+                crate::tray::click(&key, crate::tray::Click::Hover, self.zone_point(i));
+            }
+        }
+        self.redraw_status();
+    }
+
+    /// Left button pressed on the status area: show it pressed. Returns false if not on it.
+    fn status_press(&mut self, x: f32, y: f32) -> bool {
+        let zone = self.status_zone(x, y);
+        if zone.is_none() {
+            return false;
+        }
+        if let Some(st) = self.status.as_mut() {
+            st.pressed = zone;
+        }
+        self.redraw_status();
+        true
+    }
+
+    /// Left button released: a click if it's still on the zone it was pressed on.
+    fn status_release(&mut self, x: f32, y: f32) -> bool {
+        let Some(pressed) = self.status.as_mut().and_then(|s| s.pressed.take()) else { return false };
+        self.redraw_status();
+        if self.status_zone(x, y) == Some(pressed) {
+            self.status_click(x, y, false);
+        }
+        true
+    }
+
+    /// A click on the status area. Returns false if (x, y) isn't on it.
+    fn status_click(&mut self, x: f32, y: f32, right: bool) -> bool {
+        let Some(i) = self.status_zone(x, y) else { return false };
+        let at = self.zone_point(i);
+        match self.zone_kind(i) {
+            Some(Zone::Tray(key)) => crate::tray::click(&key, if right { crate::tray::Click::Right } else { crate::tray::Click::Left }, at),
+            Some(Zone::System) if !right => crate::status::open_quick_settings(),
+            Some(Zone::Clock) if !right => crate::status::open_notifications(),
+            Some(Zone::System) => self.small_menu(&[
+                ("Sound settings", "ms-settings:sound"),
+                ("Volume mixer", "ms-settings:apps-volume"),
+                ("Network and internet settings", "ms-settings:network"),
+                ("Power and battery settings", "ms-settings:powersleep"),
+            ]),
+            Some(Zone::Clock) => self.small_menu(&[
+                ("Adjust date and time", "ms-settings:dateandtime"),
+                ("Notification settings", "ms-settings:notifications"),
+                ("Task Manager", "taskmgr.exe"),
+                ("Show desktop", "desktop"),
+            ]),
+            None => return false,
+        }
+        true
+    }
+
+    /// A short menu of Windows pages to open.
+    fn small_menu(&mut self, entries: &[(&str, &str)]) {
+        self.on_mouse_leave();
+        let chosen = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            for (k, (text, _)) in entries.iter().enumerate() {
+                let _ = AppendMenuW(menu, MF_STRING, k + 1, &HSTRING::from(*text));
+            }
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, self.hwnd, None);
+            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            cmd.0 as usize
+        };
+        if let Some((_, target)) = chosen.checked_sub(1).and_then(|k| entries.get(k)) {
+            if *target == "desktop" {
+                show_desktop();
+            } else {
+                crate::status::open(target);
+            }
+        }
+        if !self.hovering {
+            self.schedule_tuck();
+        }
+    }
+
+    /// Mouse wheel over the network/sound/battery icons: volume up or down.
+    pub fn on_wheel(&mut self, x: f32, y: f32, delta: i16) {
+        if let Some(i) = self.status_zone(x, y) {
+            if self.zone_kind(i) == Some(Zone::System) {
+                crate::status::change_volume(delta as f32 / 120.0 * 0.02);
+                self.sys = crate::status::read();
+                self.redraw_status();
+                self.update_label();
+            }
+        }
+    }
+
+    /// Tells the tray where each icon is on screen (apps may ask, to place popups).
+    fn publish_tray_spots(&self) {
+        let Some(st) = self.status.as_ref() else { return };
+        let m = self.metrics();
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
+            return;
+        }
+        let top = wr.top + (m.win_h - m.plate_h) as i32;
+        let spots = st
+            .tray_keys
+            .iter()
+            .zip(&st.zones)
+            .map(|(k, z)| {
+                let l = wr.left + (self.rest.status_left + z[0]) as i32;
+                (k.clone(), RECT { left: l, top, right: l + (z[1] - z[0]) as i32, bottom: top + m.plate_h as i32 })
+            })
+            .collect();
+        crate::tray::set_spots(spots);
+    }
+}
+
+/// Win+D: show the desktop (or bring the windows back).
+fn show_desktop() {
+    let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
+    };
+    let inputs = [key(VK_LWIN, false), key(VK_D, false), key(VK_D, true), key(VK_LWIN, true)];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
 }
