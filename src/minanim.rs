@@ -46,6 +46,9 @@ const TIMER_FRESH: usize = 4;
 const TIMER_MINIMIZE: usize = 5;
 /// How long that takes, at most (two screen refreshes, with room to spare).
 const MINIMIZE_AFTER_MS: u32 = 40;
+/// A cover shown on a minimize-button click, checked: did the window go?
+const TIMER_UNSHOW: usize = 6;
+const UNSHOW_MS: u32 = 300;
 /// How long after the window is back new pictures of it are still taken (the effect is
 /// mostly opened out by then).
 const FRESH_FOR_MS: u128 = 340;
@@ -149,6 +152,8 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     if on {
+        // Watches for minimize-button clicks, to show the cover before the window goes.
+        crate::premin::start();
         // A marker left by an earlier run that switched it off and then didn't get to put it
         // back (killed, crashed): it was the user's setting, so still ours to give back.
         if !HELD.load(Ordering::Relaxed) && (windows_animation() || held_marker().exists()) {
@@ -272,6 +277,21 @@ pub fn covering() -> bool {
 
 /// Posted to the effect window: build the strips for the minimize that was just covered.
 pub const WM_APP_LAMP_BUILD: u32 = WM_APP + 41;
+/// Posted to the effect window by the minimize-button watcher (see `premin`): it has just shown
+/// the waiting cover for the window in WPARAM.
+pub const WM_APP_LAMP_PRESHOWN: u32 = WM_APP + 42;
+/// The window a cover is waiting over (0: none), and the effect window, for the minimize-button
+/// watcher, which runs on a thread of its own.
+pub static STANDBY_TARGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+pub static LAMP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The minimize-button watcher showed the waiting cover: if the window hasn't gone shortly
+/// (the click didn't minimize it after all), the cover goes invisible again.
+pub fn on_preshown(lamp: HWND) {
+    unsafe {
+        SetTimer(lamp, TIMER_UNSHOW, UNSHOW_MS, None);
+    }
+}
 
 /// The strips for a minimize whose plain picture is up: build them and start the effect.
 pub fn on_build() {
@@ -350,7 +370,10 @@ pub fn stand_by(engine: &Rc<Engine>, target: HWND) {
             let _ = SetLayeredWindowAttributes(lamp.hwnd, COLORREF(0), 0, LWA_ALPHA);
         }
         match lamp.cover(&snap, win, icon) {
-            Ok(picture) => lamp.standby = Some(Standby { target: target.0 as isize, place, icon, snap, win, picture, made: Instant::now() }),
+            Ok(picture) => {
+                lamp.standby = Some(Standby { target: target.0 as isize, place, icon, snap, win, picture, made: Instant::now() });
+                STANDBY_TARGET.store(target.0 as isize, Ordering::Relaxed);
+            }
             Err(e) => {
                 log(&format!("waiting cover failed: {e:?}"));
                 lamp.standby = None;
@@ -599,6 +622,18 @@ pub fn on_timer(hwnd: HWND, id: usize) {
     unsafe {
         let _ = KillTimer(hwnd, id);
     }
+    if id == TIMER_UNSHOW {
+        LAMP.with(|l| {
+            if let Some(lamp) = l.try_borrow().ok().as_ref().and_then(|l| l.as_ref()) {
+                if lamp.standby.as_ref().is_some_and(|s| !unsafe { IsIconic(HWND(s.target as *mut _)) }.as_bool()) {
+                    unsafe {
+                        let _ = SetLayeredWindowAttributes(lamp.hwnd, COLORREF(0), 0, LWA_ALPHA);
+                    }
+                }
+            }
+        });
+        return;
+    }
     if id == TIMER_MINIMIZE {
         // Its cover is up: the window can go now.
         let w = LAMP.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.as_mut().and_then(|lamp| lamp.defer_min.take())));
@@ -748,6 +783,7 @@ impl Lamp {
             // Layered and see-through to the mouse: it can wait over a window, invisible (see
             // `stand_by`), and be made visible in an instant.
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            LAMP_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
             Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), backdrop: None, early: None, live: None, standby: None, defer_min: None })
         }
     }
@@ -759,6 +795,7 @@ impl Lamp {
 
     /// Puts a waiting cover away, and makes the effect window visible again for what comes next.
     fn clear_standby(&mut self) {
+        STANDBY_TARGET.store(0, Ordering::Relaxed);
         if self.standby.take().is_some() {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -779,6 +816,7 @@ impl Lamp {
             return false;
         }
         let Some(s) = self.standby.take() else { return false };
+        STANDBY_TARGET.store(0, Ordering::Relaxed);
         log(&format!("minimize: cover built {:?} ago", s.made.elapsed()));
         unsafe {
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);

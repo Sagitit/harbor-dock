@@ -16,6 +16,7 @@ mod dock;
 mod gfx;
 mod preview;
 mod minanim;
+mod premin;
 mod menu;
 mod jumplist;
 mod tiles;
@@ -234,6 +235,10 @@ extern "system" fn lamp_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     match msg {
         WM_TIMER => {
             minanim::on_timer(hwnd, wp.0);
+            LRESULT(0)
+        }
+        minanim::WM_APP_LAMP_PRESHOWN => {
+            minanim::on_preshown(hwnd);
             LRESULT(0)
         }
         minanim::WM_APP_LAMP_BUILD => {
