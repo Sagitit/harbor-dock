@@ -108,6 +108,13 @@ fn controller() -> HWND {
     HWND(CONTROLLER_HWND.load(Ordering::Relaxed) as *mut _)
 }
 
+/// Takes a picture of the window in front soon (see TIMER_SNAP), instead of at the next round.
+pub fn snap_soon() {
+    unsafe {
+        SetTimer(controller(), TIMER_SNAP, 30, None);
+    }
+}
+
 /// Opens the setup screen once the current message is handled (from Settings).
 pub fn open_setup() {
     unsafe {

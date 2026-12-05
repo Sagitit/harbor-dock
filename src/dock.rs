@@ -1638,13 +1638,14 @@ impl Dock {
             return;
         }
         let fg = unsafe { GetForegroundWindow() };
-        if windows.contains(&fg) {
+        // A minimized window can still be the one "in front": that one comes back.
+        if windows.contains(&fg) && !unsafe { IsIconic(fg) }.as_bool() {
             if windows.len() > 1 {
                 self.bring_back(*windows.last().unwrap());
             } else {
                 // Keep its last look for the previews while it's minimized.
                 crate::snapshot::capture(fg);
-                apps::minimize(fg);
+                apps::minimize(&self.gfx.engine(), fg);
             }
         } else {
             self.bring_back(windows[0]);
@@ -2327,6 +2328,9 @@ impl Dock {
         st.dot = look_dot;
         if (w - st.width).abs() > 0.5 {
             st.width = w;
+            // The resting layout too: the visible area is cut from it, and an old one would cut
+            // the section off (no clock, a square end) until the next full refresh.
+            self.rest = self.compute(None);
             let mouse = self.hovering.then_some(self.mouse.0);
             self.apply(mouse);
             if !self.hovering {

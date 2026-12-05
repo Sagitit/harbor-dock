@@ -42,6 +42,10 @@ const TIMER_HIDE: usize = 2;
 const TIMER_EARLY: usize = 3;
 /// A restore under the backdrop: take a new picture of the window for the effect.
 const TIMER_FRESH: usize = 4;
+/// A minimize the dock asked for, held back until its cover is on the screen.
+const TIMER_MINIMIZE: usize = 5;
+/// How long that takes, at most (two screen refreshes, with room to spare).
+const MINIMIZE_AFTER_MS: u32 = 40;
 /// How long after the window is back new pictures of it are still taken (the effect is
 /// mostly opened out by then).
 const FRESH_FOR_MS: u128 = 340;
@@ -116,6 +120,8 @@ struct Lamp {
     /// The cover for the window in front, built ahead of time and waiting over it, invisible
     /// (see `stand_by`).
     standby: Option<Standby>,
+    /// The window to minimize when TIMER_MINIMIZE fires (see `before_minimize`).
+    defer_min: Option<HWND>,
 }
 
 /// A minimize cover made ready before the minimize: for which window, the window's place and
@@ -210,11 +216,23 @@ pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT, dock: HWND, glass:
     if !ENABLED.load(Ordering::Relaxed) || !unsafe { IsIconic(target) }.as_bool() {
         return false;
     }
+    // Already on its way back (clicked again quickly): starting over would put the window in
+    // place at once and pour a second copy out on top of it.
+    let coming = LAMP.with(|l| {
+        l.try_borrow().ok().is_some_and(|l| l.as_ref().is_some_and(|lamp| lamp.pending == Some(target) || lamp.early == Some(target) || lamp.live.as_ref().is_some_and(|v| v.0 == target)))
+    });
+    if coming {
+        return true;
+    }
     let t0 = Instant::now();
     let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get(target)) else { return false };
     // What's behind the window's spot (and its shadow), before anything changes there.
     let area = cover_area(win);
-    let behind = snapshot::screen(area);
+    // Not while an effect is still on the screen (the window still pouring into its icon, when
+    // it's clicked again quickly): the picture would be of the effect, and would stay up as a
+    // second, frozen window while this one pours out.
+    let playing = LAMP.with(|l| l.try_borrow().ok().is_some_and(|l| l.as_ref().is_some_and(|lamp| lamp.busy())));
+    let behind = if playing { None } else { snapshot::screen(area) };
     let ok = start(engine, target, &snap, win, icon, false);
     let early = ok
         && behind.is_some_and(|b| {
@@ -361,8 +379,36 @@ pub fn stand_down(hwnd: HWND, moved: bool) {
 
 /// The dock itself is about to minimize `hwnd` (its icon was clicked): if its cover is waiting,
 /// show it now, before the window goes, instead of waiting for Windows to say it's minimizing
-/// (which can come a screen refresh too late). Pass the result to `after_minimize`.
-pub fn before_minimize(hwnd: HWND) -> bool {
+/// (which can come a screen refresh too late). With no cover waiting (the window has only just
+/// come back, say), one is put up now and the effect minimizes the window itself a moment later,
+/// once the cover is on the screen: then it returns None, and the caller does nothing more.
+/// Otherwise pass the result to `after_minimize`.
+pub fn before_minimize(engine: &Rc<Engine>, hwnd: HWND) -> Option<bool> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return Some(false);
+    }
+    if waiting_cover_shown(hwnd) {
+        return Some(true);
+    }
+    // The dock has just taken a picture of it.
+    let snap = snapshot::get(hwnd).filter(|s| s.taken.elapsed().as_millis() < 1000);
+    let (Some(place), Some(icon), Some(snap)) = (place_now(hwnd), crate::dock::icon_spot(hwnd), snap) else { return Some(false) };
+    if unsafe { IsIconic(hwnd) }.as_bool() || !start(engine, hwnd, &snap, place, icon, true) {
+        return Some(false);
+    }
+    LAMP.with(|l| {
+        if let Some(lamp) = l.try_borrow_mut().ok().as_mut().and_then(|l| l.as_mut()) {
+            lamp.defer_min = Some(hwnd);
+            unsafe {
+                SetTimer(lamp.hwnd, TIMER_MINIMIZE, MINIMIZE_AFTER_MS, None);
+            }
+        }
+    });
+    None
+}
+
+/// Shows the cover waiting for `hwnd`, if there's one that fits.
+fn waiting_cover_shown(hwnd: HWND) -> bool {
     LAMP.with(|l| {
         let Ok(mut l) = l.try_borrow_mut() else { return false };
         let Some(lamp) = l.as_mut() else { return false };
@@ -553,6 +599,16 @@ pub fn on_timer(hwnd: HWND, id: usize) {
     unsafe {
         let _ = KillTimer(hwnd, id);
     }
+    if id == TIMER_MINIMIZE {
+        // Its cover is up: the window can go now.
+        let w = LAMP.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.as_mut().and_then(|lamp| lamp.defer_min.take())));
+        if let Some(w) = w {
+            unsafe {
+                let _ = ShowWindow(w, SW_MINIMIZE);
+            }
+        }
+        return;
+    }
     if id == TIMER_EARLY {
         // The backdrop is on the screen: the window comes back under it now.
         bring_back_now();
@@ -659,6 +715,9 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             }
         }
     });
+    // The window now in front (the one just brought back, or the next one after a minimize):
+    // a fresh picture of it now, so its minimize cover is ready straight away.
+    crate::snap_soon();
 }
 
 impl Lamp {
@@ -689,7 +748,7 @@ impl Lamp {
             // Layered and see-through to the mouse: it can wait over a window, invisible (see
             // `stand_by`), and be made visible in an instant.
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), backdrop: None, early: None, live: None, standby: None })
+            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), backdrop: None, early: None, live: None, standby: None, defer_min: None })
         }
     }
 

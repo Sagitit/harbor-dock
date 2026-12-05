@@ -112,6 +112,18 @@ fn ease_in_out(p: f32) -> f32 {
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
+
+/// How far along the rise is at `t` (0 to 1), on the rise's curve (WinUI's "decelerate":
+/// a cubic Bezier from (0, 0) through (0.1, 0.9) and (0.2, 1.0) to (1, 1)).
+fn rise_curve(t: f32) -> f32 {
+    let bez = |a: f32, b: f32, u: f32| 3.0 * a * u * (1.0 - u) * (1.0 - u) + 3.0 * b * u * u * (1.0 - u) + u * u * u;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if bez(0.1, 0.2, mid) < t { lo = mid } else { hi = mid }
+    }
+    bez(0.9, 1.0, (lo + hi) / 2.0)
+}
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -170,6 +182,9 @@ struct Calendar {
     nh: f32,
     dock_top: i32,
     fx: Option<Fx>,
+    /// When it started rising out of the dock (while it's still rising, a change of height
+    /// carries the rise on instead of cutting it short).
+    rising: Cell<Option<std::time::Instant>>,
 }
 
 thread_local! {
@@ -402,6 +417,7 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             nh: NOTE_HEAD + EMPTY_H + NOTE_PAD,
             fx: None,
             dock_top: 0,
+            rising: Cell::new(None),
         })
     }
 }
@@ -425,7 +441,16 @@ impl Calendar {
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
             let (wf, hf, r) = (w as f32, h as f32, RADIUS * s);
             let _ = self.panel.SetSize(v2(wf, hf));
-            let _ = self.panel.SetOffset(v3(0.0, 0.0, 0.0));
+            // Still rising out of the dock (your notifications came in just after it opened, the
+            // first time after a start): carry on from where it is, now that the window is taller.
+            // Putting it straight in place would cut the rise short: it would just appear.
+            let since = self.rising.get().map(|t| t.elapsed().as_secs_f32() * 1000.0).filter(|e| *e < RISE_MS as f32);
+            match since {
+                Some(e) if self.win_h > 0.0 => self.carry_on_rising(e, self.win_h, hf),
+                _ => {
+                    let _ = self.panel.SetOffset(v3(0.0, 0.0, 0.0));
+                }
+            }
             self.win_h = hf;
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
@@ -443,8 +468,27 @@ impl Calendar {
         let _ = self.panel.SetSize(v2(wf, ph));
     }
 
+    /// The rise, `elapsed` ms in, with the window grown from `old_h` to `new_h` pixels tall (its
+    /// bottom staying put): the panel goes on from the same spot on the screen to the top.
+    fn carry_on_rising(&self, elapsed: f32, old_h: f32, new_h: f32) {
+        let k = rise_curve(elapsed / RISE_MS as f32);
+        let from = old_h * (1.0 - k) + (new_h - old_h);
+        let run = || -> Result<()> {
+            let a = self.gfx.compositor.CreateVector3KeyFrameAnimation()?;
+            a.InsertKeyFrame(0.0, v3(0.0, from.max(0.0), 0.0))?;
+            a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, 0.0, 0.0), &self.ease_out)?;
+            a.SetDuration(ms((RISE_MS as f32 - elapsed).max(1.0) as u32))?;
+            self.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
+            Ok(())
+        };
+        if run().is_err() {
+            let _ = self.panel.SetOffset(v3(0.0, 0.0, 0.0));
+        }
+    }
+
     /// Rises out of the dock (`true`) or sinks back into it.
     fn animate(&self, up: bool) {
+        self.rising.set(up.then(std::time::Instant::now));
         let c = &self.gfx.compositor;
         let h = (self.nh + H) * self.s;
         let run = || -> Result<()> {
