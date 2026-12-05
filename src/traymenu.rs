@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::Accessibility::{AccessibleChildren, AccessibleObjectFromWindow, HWINEVENTHOOK, IAccessible, SetWinEventHook};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -61,7 +61,8 @@ thread_local! {
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
     static HOOK: RefCell<Option<HWINEVENTHOOK>> = const { RefCell::new(None) };
     /// The menu just read, waiting to be shown: its entries, and for each id the path and texts.
-    static SWEEP_PID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Menu windows the dock has hidden (to close any left open).
+    static HIDDEN: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static READY: RefCell<Option<(Vec<Entry>, Vec<(Vec<usize>, Vec<String>)>)>> = const { RefCell::new(None) };
 }
 
@@ -112,6 +113,12 @@ fn ensure_hook() {
 
 /// Takes a menu window out of sight (it keeps working, so it can be read and driven).
 fn hide(menu: HWND) {
+    HIDDEN.with(|h| {
+        let mut h = h.borrow_mut();
+        if !h.contains(&(menu.0 as isize)) {
+            h.push(menu.0 as isize);
+        }
+    });
     unsafe {
         let ex = GetWindowLongPtrW(menu, GWL_EXSTYLE);
         SetWindowLongPtrW(menu, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
@@ -145,13 +152,29 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, _o
             return;
         }
         if pid != want_pid {
-            return;
+            // Some apps draw their menus in a helper process of their own (Steam's comes from
+            // steamwebhelper): any menu but the dock's own that opens right after the click is
+            // taken to be the one asked for.
+            if pid == std::process::id() {
+                return;
+            }
+            log(&format!("menu from another process {pid}"));
         }
         let mut rect = RECT::default();
         let _ = GetWindowRect(hwnd, &mut rect);
         hide(hwnd);
         let hmenu = HMENU(SendMessageW(hwnd, MN_GETHMENU, WPARAM(0), LPARAM(0)).0 as *mut _);
-        let items = if hmenu.is_invalid() { None } else { read(hmenu, 0) };
+        {
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(hwnd, &mut class);
+            log(&format!("popup {:?} class {} rect {},{},{},{} menu {:?}", hwnd, String::from_utf16_lossy(&class[..n.max(0) as usize]), rect.left, rect.top, rect.right, rect.bottom, hmenu));
+        }
+        if hmenu.is_invalid() {
+            // Drawn by the app in a window of its own: read it through accessibility.
+            start_acc(hwnd);
+            return;
+        }
+        let items = read(hmenu, 0);
         let Some(items) = items else {
             // Not a menu the dock can show: let the app's own menu be seen.
             log("menu can't be read: showing the app's own");
@@ -186,7 +209,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, _o
                 if level + 1 == path.len() {
                     log(&format!("choosing {:?}", texts));
                     key(hwnd, VK_RETURN.0);
-                    sweep_later(pid, 800);
+                    sweep_later(800);
                     PENDING.with(|p| p.borrow_mut().take());
                 } else {
                     // Open the submenu; its window comes as another event.
@@ -203,10 +226,9 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, _o
     }
 }
 
-/// In `ms`, closes any of this app's menus the dock hid and left open (if choosing in it went
-/// wrong, it must not linger out of sight, holding the app up).
-fn sweep_later(pid: u32, ms: u32) {
-    SWEEP_PID.with(|s| s.set(pid));
+/// In `ms`, closes any menu the dock hid and left open (if choosing in it went wrong, it must
+/// not linger out of sight, holding its app up).
+fn sweep_later(ms: u32) {
     unsafe {
         SetTimer(None, 0, ms, Some(sweep));
     }
@@ -215,26 +237,14 @@ fn sweep_later(pid: u32, ms: u32) {
 unsafe extern "system" fn sweep(_: HWND, _: u32, id: usize, _: u32) {
     unsafe {
         let _ = KillTimer(None, id);
-        let pid = SWEEP_PID.with(|s| s.get());
-        if pid != 0 {
-            let _ = EnumWindows(Some(close_hidden), LPARAM(pid as isize));
+        for h in HIDDEN.with(|h| std::mem::take(&mut *h.borrow_mut())) {
+            let hwnd = HWND(h as *mut _);
+            let mut r = RECT::default();
+            if IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() && r.left <= -30000 {
+                log("closing a menu left open");
+                key(hwnd, VK_ESCAPE.0);
+            }
         }
-    }
-}
-
-unsafe extern "system" fn close_hidden(hwnd: HWND, pid: LPARAM) -> BOOL {
-    unsafe {
-        let mut class = [0u16; 16];
-        let n = GetClassNameW(hwnd, &mut class);
-        let mut owner = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut owner));
-        let mut r = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut r);
-        if String::from_utf16_lossy(&class[..n.max(0) as usize]) == "#32768" && owner == pid.0 as u32 && IsWindowVisible(hwnd).as_bool() && r.left <= -30000 {
-            log("closing a menu left open");
-            key(hwnd, VK_ESCAPE.0);
-        }
-        BOOL(1)
     }
 }
 
@@ -259,38 +269,39 @@ unsafe extern "system" fn show_glass(_: HWND, _: u32, id: usize, _: u32) {
             Some((p.key.clone(), p.at))
         });
         if let Some((key, at)) = again {
-            sweep_later(crate::tray::owner_pid(&key), 3000);
+            sweep_later(3000);
             crate::tray::click(&key, crate::tray::Click::Right, at);
         }
     }
 }
 
-/// Reads a menu's items. None if any can't be shown (drawn by the app itself, or pictures).
+/// Reads a menu's items. None if any can't be shown (no text to show: drawn by the app
+/// itself from its own data, or only a picture).
 fn read(hmenu: HMENU, depth: usize) -> Option<Vec<Item>> {
     let n = unsafe { GetMenuItemCount(hmenu) };
     if n <= 0 || depth > 3 {
+        log(&format!("menu has {n} items at depth {depth}"));
         return None;
     }
     let mut items = Vec::new();
     for pos in 0..n as u32 {
         let mut info = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING, ..Default::default() };
-        unsafe { GetMenuItemInfoW(hmenu, pos, true, &mut info) }.ok()?;
-        if info.fType.contains(MFT_SEPARATOR) {
-            items.push(Item { text: String::new(), enabled: false, checked: false, separator: true, sub: None });
-            continue;
-        }
-        if info.fType.contains(MFT_OWNERDRAW) || info.fType.contains(MFT_BITMAP) {
+        if unsafe { GetMenuItemInfoW(hmenu, pos, true, &mut info) }.is_err() {
+            log(&format!("item {pos}: can't read it"));
             return None;
         }
         // What the first read said (the second, for the text, may not keep it).
-        let (state, submenu) = (info.fState, info.hSubMenu);
-        let mut buf = vec![0u16; info.cch as usize + 1];
-        info.dwTypeData = PWSTR(buf.as_mut_ptr());
-        info.cch += 1;
-        info.fMask = MIIM_STRING;
-        unsafe { GetMenuItemInfoW(hmenu, pos, true, &mut info) }.ok()?;
-        let raw = String::from_utf16_lossy(&buf[..info.cch as usize]);
+        let (kind, state, submenu, len) = (info.fType, info.fState, info.hSubMenu, info.cch);
+        if kind.contains(MFT_SEPARATOR) {
+            items.push(Item { text: String::new(), enabled: false, checked: false, separator: true, sub: None });
+            continue;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let mut text = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_STRING, dwTypeData: PWSTR(buf.as_mut_ptr()), cch: len + 1, ..Default::default() };
+        let raw = if len > 0 && unsafe { GetMenuItemInfoW(hmenu, pos, true, &mut text) }.is_ok() { String::from_utf16_lossy(&buf[..text.cch as usize]) } else { String::new() };
+        // Items the app draws itself are fine as long as they carry their text too (many do).
         if raw.trim().is_empty() {
+            log(&format!("item {pos}: no text (type {:?})", kind));
             return None;
         }
         let sub = if submenu.is_invalid() { None } else { Some(read(submenu, depth + 1)?) };
@@ -368,4 +379,190 @@ fn to_entries(items: &[Item], path: &mut Vec<usize>, texts: &mut Vec<String>, id
         out.pop();
     }
     out
+}
+
+// ---------------------------------------------------------------- menus drawn by the app
+
+// Some apps (Discord, Steam and other Chromium-based ones) draw their menus in a window of
+// their own rather than as a Windows menu. Those menus still describe their items to
+// accessibility tools (as screen readers use), so the dock reads them that way, and picks an
+// item by asking it to do its action.
+
+const ROLE_MENUITEM: i32 = 12;
+const ROLE_SEPARATOR: i32 = 21;
+const STATE_UNAVAILABLE: i32 = 0x1;
+const STATE_CHECKED: i32 = 0x10;
+const STATE_INVISIBLE: i32 = 0x8000;
+const STATE_HASPOPUP: i32 = 0x4000_0000;
+/// How long to wait for such a menu to describe its items.
+const ACC_WAIT: Duration = Duration::from_millis(800);
+
+/// One item of a menu read through accessibility, and how to act on it.
+struct AccItem {
+    acc: IAccessible,
+    child: i32,
+    item: Item,
+    popup: bool,
+}
+
+/// A menu window being read through accessibility.
+struct AccPoll {
+    hwnd: HWND,
+    since: Instant,
+}
+
+thread_local! {
+    static ACC_POLL: RefCell<Option<AccPoll>> = const { RefCell::new(None) };
+}
+
+/// The menu's items, in order (empty until it has laid them out).
+fn read_acc(hwnd: HWND) -> Vec<AccItem> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        if AccessibleObjectFromWindow(hwnd, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut p).is_err() || p.is_null() {
+            return out;
+        }
+        let acc = IAccessible::from_raw(p);
+        walk(&acc, 0, &mut out);
+    }
+    out
+}
+
+unsafe fn walk(acc: &IAccessible, depth: usize, out: &mut Vec<AccItem>) {
+    unsafe {
+        if depth > 6 {
+            return;
+        }
+        let n = acc.accChildCount().unwrap_or(0);
+        if n <= 0 {
+            return;
+        }
+        let mut kids = vec![VARIANT::default(); n as usize];
+        let mut got = 0i32;
+        if AccessibleChildren(acc, 0, &mut kids, &mut got).is_err() {
+            return;
+        }
+        for v in kids.iter().take(got.max(0) as usize) {
+            let raw = v.as_raw();
+            let vt = raw.Anonymous.Anonymous.vt;
+            let (node, child) = if vt == 9 {
+                // An object of its own.
+                let ptr = raw.Anonymous.Anonymous.Anonymous.pdispVal;
+                let Some(unk) = IUnknown::from_raw_borrowed(&ptr) else { continue };
+                let Ok(a) = unk.cast::<IAccessible>() else { continue };
+                (a, 0)
+            } else if vt == 3 {
+                // A simple element of this object.
+                (acc.clone(), raw.Anonymous.Anonymous.Anonymous.lVal)
+            } else {
+                continue;
+            };
+            let id = VARIANT::from(child);
+            let role = node.get_accRole(&id).ok().and_then(|r| i32::try_from(&r).ok()).unwrap_or(0);
+            let state = node.get_accState(&id).ok().and_then(|r| i32::try_from(&r).ok()).unwrap_or(0);
+            if state & STATE_INVISIBLE != 0 {
+                continue;
+            }
+            match role {
+                ROLE_MENUITEM => {
+                    let name = node.get_accName(&id).map(|b| b.to_string()).unwrap_or_default();
+                    if name.trim().is_empty() {
+                        continue;
+                    }
+                    out.push(AccItem {
+                        acc: node.clone(),
+                        child,
+                        item: Item { text: name, enabled: state & STATE_UNAVAILABLE == 0, checked: state & STATE_CHECKED != 0, separator: false, sub: None },
+                        popup: state & STATE_HASPOPUP != 0,
+                    });
+                }
+                ROLE_SEPARATOR => out.push(AccItem {
+                    acc: node.clone(),
+                    child,
+                    item: Item { text: String::new(), enabled: false, checked: false, separator: true, sub: None },
+                    popup: false,
+                }),
+                _ if child == 0 => walk(&node, depth + 1, out),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A menu window that isn't a Windows menu appeared: read it through accessibility once it
+/// has laid out its items.
+fn start_acc(hwnd: HWND) {
+    ACC_POLL.with(|p| *p.borrow_mut() = Some(AccPoll { hwnd, since: Instant::now() }));
+    unsafe {
+        SetTimer(None, 0, 15, Some(poll_acc));
+    }
+}
+
+unsafe extern "system" fn poll_acc(_: HWND, _: u32, id: usize, _: u32) {
+    unsafe {
+        let _ = KillTimer(None, id);
+        let Some((hwnd, since)) = ACC_POLL.with(|p| p.borrow().as_ref().map(|p| (p.hwnd, p.since))) else { return };
+        if !IsWindow(hwnd).as_bool() {
+            ACC_POLL.with(|p| p.borrow_mut().take());
+            PENDING.with(|p| p.borrow_mut().take());
+            return;
+        }
+        // It may have moved itself into place since: out of sight again.
+        hide(hwnd);
+        let items = read_acc(hwnd);
+        if !items.iter().any(|i| !i.item.separator) {
+            if since.elapsed() < ACC_WAIT {
+                SetTimer(None, 0, 15, Some(poll_acc));
+            } else {
+                ACC_POLL.with(|p| p.borrow_mut().take());
+                show_own(hwnd);
+            }
+            return;
+        }
+        ACC_POLL.with(|p| p.borrow_mut().take());
+        let stage_choose = PENDING.with(|p| match p.borrow().as_ref().map(|p| &p.stage) {
+            Some(Stage::Choose { path, texts, .. }) => Some((path.clone(), texts.clone())),
+            _ => None,
+        });
+        match stage_choose {
+            None => {
+                key(hwnd, VK_ESCAPE.0);
+                let plain: Vec<Item> = items.iter().map(|i| Item { text: i.item.text.clone(), enabled: i.item.enabled, checked: i.item.checked, separator: i.item.separator, sub: None }).collect();
+                let mut ids = Vec::new();
+                let entries = to_entries(&plain, &mut Vec::new(), &mut Vec::new(), &mut ids);
+                log(&format!("read {} items (accessibility)", plain.len()));
+                READY.with(|r| *r.borrow_mut() = Some((entries, ids)));
+                SetTimer(None, 0, 1, Some(show_glass));
+            }
+            Some((path, texts)) => {
+                let Some(it) = items.get(path[0]).filter(|i| i.item.text == texts[0] && i.item.enabled) else {
+                    log("menu changed: showing the app's own");
+                    show_own(hwnd);
+                    return;
+                };
+                if it.popup {
+                    // Its submenu is the app's own: let it be seen where the menu really is.
+                    log("opening a submenu: showing the app's own");
+                    show_own(hwnd);
+                    return;
+                }
+                log(&format!("choosing {:?} (accessibility)", texts));
+                let _ = it.acc.accDoDefaultAction(&VARIANT::from(it.child));
+                PENDING.with(|p| p.borrow_mut().take());
+                sweep_later(800);
+            }
+        }
+    }
+}
+
+/// Gives up on showing this menu as glass: closes the hidden one and asks the app for its menu
+/// again, this time left as it is.
+fn show_own(hwnd: HWND) {
+    key(hwnd, VK_ESCAPE.0);
+    let again = PENDING.with(|p| p.borrow_mut().take().map(|p| (p.key, p.at)));
+    if let Some((k, at)) = again {
+        log("showing the app's own menu");
+        crate::tray::click(&k, crate::tray::Click::Right, at);
+    }
 }

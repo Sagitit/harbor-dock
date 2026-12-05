@@ -549,10 +549,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 .flatten();
                 if let Some((key, at)) = target {
                     if msg == WM_RBUTTONUP {
-                        // The app's menu shows as glass above the dock (the panel makes way).
-                        if let Some((engine, owner, dock_top)) = with(|o| (o.gfx.engine(), o.hwnd, o.dock_top)) {
-                            close();
-                            crate::traymenu::right_click(&engine, owner, &key, at, at.x, dock_top);
+                        // Like Windows: the app's menu opens over the panel (as glass, when it can),
+                        // which stays until the menu is done.
+                        let found = with(|o| {
+                            o.menu_pid = crate::tray::owner_pid(&key);
+                            let mut r = RECT::default();
+                            let _ = GetWindowRect(o.hwnd, &mut r);
+                            (o.gfx.engine(), o.hwnd, r.top)
+                        });
+                        if let Some((engine, owner, top)) = found {
+                            crate::traymenu::right_click(&engine, owner, &key, at, at.x, top);
                         }
                     } else {
                         close();
@@ -566,10 +572,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let fg = GetForegroundWindow();
                 let mut fg_pid = 0u32;
                 GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-                let menu_up = FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool());
+                // A standard menu, or a menu an app draws itself (Steam's comes from a helper
+                // process, as a topmost tool window).
+                let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+                let popup = ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_TOPMOST.0 != 0;
+                let menu_up = popup || FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool());
                 if fg == hwnd {
                     let _ = KillTimer(hwnd, TIMER_MENU);
-                } else if !(pid != 0 && (fg_pid == pid || menu_up)) {
+                } else if !(pid != 0 && (fg_pid == pid || fg_pid == std::process::id() || menu_up)) {
                     // The menu is gone and something else is in front.
                     let _ = KillTimer(hwnd, TIMER_MENU);
                     with(|o| o.menu_pid = 0);
