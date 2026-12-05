@@ -69,11 +69,6 @@ struct Open {
     slow: bool,
 }
 
-/// How long the notification centre's own slide-in from the right takes (seconds); it happens
-/// below the screen, out of sight.
-const SLIDE_IN: f32 = 0.24;
-/// Then it rises from the dock for this long.
-const RISE: f32 = 0.26;
 
 thread_local! {
     static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
@@ -184,16 +179,10 @@ fn place(h: HWND, o: &Open) {
                 let bottom = o.dock_top - (10.0 * s) as i32 + (14.4 * s) as i32;
                 (bottom - height, height)
             }
-            // The notification centre fills the whole screen's height. It slides in from the
-            // screen's right edge by itself; that happens out of sight below the screen, then it
-            // rises from the dock into place.
-            Panel::Notifications => {
-                let since = o.seen_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
-                let rise = ((since - SLIDE_IN) / RISE).clamp(0.0, 1.0);
-                let ease = 1.0 - (1.0 - rise).powi(3);
-                let hidden = screen.bottom - screen.top;
-                (screen.top + ((1.0 - ease) * hidden as f32).round() as i32, full)
-            }
+            // The notification centre fills the whole screen's height and animates itself; moving
+            // another app's window frame by frame can't be smooth, so it only moves sideways,
+            // and it stays where it was put, so it opens there next time too.
+            Panel::Notifications => (screen.top, full),
         };
         if r.left != x || r.top != y || r.bottom - r.top != height {
             let _ = SetWindowPos(h, None, x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -221,7 +210,7 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
                         let _ = SetForegroundWindow(h);
                     }
                 }
-                if !op.slow && op.seen_at.is_some_and(|t| t.elapsed().as_secs_f32() > SLIDE_IN + RISE + 0.3) {
+                if !op.slow && op.seen_at.is_some_and(|t| t.elapsed().as_secs_f32() > 0.6) {
                     op.slow = true;
                     slow = true;
                 }
