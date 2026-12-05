@@ -20,8 +20,7 @@ engine (the same GPU animation layer WinUI is built on).
   and tooltips go to the app). Drag an icon out of the popup onto the dock to keep it next to
   the clock, or drag one off the island to hide it again (Windows' taskbar settings follow). The network, volume and battery icons open Quick Settings (scroll
   to change the volume, right-click for settings); the time and date open notifications and the
-  calendar (right-click for date/time settings, Task Manager, Show desktop). Both panels rise
-  from the dock above the icon you clicked and close when you click it again or click elsewhere.
+  calendar (right-click for date/time settings, Task Manager, Show desktop). Both panels open\n  above the icon you clicked and close when you click it again or click elsewhere.
   Turn off with "Show clock and tray" in the right-click menu.
 - **Middle-click:** opens a new window of that app.
 - **Drag** an icon left or right to reorder. Drag an open app (right of the divider) into the
