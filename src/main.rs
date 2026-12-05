@@ -438,14 +438,15 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
             // some apps vanish within milliseconds, so the effect has to be up at once.
             let spot = (dock::icon_spot(hwnd), ENGINE.with(|e| e.borrow().clone()));
             let played = match &spot {
-                (Some(r), Some(engine)) => minanim::play(engine, hwnd, *r),
+                (Some(r), Some(engine)) => minanim::play(engine, hwnd, *r, false),
                 _ => false,
             };
             if !played {
-                // No recent picture: take one now if it's still showing (also for the previews).
+                // No recent picture: take one now if it's still showing (also for the previews);
+                // if it's already gone, the last picture there is will do.
                 snapshot::capture(hwnd);
                 if let (Some(r), Some(engine)) = spot {
-                    minanim::play(&engine, hwnd, r);
+                    minanim::play(&engine, hwnd, r, true);
                 }
             }
             snapshot::minimized(hwnd);

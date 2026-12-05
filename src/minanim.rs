@@ -112,7 +112,8 @@ pub fn enabled() -> bool {
 /// into the icon. Restores that Windows starts itself (Alt+Tab etc.) just appear: the window
 /// is already on screen by then, so the effect can't stand in for it.
 /// Returns false only when there's no recent picture to play it with.
-pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT) -> bool {
+/// With `any_age`, an older picture will do (better than the window just vanishing).
+pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT, any_age: bool) -> bool {
     if !ENABLED.load(Ordering::Relaxed) {
         return true;
     }
@@ -132,7 +133,7 @@ pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT) -> bool {
         let t0 = Instant::now();
         // The dock keeps a fresh picture of the window in front. Without a recent one, say so:
         // the caller then tries to take one now.
-        let Some(snap) = snapshot::get(target).filter(|s| s.taken.elapsed().as_millis() < 3000) else { return false };
+        let Some(snap) = snapshot::get(target).filter(|s| any_age || s.taken.elapsed().as_millis() < 3000) else { return false };
         start(engine, target, &snap, win, icon, true);
         log(&format!("minimize: effect ready in {:?}, picture {}x{} for window {}x{}", t0.elapsed(), snap.w, snap.h, win.right - win.left, win.bottom - win.top));
         true
