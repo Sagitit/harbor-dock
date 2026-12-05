@@ -16,6 +16,7 @@ mod dock;
 mod gfx;
 mod preview;
 mod minanim;
+mod menu;
 mod calendar;
 mod ghost;
 mod overflow;
@@ -550,5 +551,8 @@ fn main() {
         tray::stop();
         // Always give the taskbar back on the way out.
         taskbar::apply(false);
+        // Then just end: tearing down the glass panels after the graphics engine has gone
+        // makes Windows fault on the way out.
+        let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
     }
 }

@@ -318,6 +318,17 @@ pub fn click(key: &str, kind: Click, at: POINT) {
     unsafe {
         if kind != Click::Hover {
             // Let the app bring its window or menu to the front.
+            // Windows only lets the app in front hand that on, and the dock never takes the
+            // front by itself: like the taskbar, step in front first (allowed, since you
+            // just clicked us), then pass it on.
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut fg_pid));
+            if fg_pid != std::process::id() {
+                let host = HWND(HOST.with(|h| h.get()) as *mut _);
+                if !host.is_invalid() {
+                    let _ = SetForegroundWindow(host);
+                }
+            }
             let mut pid = 0u32;
             GetWindowThreadProcessId(owner, Some(&mut pid));
             let _ = AllowSetForegroundWindow(pid);

@@ -1,4 +1,4 @@
-# Harbor Dock (prototype)
+﻿# Harbor Dock (prototype)
 
 A lightweight, macOS/GNOME-style dock for Windows 11, written in Rust on the Windows Composition
 engine (the same GPU animation layer WinUI is built on).
@@ -9,7 +9,7 @@ engine (the same GPU animation layer WinUI is built on).
 - **Click** an app: opens it, brings it to the front, or minimizes it if it's already in front.
   If it has several windows, clicking again cycles through them.
 - **Window previews:** rest the mouse on an open app and a live picture of each of its windows
-  pops up above it. Click a picture to switch to that window, or its × to close it. Turn off in
+  pops up above it. Click a picture to switch to that window, or its Ã— to close it. Turn off in
   the right-click menu ("Show window previews").
 - **Magic-lamp minimize:** a minimizing window bends into a funnel and pours into its dock icon;
   click the icon and it pours back out. Turn off in the right-click menu ("Magic-lamp minimize
@@ -32,7 +32,7 @@ engine (the same GPU animation layer WinUI is built on).
 - **Drag** an icon left or right to reorder. Drag an open app (right of the divider) into the
   pinned section to keep it in the dock. Drag a pinned icon up and off the dock (it fades)
   and let go to remove it.
-- **Right-click** an app: New window, Keep in dock / Unpin, Close window(s).
+- **Right-click** an app: New window, Keep in dock / Unpin, Close window(s). The dock's menus are glass panels that rise out of the dock, with switches for on/off settings; groups such as Icon shape unfold in place.
 - **Right-click** an empty part of the dock: Customize, Customization guide, Auto-hide dock,
   Start with Windows, Show dock on, Quit.
 - **Auto-hide:** when on, the dock slides off-screen once the mouse leaves it. Push the mouse to
@@ -42,10 +42,10 @@ engine (the same GPU animation layer WinUI is built on).
   such as a maximized app. When nothing covers it, it stays visible. Turn it off in the
   right-click menu ("Only hide when a window is in the way") to always hide.
 - **Icon shape:** every app icon sits on the same rounded-square tile by default, so the dock
-  looks tidy. Right-click → **Icon shape** to pick Rounded square, Circle, or Original.
-- **Hide Windows taskbar:** right-click → **Hide Windows taskbar** to hide it while the dock runs.
+  looks tidy. Right-click â†’ **Icon shape** to pick Rounded square, Circle, or Original.
+- **Hide Windows taskbar:** right-click â†’ **Hide Windows taskbar** to hide it while the dock runs.
   It comes back when you untick it or quit the dock.
-- **Several screens:** right-click the dock → **Show dock on** → Main display, All displays, or
+- **Several screens:** right-click the dock â†’ **Show dock on** â†’ Main display, All displays, or
   one specific display (numbered left to right). With a dock on every display, tick
   **Each dock shows only apps on its display** so each dock lists just the windows on that screen
   (pinned apps always show). Docks appear and disappear by themselves as screens are plugged in
@@ -53,11 +53,11 @@ engine (the same GPU animation layer WinUI is built on).
 
 ## Customizing
 
-Right-click the dock and choose **Settings…** (or run `HarborDock.exe --settings`). The settings
+Right-click the dock and choose **Settingsâ€¦** (or run `HarborDock.exe --settings`). The settings
 window follows Windows 11's own Settings app (Mica, light/dark theme, your accent colour), with pages
 for appearance, hiding, the clock and tray, animations and displays. Every change applies instantly.
 
-Everything is also in a plain settings file you can edit (About → Settings file), and the
+Everything is also in a plain settings file you can edit (About â†’ Settings file), and the
 **Customization guide** explains every setting in it.
 
 Settings are stored in `%APPDATA%\HarborDock\config.json`.

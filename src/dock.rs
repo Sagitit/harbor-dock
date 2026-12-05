@@ -1560,6 +1560,20 @@ impl Dock {
 
     // ---------------------------------------------------------------- menu & settings
 
+    /// Shows one of the dock's glass menus above the dock, centred over `centre_x` (screen
+    /// pixels; the mouse when None), and returns what was picked.
+    fn run_menu(&mut self, entries: Vec<crate::menu::Entry>, centre_x: Option<i32>) -> Option<usize> {
+        let m = self.metrics();
+        let mut wr = RECT::default();
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+            let _ = GetCursorPos(&mut pt);
+        }
+        let dock_top = wr.top + (m.win_h - m.plate_h) as i32;
+        crate::menu::run(&self.gfx.engine(), self.hwnd, entries, centre_x.unwrap_or(pt.x), dock_top)
+    }
+
     fn show_menu(&mut self, item: Option<usize>) {
         const OPEN: usize = 1;
         const PIN: usize = 2;
@@ -1585,93 +1599,77 @@ impl Dock {
         let displays = list_displays();
         self.hide_preview();
         self.on_mouse_leave();
-        let cmd = unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
+        let cmd = {
+            use crate::menu::Entry;
+            let mut e = Vec::new();
+            let mut centre = None;
             if let Some(i) = item {
                 let it = &self.items[i];
                 let n = it.windows.len();
-                let _ = AppendMenuW(menu, MF_STRING, OPEN, &HSTRING::from(if n > 0 { "New window" } else { "Open" }));
+                e.push(Entry::Header(it.name.clone()));
+                e.push(Entry::item(OPEN, if n > 0 { "New window" } else { "Open" }, Some(if n > 0 { '\u{E78B}' } else { '\u{E8A7}' })));
                 if it.pin_index.is_some() {
-                    let _ = AppendMenuW(menu, MF_STRING, UNPIN, w!("Unpin from dock"));
+                    e.push(Entry::item(UNPIN, "Unpin from dock", Some('\u{E77A}')));
                 } else {
-                    let _ = AppendMenuW(menu, MF_STRING, PIN, w!("Keep in dock"));
+                    e.push(Entry::item(PIN, "Keep in dock", Some('\u{E718}')));
                 }
                 if n > 0 {
                     let text = if n == 1 { "Close window".to_string() } else { format!("Close all {n} windows") };
-                    let _ = AppendMenuW(menu, MF_STRING, CLOSE, &HSTRING::from(text));
+                    e.push(Entry::Separator);
+                    e.push(Entry::item(CLOSE, &text, Some('\u{E8BB}')));
                 }
-            }
-            // The dock's own settings only when you right-click the dock itself, not an app.
-            if item.is_none() {
-            let _ = AppendMenuW(menu, MF_STRING, CUSTOMIZE, w!("Settings..."));
-            let _ = AppendMenuW(menu, MF_STRING, HELP, w!("Customization guide"));
-            let startup_flag = if startup_enabled() { MF_CHECKED } else { MF_UNCHECKED };
-            let hide_flag = if self.cfg.auto_hide { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, MF_STRING | hide_flag, AUTOHIDE, w!("Auto-hide dock"));
-            let smart_flags = (if self.cfg.smart_hide { MF_CHECKED } else { MF_UNCHECKED })
-                | if self.cfg.auto_hide { MF_STRING } else { MF_STRING | MF_GRAYED };
-            let _ = AppendMenuW(menu, smart_flags, SMART, w!("    Only hide when a window is in the way"));
-            let tb_flag = if self.cfg.hide_taskbar { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, MF_STRING | tb_flag, HIDE_TASKBAR, w!("Hide Windows taskbar"));
-            let pv_flag = if self.cfg.window_previews { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, MF_STRING | pv_flag, PREVIEWS, w!("Show window previews"));
-            let lamp_flag = if self.cfg.magic_lamp { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, MF_STRING | lamp_flag, LAMP, w!("Magic-lamp minimize effect"));
-            let st_flag = if self.cfg.status_area { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, MF_STRING | st_flag, STATUS, w!("Show clock and tray"));
-            if let Ok(sub) = CreatePopupMenu() {
+                let mut wr = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut wr);
+                }
+                centre = self.rest.centers.get(i).map(|c| wr.left + *c as i32);
+            } else {
+                e.push(Entry::item(CUSTOMIZE, "Settings", Some('\u{E713}')));
+                e.push(Entry::item(HELP, "Customization guide", Some('\u{E897}')));
+                e.push(Entry::Separator);
+                e.push(Entry::switch(AUTOHIDE, "Auto-hide dock", self.cfg.auto_hide));
+                e.push(Entry::switch(SMART, "Only when a window is in the way", self.cfg.smart_hide).enabled(self.cfg.auto_hide).indented());
+                e.push(Entry::switch(HIDE_TASKBAR, "Hide Windows taskbar", self.cfg.hide_taskbar));
+                e.push(Entry::switch(PREVIEWS, "Window previews", self.cfg.window_previews));
+                e.push(Entry::switch(LAMP, "Magic-lamp minimize", self.cfg.magic_lamp));
+                e.push(Entry::switch(STATUS, "Clock and tray", self.cfg.status_area));
+                e.push(Entry::switch(STARTUP, "Start with Windows", startup_enabled()));
+                e.push(Entry::Separator);
                 let current = IconShape::from_setting(&self.cfg.icon_shape);
-                for (id, shape, text) in [
-                    (SHAPE_SQUIRCLE, IconShape::Squircle, w!("Rounded square")),
-                    (SHAPE_CIRCLE, IconShape::Circle, w!("Circle")),
-                    (SHAPE_ORIGINAL, IconShape::Original, w!("Original (each app's own)")),
-                ] {
-                    let flag = if current == shape { MF_CHECKED } else { MF_UNCHECKED };
-                    let _ = AppendMenuW(sub, MF_STRING | flag, id, text);
-                }
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Icon shape"));
-            }
-            let _ = AppendMenuW(menu, MF_STRING | startup_flag, STARTUP, w!("Start with Windows"));
-            if let Ok(sub) = CreatePopupMenu() {
+                e.push(Entry::group(
+                    "Icon shape",
+                    Some('\u{E790}'),
+                    vec![
+                        Entry::tick(SHAPE_SQUIRCLE, "Rounded square", current == IconShape::Squircle),
+                        Entry::tick(SHAPE_CIRCLE, "Circle", current == IconShape::Circle),
+                        Entry::tick(SHAPE_ORIGINAL, "Original (each app's own)", current == IconShape::Original),
+                    ],
+                ));
                 let setting = self.cfg.display.trim().to_lowercase();
-                let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
                 let is_num = setting.parse::<usize>().is_ok_and(|n| n >= 1 && n <= displays.len());
-                let _ = AppendMenuW(sub, MF_STRING | check(!is_num && setting != "all"), DISPLAY_MAIN, w!("Main display"));
-                let _ = AppendMenuW(sub, MF_STRING | check(setting == "all"), DISPLAY_ALL, w!("All displays"));
-                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                let mut sub = vec![
+                    Entry::tick(DISPLAY_MAIN, "Main display", !is_num && setting != "all"),
+                    Entry::tick(DISPLAY_ALL, "All displays", setting == "all"),
+                ];
                 for (i, d) in displays.iter().enumerate() {
                     let w = d.rect.right - d.rect.left;
                     let h = d.rect.bottom - d.rect.top;
                     let main = if d.primary { ", main" } else { "" };
-                    let text = format!("Display {} ({w} x {h}{main})", i + 1);
-                    let on = setting == (i + 1).to_string();
-                    let _ = AppendMenuW(sub, MF_STRING | check(on), DISPLAY_N + i, &HSTRING::from(text));
+                    sub.push(Entry::tick(DISPLAY_N + i, &format!("Display {} ({w} x {h}{main})", i + 1), setting == (i + 1).to_string()));
                 }
                 if displays.len() > 1 {
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-                    let flags = if setting == "all" { MF_STRING } else { MF_STRING | MF_GRAYED };
-                    let _ = AppendMenuW(
-                        sub,
-                        flags | check(self.cfg.only_this_display_apps),
-                        ONLY_HERE,
-                        w!("Each dock shows only apps on its display"),
-                    );
+                    sub.push(Entry::Separator);
+                    sub.push(Entry::switch(ONLY_HERE, "Each dock shows only its display's apps", self.cfg.only_this_display_apps).enabled(setting == "all"));
                 }
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Show dock on"));
+                e.push(Entry::group("Show dock on", Some('\u{E7F4}'), sub));
+                e.push(Entry::Separator);
+                e.push(Entry::item(QUIT, "Quit Harbor Dock", Some('\u{E7E8}')));
             }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit Harbor Dock"));
-            }
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, self.hwnd, None);
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
+            let picked = self.run_menu(e, centre);
             if !self.hovering {
                 self.schedule_tuck();
             }
-            cmd.0 as usize
+            picked.unwrap_or(0)
         };
         match (cmd, item) {
             (OPEN, Some(i)) => self.launch(i),
@@ -2296,18 +2294,9 @@ impl Dock {
     /// A short menu of Windows pages to open.
     fn small_menu(&mut self, entries: &[(&str, &str)]) {
         self.on_mouse_leave();
-        let chosen = unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            for (k, (text, _)) in entries.iter().enumerate() {
-                let _ = AppendMenuW(menu, MF_STRING, k + 1, &HSTRING::from(*text));
-            }
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, self.hwnd, None);
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            cmd.0 as usize
+        let chosen = {
+            let e = entries.iter().enumerate().map(|(k, (text, _))| crate::menu::Entry::item(k + 1, text, None)).collect();
+            self.run_menu(e, None).unwrap_or(0)
         };
         if let Some((_, target)) = chosen.checked_sub(1).and_then(|k| entries.get(k)) {
             if *target == "desktop" {
