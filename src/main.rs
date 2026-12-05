@@ -20,6 +20,7 @@ mod menu;
 mod jumplist;
 mod tiles;
 mod calendar;
+mod effects;
 mod notes;
 mod ghost;
 mod overflow;

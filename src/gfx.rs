@@ -238,6 +238,53 @@ impl Gfx {
         Ok(surface)
     }
 
+    /// A rounded rectangle of any size, with smooth corners: a small picture of one drawn by
+    /// Direct2D (anti-aliased), stretched by a nine-grid so only its straight middle grows.
+    /// Filled white (for masks), or just its outline in `stroke` (width, colour) for a border.
+    /// Windows' own rounded clips and shapes come out jagged in the dock, so the glass uses this.
+    pub fn rounded_brush(&self, radius: f32, stroke: Option<(f32, Color)>) -> Result<CompositionNineGridBrush> {
+        let k = radius.ceil().max(1.0) + 1.0;
+        let px = 2.0 * k + 1.0;
+        let surface = self.new_surface(px, px)?;
+        unsafe {
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut off = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let (x, y) = (off.x as f32, off.y as f32);
+            ctx.PushAxisAlignedClip(&D2D_RECT_F { left: x, top: y, right: x + px, bottom: y + px }, D2D1_ANTIALIAS_MODE_ALIASED);
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let result = (|| -> Result<()> {
+                match stroke {
+                    None => {
+                        let white = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
+                        let rect = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + px, bottom: y + px }, radiusX: radius, radiusY: radius };
+                        ctx.FillRoundedRectangle(&rect, &white);
+                    }
+                    Some((w, col)) => {
+                        let c = D2D1_COLOR_F { r: col.R as f32 / 255.0, g: col.G as f32 / 255.0, b: col.B as f32 / 255.0, a: col.A as f32 / 255.0 };
+                        let b = ctx.CreateSolidColorBrush(&c, None)?;
+                        let h = w / 2.0;
+                        let rect = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x + h, top: y + h, right: x + px - h, bottom: y + px - h }, radiusX: (radius - h).max(0.0), radiusY: (radius - h).max(0.0) };
+                        ctx.DrawRoundedRectangle(&rect, &b, w, None);
+                    }
+                }
+                Ok(())
+            })();
+            ctx.PopAxisAlignedClip();
+            interop.EndDraw()?;
+            result?;
+        }
+        let c = &self.compositor;
+        let source = c.CreateSurfaceBrushWithSurface(&surface)?;
+        source.SetStretch(CompositionStretch::Fill)?;
+        let nine = c.CreateNineGridBrush()?;
+        nine.SetSource(&source)?;
+        nine.SetInsets(k)?;
+        Ok(nine)
+    }
+
     pub fn new_surface(&self, w: f32, h: f32) -> Result<CompositionDrawingSurface> {
         self.engine.device.CreateDrawingSurface(
             Size { Width: w.max(1.0), Height: h.max(1.0) },
@@ -486,6 +533,13 @@ impl Gfx {
         }
     }
 
+}
+
+/// Width of one network/sound/battery glyph slot, and the system zone's padding, in DIPs.
+const SYS_SLOT: f32 = 30.0;
+const SYS_PAD: f32 = 0.0;
+
+impl Gfx {
     /// Where each zone of the status area goes: its width and each zone's [left, right].
     pub fn status_layout(&self, look: &StatusLook, s: f32) -> (f32, Vec<[f32; 2]>) {
         let mut zones = Vec::new();
@@ -498,18 +552,17 @@ impl Gfx {
             zones.push([x, x + 32.0 * s]);
             x += 32.0 * s;
         }
-        if !look.tray.is_empty() || look.overflow {
-            x += 4.0 * s;
-        }
-        let sys_w = 24.0 * s * look.glyphs.len() as f32 + 16.0 * s;
+        // Every gap between neighbouring icons and the clock is about the same (~14 px at 100%):
+        // tray icons are 18 wide in 32-wide zones, glyphs are ~13 wide in 30-wide slots.
+        let sys_w = SYS_SLOT * s * look.glyphs.len() as f32 + 2.0 * SYS_PAD * s;
         zones.push([x, x + sys_w]);
-        x += sys_w + 2.0 * s;
+        x += sys_w;
         let font = 12.5 * s;
         let tw = self.text_size(look.time, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(40.0 * s);
         let dw = self.text_size(look.date, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(60.0 * s);
-        let clock_w = (tw.max(dw) + 24.0 * s).ceil();
+        let clock_w = (tw.max(dw) + 12.0 * s).ceil();
         zones.push([x, x + clock_w]);
-        x += clock_w + 4.0 * s;
+        x += clock_w + 6.0 * s;
         (x.ceil(), zones)
     }
 
@@ -575,9 +628,9 @@ impl Gfx {
                 let glyphs = centred(w!("Segoe Fluent Icons"), 15.0 * s)?;
                 let sz = zones[first + look.tray.len()];
                 for (k, g) in look.glyphs.iter().enumerate() {
-                    let l = sz[0] + 8.0 * s + 24.0 * s * k as f32;
+                    let l = sz[0] + SYS_PAD * s + SYS_SLOT * s * k as f32;
                     let wide: Vec<u16> = g.encode_utf16().collect();
-                    ctx.DrawText(&wide, &glyphs, &D2D_RECT_F { left: ox + l, top: oy, right: ox + l + 24.0 * s, bottom: oy + h }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    ctx.DrawText(&wide, &glyphs, &D2D_RECT_F { left: ox + l, top: oy, right: ox + l + SYS_SLOT * s, bottom: oy + h }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 // Clock: time over date, like the taskbar's.
                 let text = centred(w!("Segoe UI Variable Text"), 12.5 * s)?;
