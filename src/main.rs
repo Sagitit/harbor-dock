@@ -249,7 +249,9 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     // Not for full-screen games and videos: reading their picture costs them frames.
                     let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO { cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32, ..Default::default() };
                     let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(windows::Win32::Graphics::Gdi::MonitorFromWindow(fg, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST), &mut mi);
-                    if !IsIconic(fg).as_bool() && !apps::foreground_is_fullscreen(mi.rcMonitor) {
+                    // A maximized window is no game, even when it fills the screen (the taskbar is
+                    // hidden, and browsers draw their own title bar): keep its picture fresh.
+                    if !IsIconic(fg).as_bool() && (IsZoomed(fg).as_bool() || !apps::foreground_is_fullscreen(mi.rcMonitor)) {
                         snapshot::capture(fg);
                     }
                     // With the magic lamp on, keep the picture fresh: a minimize then starts
@@ -426,11 +428,19 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
             return;
         }
         if event == EVENT_SYSTEM_MINIMIZESTART {
-            // Last chance to save how it looks (fails harmlessly if it's already gone).
-            snapshot::capture(hwnd);
-            // Then pour it into its dock icon (the magic lamp).
-            if let (Some(r), Some(engine)) = (dock::icon_spot(hwnd), ENGINE.with(|e| e.borrow().clone())) {
-                minanim::play(&engine, hwnd, r);
+            // Pour it into its dock icon (the magic lamp), from the picture the dock keeps fresh:
+            // some apps vanish within milliseconds, so the effect has to be up at once.
+            let spot = (dock::icon_spot(hwnd), ENGINE.with(|e| e.borrow().clone()));
+            let played = match &spot {
+                (Some(r), Some(engine)) => minanim::play(engine, hwnd, *r),
+                _ => false,
+            };
+            if !played {
+                // No recent picture: take one now if it's still showing (also for the previews).
+                snapshot::capture(hwnd);
+                if let (Some(r), Some(engine)) = spot {
+                    minanim::play(&engine, hwnd, r);
+                }
             }
         }
         if event == EVENT_SYSTEM_FOREGROUND {

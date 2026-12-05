@@ -198,6 +198,9 @@ pub struct Dock {
     pub preview: Option<Preview>,
     /// The app the mouse is resting on, waiting for its previews to appear.
     preview_wait: Option<String>,
+    /// The app just clicked: no previews for it until the mouse leaves it (they would pop up
+    /// over the window that was just minimized or brought back).
+    preview_quiet: Option<String>,
     /// Clock, tray icons and network/sound/battery at the right end (when turned on).
     status: Option<StatusArea>,
     sys: crate::status::State,
@@ -261,6 +264,7 @@ impl Dock {
             hmon,
             preview: None,
             preview_wait: None,
+            preview_quiet: None,
             status: None,
             sys: Default::default(),
         };
@@ -1280,7 +1284,11 @@ impl Dock {
         if !self.cfg.window_previews {
             return;
         }
-        match self.hovered_open_app() {
+        let hovered = self.hovered_open_app();
+        if hovered.as_ref().map(|(_, k)| k) != self.preview_quiet.as_ref() {
+            self.preview_quiet = None;
+        }
+        match hovered.filter(|(_, k)| self.preview_quiet.as_ref() != Some(k)) {
             Some((i, key)) => {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_PREVIEW_HIDE);
@@ -1467,6 +1475,7 @@ impl Dock {
             self.finish_drag(d);
             self.after_drag(x, y);
         } else if self.hit(x, y) == Some(d.item) {
+            self.preview_quiet = self.items.get(d.item).map(|it| it.key.clone());
             self.activate_or_launch(d.item);
         }
     }

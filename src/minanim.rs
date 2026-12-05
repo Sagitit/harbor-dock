@@ -102,29 +102,31 @@ pub fn enabled() -> bool {
 /// `target` has just minimized (its app's dock icon is at `icon`): pour its last picture
 /// into the icon. Restores that Windows starts itself (Alt+Tab etc.) just appear: the window
 /// is already on screen by then, so the effect can't stand in for it.
-pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT) {
+/// Returns false only when there's no recent picture to play it with.
+pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT) -> bool {
     if !ENABLED.load(Ordering::Relaxed) {
-        return;
+        return true;
     }
     unsafe {
         // Only for a window that really is minimizing.
         if !IsIconic(target).as_bool() {
-            return;
+            return true;
         }
-        let Some(win) = restored_rect(target) else { return };
+        let Some(win) = restored_rect(target) else { return true };
         // Already running for this window.
         let recent = LAMP.with(|l| {
             l.borrow().as_ref().and_then(|l| l.last).is_some_and(|(h, m, t)| h == target.0 as isize && m && t.elapsed().as_millis() < 400)
         });
         if recent {
-            return;
+            return true;
         }
         let t0 = Instant::now();
-        // The dock took a picture as it began minimizing, and keeps a fresh one of the
-        // window in front in case that failed.
-        let Some(snap) = snapshot::get(target).filter(|s| s.taken.elapsed().as_millis() < 3000) else { return };
+        // The dock keeps a fresh picture of the window in front. Without a recent one, say so:
+        // the caller then tries to take one now.
+        let Some(snap) = snapshot::get(target).filter(|s| s.taken.elapsed().as_millis() < 3000) else { return false };
         start(engine, target, &snap, win, icon, true);
         log(&format!("minimize: effect ready in {:?}", t0.elapsed()));
+        true
     }
 }
 
