@@ -41,7 +41,8 @@ struct Overflow {
     gfx: Gfx,
     /// The glass and its contents; it rises out of the dock and sinks back into it.
     panel: ContainerVisual,
-    border: Option<ShapeVisual>,
+    /// Its smooth rounded corners and outline.
+    round: crate::gfx::Rounded,
     ease_in: CubicBezierEasingFunction,
     ease_out: CubicBezierEasingFunction,
     /// Shown, and not on its way out.
@@ -212,7 +213,7 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
             let _ = blur.SetRelativeSizeAdjustment(v2(1.0, 1.0));
             panel.Children().ok()?.InsertAtTop(&blur).ok()?;
         }
-        let tint = if dark { Color { A: 170, R: 32, G: 32, B: 32 } } else { Color { A: 170, R: 243, G: 243, B: 243 } };
+        let tint = crate::gfx::panel_tint(dark);
         let fill = c.CreateSpriteVisual().ok()?;
         let _ = fill.SetBrush(&c.CreateColorBrushWithColor(tint).ok()?);
         let _ = fill.SetRelativeSizeAdjustment(v2(1.0, 1.0));
@@ -233,8 +234,8 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
         Some(Overflow {
             hwnd,
             gfx,
+            round: crate::gfx::Rounded::new(&panel),
             panel,
-            border: None,
             ease_in,
             ease_out,
             open: false,
@@ -283,35 +284,11 @@ impl Overflow {
 
     /// Fits the glass's rounded corners and outline to the panel's size.
     fn dress(&mut self, w: f32, h: f32) {
-        let c = self.gfx.compositor.clone();
         let r = RADIUS * self.s;
         let _ = self.panel.SetSize(v2(w, h));
-        if let Ok(clip) = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, w, h, v2(r, r), v2(r, r), v2(r, r), v2(r, r)) {
-            let _ = self.panel.SetClip(&clip);
-        }
-        if let Some(old) = self.border.take() {
-            if let Ok(kids) = self.panel.Children() {
-                let _ = kids.Remove(&old);
-            }
-        }
         let (dark, _) = crate::settings::theme();
         let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-        let thick = self.s.max(1.0).round();
-        let border = (|| -> Result<ShapeVisual> {
-            let geo = c.CreateRoundedRectangleGeometry()?;
-            geo.SetCornerRadius(v2(r - thick / 2.0, r - thick / 2.0))?;
-            geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
-            geo.SetSize(v2(w - thick, h - thick))?;
-            let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
-            shape.SetStrokeBrush(&c.CreateColorBrushWithColor(edge)?)?;
-            shape.SetStrokeThickness(thick)?;
-            let sv = c.CreateShapeVisual()?;
-            sv.Shapes()?.Append(&shape)?;
-            sv.SetSize(v2(w, h))?;
-            self.panel.Children()?.InsertAtTop(&sv)?;
-            Ok(sv)
-        })();
-        self.border = border.ok();
+        let _ = self.round.fit(&self.gfx, &self.panel, r, self.s.max(1.0).round(), edge);
     }
 
     /// Rises out of the dock (`true`) or sinks back into it.
@@ -397,14 +374,16 @@ impl Overflow {
                     bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
                     colorContext: ManuallyDrop::new(None),
                 };
-                let icon = 20.0 * s;
+                let icon = (20.0 * s).round();
                 for (i, t) in self.icons.iter().enumerate() {
                     let Some(img) = t.image.as_deref() else { continue };
                     let (px, iw, ih) = img;
                     let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) else { continue };
                     let r = self.cell_rect(i, w);
-                    let (x, y) = ((r.left + r.right - icon) / 2.0, (r.top + r.bottom - icon) / 2.0);
-                    ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + icon, bottom: y + icon }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                    // Sharp: near-size icons pixel for pixel, on whole pixels.
+                    let size = if (*iw as f32) <= icon && (*iw as f32) >= icon * 0.8 && iw == ih { *iw as f32 } else { icon };
+                    let (x, y) = (((r.left + r.right - size) / 2.0).round(), ((r.top + r.bottom - size) / 2.0).round());
+                    ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
                 }
                 // The hovered icon's name (what the taskbar shows as a tooltip).
                 let tip = self.hover.and_then(|i| self.icons.get(i)).map(|t| t.tip.lines().next().unwrap_or("").trim().to_string());

@@ -161,7 +161,9 @@ impl Gfx {
                     Ok(f)
                 };
                 // WinUI type ramp: "Caption"/"Body" in Segoe UI Variable.
-                let format = text_format(w!("Segoe UI Variable Text"), 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?;
+                let (title_pt, title_bold) = crate::preview::title_style();
+                let format = text_format(w!("Segoe UI Variable Text"), title_pt * s, if title_bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL })?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 let ellipsis = self.engine.dwrite.CreateEllipsisTrimmingSign(&format)?;
                 format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &ellipsis)?;
                 // Titles sit centred along the top of each window's picture.
@@ -605,13 +607,16 @@ impl Gfx {
                     bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
                     colorContext: ManuallyDrop::new(None),
                 };
-                let icon = 18.0 * s;
+                let icon = (18.0 * s).round();
                 for (i, img) in look.tray.iter().enumerate() {
                     let Some((px, iw, ih)) = img else { continue };
                     let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) else { continue };
                     let z = zones[i + first];
-                    let (x, y) = (ox + (z[0] + z[1] - icon) / 2.0, oy + (h - icon) / 2.0);
-                    ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + icon, bottom: y + icon }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                    // Sharp: an icon that is already about the right size is drawn pixel for pixel,
+                    // on whole pixels; only ones far off are resized.
+                    let size = if (*iw as f32) <= icon && (*iw as f32) >= icon * 0.8 && iw == ih { *iw as f32 } else { icon };
+                    let (x, y) = ((ox + (z[0] + z[1] - size) / 2.0).round(), (oy + (h - size) / 2.0).round());
+                    ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
                 }
                 let white = brush(0.96)?;
                 let centred = |family: PCWSTR, size: f32| -> Result<IDWriteTextFormat> {
@@ -914,4 +919,78 @@ fn create_d3d_device() -> Result<ID3D11Device> {
         }
         Err(Error::from(E_FAIL))
     }
+}
+
+/// Smooth rounded corners for a glass panel (a container of full-size layers: blur, tint,
+/// content). Windows' rounded clips come out jagged, so instead each layer is cut by the smooth
+/// Direct2D mask from `rounded_brush`, and the outline is drawn the same way. Both stretch with
+/// the panel, so they only need redoing when the radius or colour changes.
+pub struct Rounded {
+    layers: Vec<(SpriteVisual, CompositionBrush)>,
+    border: Option<SpriteVisual>,
+    look: Option<(f32, f32, (u8, u8, u8, u8))>,
+}
+
+impl Rounded {
+    /// Takes the panel's layers as they are now (call once its children are in place).
+    pub fn new(panel: &ContainerVisual) -> Rounded {
+        let mut layers = Vec::new();
+        if let Ok(kids) = panel.Children() {
+            if let Ok(it) = kids.First() {
+                while it.HasCurrent().unwrap_or(false) {
+                    if let Ok(sprite) = it.Current().and_then(|v| v.cast::<SpriteVisual>()) {
+                        if let Ok(brush) = sprite.Brush() {
+                            layers.push((sprite, brush));
+                        }
+                    }
+                    if !it.MoveNext().unwrap_or(false) {
+                        break;
+                    }
+                }
+            }
+        }
+        Rounded { layers, border: None, look: None }
+    }
+
+    /// Rounds the layers by `r` pixels and outlines them with a `thick` line of `edge`.
+    pub fn fit(&mut self, gfx: &Gfx, panel: &ContainerVisual, r: f32, thick: f32, edge: Color) -> Result<()> {
+        let look = (r, thick, (edge.A, edge.R, edge.G, edge.B));
+        if self.look == Some(look) {
+            return Ok(());
+        }
+        let c = &gfx.compositor;
+        let mask: CompositionBrush = gfx.rounded_brush(r, None)?.cast()?;
+        for (sprite, brush) in &self.layers {
+            if brush.cast::<CompositionBackdropBrush>().is_ok() {
+                // Windows' mask brush won't take the blur: an alpha-mask effect will.
+                sprite.SetBrush(&crate::effects::masked(c, brush, &mask)?)?;
+            } else {
+                let m = c.CreateMaskBrush()?;
+                m.SetSource(brush)?;
+                m.SetMask(&mask)?;
+                sprite.SetBrush(&m)?;
+            }
+        }
+        if let Some(old) = self.border.take() {
+            let _ = panel.Children()?.Remove(&old);
+        }
+        let border = c.CreateSpriteVisual()?;
+        border.SetBrush(&gfx.rounded_brush(r, Some((thick, edge)))?)?;
+        border.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        panel.Children()?.InsertAtTop(&border)?;
+        self.border = Some(border);
+        self.look = Some(look);
+        Ok(())
+    }
+}
+
+/// The tint of the glass panels that rise out of the dock (menus, calendar, Quick Settings):
+/// in dark mode the dock's own background colour, so they look like the same glass.
+pub fn panel_tint(dark: bool) -> Color {
+    if !dark {
+        return Color { A: 170, R: 243, G: 243, B: 243 };
+    }
+    let cfg = crate::config::Config::load().0;
+    let (r, g, b, a) = crate::config::parse_color(&cfg.background_color, (28, 28, 30, 102));
+    Color { A: a, R: r, G: g, B: b }
 }

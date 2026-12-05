@@ -592,8 +592,24 @@ unsafe fn icon_rect_answer(b: &[u8]) -> Option<LRESULT> {
     Some(if part == 1 { pack(r.left, r.top) } else { pack(r.right, r.bottom) })
 }
 
-/// The icon's picture as premultiplied BGRA.
+/// The icon's picture as premultiplied BGRA. An icon smaller than the dock shows it is reloaded
+/// from the app's own file at the right size when it can be (so it stays sharp).
 unsafe fn icon_pixels(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {
+    unsafe {
+        let got = icon_raw(icon)?;
+        let want = (18.0 * windows::Win32::UI::HiDpi::GetDpiForSystem().max(96) as f32 / 96.0).round() as i32;
+        if (got.1 as f32) >= want as f32 * 0.8 {
+            return Some(got);
+        }
+        let Ok(big) = CopyImage(HANDLE(icon.0), IMAGE_ICON, want, want, LR_COPYFROMRESOURCE) else { return Some(got) };
+        let big = HICON(big.0);
+        let better = icon_raw(big);
+        let _ = DestroyIcon(big);
+        better.or(Some(got))
+    }
+}
+
+unsafe fn icon_raw(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
         if icon.is_invalid() {
             return None;

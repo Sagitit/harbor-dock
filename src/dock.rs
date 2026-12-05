@@ -287,6 +287,8 @@ impl Dock {
     /// Re-reads screen geometry and rebuilds every visual. Used at start-up and after
     /// settings, resolution or scaling changes.
     pub fn rebuild(&mut self) {
+        crate::status::SECONDS.store(self.cfg.clock_seconds, std::sync::atomic::Ordering::Relaxed);
+        crate::preview::set_title_style(self.cfg.preview_title_size, self.cfg.preview_title_bold);
         self.place_window();
         let _ = self.build_scene();
         self.refresh();
@@ -2180,7 +2182,9 @@ impl Dock {
             pressed: st.pressed,
         };
         let look_dot = look.dot;
-        let Ok((w, zones)) = self.gfx.draw_status(&st.surface, &look, m.plate_h, m.s) else { return };
+        // The clock and tray grow and shrink with the dock (sized for the default 52 px icons).
+        let k = ((self.cfg.icon_size + 2.0 * self.cfg.padding) / (52.0 + 2.0 * 9.0)).clamp(0.6, 1.4);
+        let Ok((w, zones)) = self.gfx.draw_status(&st.surface, &look, m.plate_h, m.s * k) else { return };
         let _ = st.sprite.SetSize(v2(w, m.plate_h));
         let _ = st.island.SetSize(v2(w, m.plate_h));
         st.overflow = overflow;
@@ -2217,7 +2221,7 @@ impl Dock {
             self.update_label();
         }
         unsafe {
-            SetTimer(self.hwnd, TIMER_STATUS, 1000, None);
+            SetTimer(self.hwnd, TIMER_STATUS, next_second(), None);
         }
     }
 
@@ -2510,4 +2514,10 @@ fn show_desktop() {
     unsafe {
         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
+}
+
+/// Milliseconds until just after the next whole second, so a clock showing seconds ticks on time.
+fn next_second() -> u32 {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_millis()).unwrap_or(0);
+    1000 - ms + 15
 }

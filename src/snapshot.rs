@@ -29,12 +29,72 @@ thread_local! {
 }
 
 pub fn get(hwnd: HWND) -> Option<Rc<Snap>> {
-    SNAPS.with(|s| s.borrow().get(&(hwnd.0 as isize)).cloned())
+    if let Some(s) = SNAPS.with(|s| s.borrow().get(&(hwnd.0 as isize)).cloned()) {
+        return Some(s);
+    }
+    // Kept on disk too, so a window minimized before the dock (re)started still has one.
+    let snap = Rc::new(load(hwnd)?);
+    SNAPS.with(|s| s.borrow_mut().insert(hwnd.0 as isize, snap.clone()));
+    Some(snap)
 }
 
 /// Drop snapshots of windows that no longer exist.
 pub fn keep_only(alive: &[HWND]) {
     SNAPS.with(|s| s.borrow_mut().retain(|k, _| alive.iter().any(|h| h.0 as isize == *k)));
+    // And the saved copies of windows that are gone.
+    if let Ok(dir) = std::fs::read_dir(folder()) {
+        for f in dir.flatten() {
+            let name = f.file_name().to_string_lossy().to_string();
+            let key = name.strip_suffix(".bin").and_then(|k| isize::from_str_radix(k, 16).ok());
+            let gone = match key {
+                Some(k) => !unsafe { IsWindow(HWND(k as *mut _)) }.as_bool(),
+                None => true,
+            };
+            if gone {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+}
+
+fn folder() -> std::path::PathBuf {
+    std::env::temp_dir().join("HarborDock").join("snaps")
+}
+
+fn owner_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+/// Saves a snapshot to disk in the background: [pid, w, h] then the pixels.
+fn save(hwnd: HWND, snap: &Snap) {
+    let (pid, w, h, pixels, key) = (owner_pid(hwnd), snap.w, snap.h, snap.pixels.clone(), hwnd.0 as isize);
+    std::thread::spawn(move || {
+        let dir = folder();
+        let _ = std::fs::create_dir_all(&dir);
+        let mut data = Vec::with_capacity(12 + pixels.len());
+        for v in [pid, w, h] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&pixels);
+        let tmp = dir.join(format!("{key:x}.tmp"));
+        if std::fs::write(&tmp, &data).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join(format!("{key:x}.bin")));
+        }
+    });
+}
+
+fn load(hwnd: HWND) -> Option<Snap> {
+    let data = std::fs::read(folder().join(format!("{:x}.bin", hwnd.0 as isize))).ok()?;
+    let word = |i: usize| data.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (pid, w, h) = (word(0)?, word(1)?, word(2)?);
+    // The same window (a handle is reused once its window is gone).
+    if pid != owner_pid(hwnd) || data.len() != 12 + (w * h * 4) as usize {
+        return None;
+    }
+    let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)).unwrap_or_else(std::time::Instant::now);
+    Some(Snap { pixels: data[12..].to_vec(), w, h, taken: old })
 }
 
 /// Takes a snapshot of `hwnd` if it's showing on screen. Returns true if one was saved.
@@ -45,6 +105,7 @@ pub fn capture(hwnd: HWND) -> bool {
 fn store(hwnd: HWND, snap: Option<Snap>) -> bool {
     match snap {
         Some(snap) => {
+            save(hwnd, &snap);
             SNAPS.with(|s| s.borrow_mut().insert(hwnd.0 as isize, Rc::new(snap)));
             true
         }

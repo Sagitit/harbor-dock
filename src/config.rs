@@ -62,6 +62,11 @@ pub struct Config {
     pub oled_care: bool,
     /// Clock, date, tray icons and network/sound/battery at the dock's right end.
     pub status_area: bool,
+    /// Show seconds in the clock.
+    pub clock_seconds: bool,
+    /// Window titles over the previews: size in points, and bold.
+    pub preview_title_size: f32,
+    pub preview_title_bold: bool,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
@@ -109,6 +114,9 @@ impl Default for Config {
             magic_lamp: true,
             oled_care: false,
             status_area: true,
+            clock_seconds: false,
+            preview_title_size: 14.0,
+            preview_title_bold: true,
             display: "main".into(),
             only_this_display_apps: false,
             pinned: Vec::new(),
@@ -155,6 +163,7 @@ impl Config {
 
     fn sanitized(mut self) -> Config {
         self.icon_size = self.icon_size.clamp(16.0, 256.0);
+        self.preview_title_size = self.preview_title_size.clamp(9.0, 20.0);
         self.magnification = self.magnification.clamp(1.0, 4.0);
         self.magnify_range = self.magnify_range.clamp(0.5, 10.0);
         self.spacing = self.spacing.clamp(0.0, 100.0);
@@ -270,6 +279,9 @@ SETTINGS
                      notifications and the calendar, the network/sound/battery icons for Quick
                      Settings, and tray icons as on the taskbar. Scroll on them to change volume.
                      (Also in the right-click menu: "Show clock and tray".)
+  clock_seconds      true/false (default false): show seconds in the clock.
+  preview_title_size Size of the window titles over the previews (9 to 20, default 14).
+  preview_title_bold true/false (default true): bold window titles over the previews.
   display            Which screen(s) get a dock: "main", "all", or a display number such as "2"
                      (displays are numbered left to right). Easier: right-click the dock and use
                      "Show dock on".

@@ -110,7 +110,8 @@ struct Menu {
     gfx: Gfx,
     panel: ContainerVisual,
     surface: CompositionDrawingSurface,
-    border: Option<ShapeVisual>,
+    /// Its smooth rounded corners and outline.
+    round: crate::gfx::Rounded,
     ease_in: CubicBezierEasingFunction,
     ease_out: CubicBezierEasingFunction,
     dwrite: IDWriteFactory,
@@ -249,7 +250,6 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
         let gfx = Gfx::new(engine, hwnd).ok()?;
         let c = gfx.compositor.clone();
         let panel = c.CreateContainerVisual().ok()?;
-        let _ = panel.SetRelativeSizeAdjustment(v2(1.0, 1.0));
         let (dark, _) = crate::settings::theme();
         if let Ok(backdrop) = c.CreateHostBackdropBrush() {
             let blur = c.CreateSpriteVisual().ok()?;
@@ -257,7 +257,7 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             let _ = blur.SetRelativeSizeAdjustment(v2(1.0, 1.0));
             panel.Children().ok()?.InsertAtTop(&blur).ok()?;
         }
-        let tint = if dark { Color { A: 170, R: 32, G: 32, B: 32 } } else { Color { A: 170, R: 243, G: 243, B: 243 } };
+        let tint = crate::gfx::panel_tint(dark);
         let fill = c.CreateSpriteVisual().ok()?;
         let _ = fill.SetBrush(&c.CreateColorBrushWithColor(tint).ok()?);
         let _ = fill.SetRelativeSizeAdjustment(v2(1.0, 1.0));
@@ -278,9 +278,9 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
         Some(Menu {
             hwnd,
             gfx,
+            round: crate::gfx::Rounded::new(&panel),
             panel,
             surface,
-            border: None,
             ease_in,
             ease_out,
             dwrite,
@@ -373,35 +373,11 @@ impl Menu {
             let y = (self.bottom - ph).max(screen.top + margin);
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE);
             let _ = self.surface.Resize(SizeInt32 { Width: pw, Height: ph });
-            let c = &self.gfx.compositor;
             let (wf, hf, r) = (pw as f32, ph as f32, RADIUS * s);
             let _ = self.panel.SetSize(v2(wf, hf));
-            if let Ok(clip) = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, wf, hf, v2(r, r), v2(r, r), v2(r, r), v2(r, r)) {
-                let _ = self.panel.SetClip(&clip);
-            }
-            if let Some(old) = self.border.take() {
-                if let Ok(kids) = self.panel.Children() {
-                    let _ = kids.Remove(&old);
-                }
-            }
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-            let thick = s.max(1.0).round();
-            let border = (|| -> Result<ShapeVisual> {
-                let geo = c.CreateRoundedRectangleGeometry()?;
-                geo.SetCornerRadius(v2(r - thick / 2.0, r - thick / 2.0))?;
-                geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
-                geo.SetSize(v2(wf - thick, hf - thick))?;
-                let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
-                shape.SetStrokeBrush(&c.CreateColorBrushWithColor(edge)?)?;
-                shape.SetStrokeThickness(thick)?;
-                let sv = c.CreateShapeVisual()?;
-                sv.Shapes()?.Append(&shape)?;
-                sv.SetSize(v2(wf, hf))?;
-                self.panel.Children()?.InsertAtTop(&sv)?;
-                Ok(sv)
-            })();
-            self.border = border.ok();
+            let _ = self.round.fit(&self.gfx, &self.panel, r, self.s.max(1.0).round(), edge);
         }
     }
 

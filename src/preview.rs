@@ -124,14 +124,6 @@ impl Preview {
                 let panel = c.CreateContainerVisual()?;
                 panel.SetOpacity(0.0)?;
                 let r = 8.0 * dock_gfx_scale();
-                let rr = v2(r, r);
-                let clip = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, 10.0, 10.0, rr, rr, rr, rr)?;
-                for (prop, expr) in [("Right", "p.Size.X"), ("Bottom", "p.Size.Y")] {
-                    let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
-                    ex.SetReferenceParameter(&HSTRING::from("p"), &panel)?;
-                    clip.StartAnimation(&HSTRING::from(prop), &ex)?;
-                }
-                panel.SetClip(&clip)?;
                 if let Ok(backdrop) = c.CreateHostBackdropBrush() {
                     let blur = c.CreateSpriteVisual()?;
                     blur.SetBrush(&backdrop)?;
@@ -140,7 +132,7 @@ impl Preview {
                 }
                 // Dark acrylic tint, like WinUI's flyout background in dark mode.
                 let tint = c.CreateSpriteVisual()?;
-                tint.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 0x9E, R: 0x2C, G: 0x2C, B: 0x2E })?)?;
+                tint.SetBrush(&c.CreateColorBrushWithColor(crate::gfx::panel_tint(true))?)?;
                 tint.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
                 panel.Children()?.InsertAtTop(&tint)?;
                 let mut layers = Vec::new();
@@ -155,21 +147,8 @@ impl Preview {
                     panel.Children()?.InsertAtTop(&root)?;
                     layers.push(Layer { root, text, surface });
                 }
-                // Hairline border on top of everything.
-                let thick = 1.0f32;
-                let geo = c.CreateRoundedRectangleGeometry()?;
-                geo.SetCornerRadius(v2(r - 0.5, r - 0.5))?;
-                geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
-                let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("p.Size - Vector2({thick}, {thick})")))?;
-                ex.SetReferenceParameter(&HSTRING::from("p"), &panel)?;
-                geo.StartAnimation(&HSTRING::from("Size"), &ex)?;
-                let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
-                shape.SetStrokeBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 0x2A, R: 255, G: 255, B: 255 })?)?;
-                shape.SetStrokeThickness(thick)?;
-                let sv = c.CreateShapeVisual()?;
-                sv.Shapes()?.Append(&shape)?;
-                sv.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-                panel.Children()?.InsertAtTop(&sv)?;
+                // Smooth rounded corners and a hairline border on top of everything.
+                crate::gfx::Rounded::new(&panel).fit(&gfx, &panel, r, 1.0, windows::UI::Color { A: 0x2A, R: 255, G: 255, B: 255 })?;
                 gfx.root.Children()?.InsertAtTop(&panel)?;
                 let mut it = layers.into_iter();
                 Ok((panel, [it.next().unwrap(), it.next().unwrap()], ease, glide))
@@ -237,9 +216,12 @@ impl Preview {
             })
             .collect();
         let room = (screen.right - screen.left) as f32 - 24.0 * s;
-        let mut box_h = 136.0 * s;
         // Narrowest a tile gets, so its title and × button fit.
         let min_box = 120.0 * s;
+        // Pictures are taller for tall windows, so a narrow window still fills its tile's width
+        // instead of sitting small in the middle of it.
+        let narrowest = aspects.iter().copied().fold(f32::MAX, f32::min);
+        let mut box_h = (150.0 * s).max((min_box / narrowest).min(260.0 * s));
         let widths = |bh: f32| -> Vec<f32> { aspects.iter().map(|a| (bh * a).max(min_box)).collect() };
         let needed = |ws: &[f32]| ws.iter().map(|bw| bw + inner * 2.0).sum::<f32>() + (n - 1.0) * gap + pad * 2.0;
         let mut box_ws = widths(box_h);
@@ -438,7 +420,9 @@ impl Preview {
             let [l, top, r, b] = t.picture;
             let (bw, bh) = (r - l, b - top);
             let src = unsafe { DwmQueryThumbnailSourceSize(id) }.unwrap_or(SIZE { cx: 16, cy: 10 });
-            let (sw, sh) = (src.cx.max(1) as f32, src.cy.max(1) as f32);
+            // Just the window as you see it: without the invisible resize borders around it.
+            let visible = visible_part(t.hwnd, src);
+            let (sw, sh) = ((visible.right - visible.left).max(1) as f32, (visible.bottom - visible.top).max(1) as f32);
             let k = (bw / sw).min(bh / sh).min(1.0);
             let (dw, dh) = (sw * k, sh * k);
             let x = px + l + (bw - dw) / 2.0;
@@ -446,8 +430,9 @@ impl Preview {
             let rise = (1.0 - opacity as f32 / 255.0) * 6.0 * s;
             let y = top + (bh - dh) / 2.0 + rise;
             let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE| DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
                 rcDestination: RECT { left: x.round() as i32, top: y.round() as i32, right: (x + dw).round() as i32, bottom: (y + dh).round() as i32 },
+                rcSource: visible,
                 opacity,
                 fVisible: if opacity > 0 { TRUE } else { FALSE },
                 fSourceClientAreaOnly: FALSE,
@@ -608,4 +593,45 @@ fn window_title(hwnd: HWND) -> String {
 fn dock_gfx_scale() -> f32 {
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
     unsafe { GetDpiForSystem() as f32 / 96.0 }
+}
+
+/// The part of a window's thumbnail (`src`, its full size) that is actually seen: Windows 11
+/// windows have invisible resize borders around them, which would shrink the picture.
+fn visible_part(hwnd: HWND, src: SIZE) -> RECT {
+    let full = RECT { left: 0, top: 0, right: src.cx, bottom: src.cy };
+    unsafe {
+        let (mut wr, mut fr) = (RECT::default(), RECT::default());
+        if GetWindowRect(hwnd, &mut wr).is_err()
+            || DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut fr as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err()
+        {
+            return full;
+        }
+        let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+        if ww <= 0 || wh <= 0 {
+            return full;
+        }
+        // Thumbnail pixels per screen pixel (they match unless the window is DPI-scaled).
+        let (kx, ky) = (src.cx as f32 / ww as f32, src.cy as f32 / wh as f32);
+        let r = RECT {
+            left: ((fr.left - wr.left).max(0) as f32 * kx).round() as i32,
+            top: ((fr.top - wr.top).max(0) as f32 * ky).round() as i32,
+            right: (src.cx as f32 - (wr.right - fr.right).max(0) as f32 * kx).round() as i32,
+            bottom: (src.cy as f32 - (wr.bottom - fr.bottom).max(0) as f32 * ky).round() as i32,
+        };
+        if r.right - r.left < 8 || r.bottom - r.top < 8 { full } else { r }
+    }
+}
+
+/// The window titles' look (size in points, bold), from the settings.
+static TITLE_PT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TITLE_BOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_title_style(pt: f32, bold: bool) {
+    TITLE_PT.store(pt.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    TITLE_BOLD.store(bold, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn title_style() -> (f32, bool) {
+    let pt = f32::from_bits(TITLE_PT.load(std::sync::atomic::Ordering::Relaxed));
+    (if pt > 0.0 { pt } else { 14.0 }, TITLE_BOLD.load(std::sync::atomic::Ordering::Relaxed))
 }

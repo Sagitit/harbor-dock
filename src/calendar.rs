@@ -140,10 +140,8 @@ struct Calendar {
     gfx: Gfx,
     panel: ContainerVisual,
     surface: CompositionDrawingSurface,
-    /// The rounded outline, rebuilt for each size.
-    border: Option<ShapeVisual>,
-    border_geo: Option<CompositionRoundedRectangleGeometry>,
-    clip: Option<RectangleClip>,
+    /// Its smooth rounded corners and outline.
+    round: crate::gfx::Rounded,
     /// The window's height in pixels (the glass can be shorter while cards leave).
     win_h: f32,
     /// A card being swiped with the mouse, or springing back.
@@ -350,7 +348,6 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
         let gfx = Gfx::new(engine, hwnd).ok()?;
         let c = gfx.compositor.clone();
         let panel = c.CreateContainerVisual().ok()?;
-        let _ = panel.SetRelativeSizeAdjustment(v2(1.0, 1.0));
         let (dark, _) = crate::settings::theme();
         if let Ok(backdrop) = c.CreateHostBackdropBrush() {
             let blur = c.CreateSpriteVisual().ok()?;
@@ -358,7 +355,7 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             let _ = blur.SetRelativeSizeAdjustment(v2(1.0, 1.0));
             panel.Children().ok()?.InsertAtTop(&blur).ok()?;
         }
-        let tint = if dark { Color { A: 170, R: 32, G: 32, B: 32 } } else { Color { A: 170, R: 243, G: 243, B: 243 } };
+        let tint = crate::gfx::panel_tint(dark);
         let fill = c.CreateSpriteVisual().ok()?;
         let _ = fill.SetBrush(&c.CreateColorBrushWithColor(tint).ok()?);
         let _ = fill.SetRelativeSizeAdjustment(v2(1.0, 1.0));
@@ -377,15 +374,14 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
         let ease_out = c.CreateCubicBezierEasingFunction(v2(0.1, 0.9), v2(0.2, 1.0)).ok()?;
         let ease_in = c.CreateCubicBezierEasingFunction(v2(0.7, 0.0), v2(1.0, 0.5)).ok()?;
         let dwrite = gfx.dwrite();
+        let round = crate::gfx::Rounded::new(&panel);
         let t = today();
         Some(Calendar {
             hwnd,
             gfx,
             panel,
             surface,
-            border: None,
-            border_geo: None,
-            clip: None,
+            round,
             win_h: 0.0,
             drag: None,
             back: None,
@@ -427,39 +423,13 @@ impl Calendar {
             let y = dock_top - (10.0 * s) as i32 - h;
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
-            let c = &self.gfx.compositor;
             let (wf, hf, r) = (w as f32, h as f32, RADIUS * s);
             let _ = self.panel.SetSize(v2(wf, hf));
             let _ = self.panel.SetOffset(v3(0.0, 0.0, 0.0));
             self.win_h = hf;
-            self.clip = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, wf, hf, v2(r, r), v2(r, r), v2(r, r), v2(r, r)).ok();
-            if let Some(clip) = &self.clip {
-                let _ = self.panel.SetClip(clip);
-            }
-            if let Some(old) = self.border.take() {
-                if let Ok(kids) = self.panel.Children() {
-                    let _ = kids.Remove(&old);
-                }
-            }
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-            let thick = s.max(1.0).round();
-            let border = (|| -> Result<ShapeVisual> {
-                let geo = c.CreateRoundedRectangleGeometry()?;
-                geo.SetCornerRadius(v2(r - thick / 2.0, r - thick / 2.0))?;
-                geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
-                geo.SetSize(v2(wf - thick, hf - thick))?;
-                let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
-                shape.SetStrokeBrush(&c.CreateColorBrushWithColor(edge)?)?;
-                shape.SetStrokeThickness(thick)?;
-                let sv = c.CreateShapeVisual()?;
-                sv.Shapes()?.Append(&shape)?;
-                sv.SetSize(v2(wf, hf))?;
-                self.panel.Children()?.InsertAtTop(&sv)?;
-                self.border_geo = Some(geo);
-                Ok(sv)
-            })();
-            self.border = border.ok();
+            let _ = self.round.fit(&self.gfx, &self.panel, r, s.max(1.0).round(), edge);
         }
     }
 
@@ -471,14 +441,6 @@ impl Calendar {
         let top = self.win_h - ph;
         let _ = self.panel.SetOffset(v3(0.0, top, 0.0));
         let _ = self.panel.SetSize(v2(wf, ph));
-        if let Some(clip) = &self.clip {
-            let _ = clip.SetBottom(ph);
-        }
-        if let (Some(geo), Some(sv)) = (&self.border_geo, &self.border) {
-            let thick = s.max(1.0).round();
-            let _ = geo.SetSize(v2(wf.round() - thick, ph - thick));
-            let _ = sv.SetSize(v2(wf.round(), ph));
-        }
     }
 
     /// Rises out of the dock (`true`) or sinks back into it.

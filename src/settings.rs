@@ -414,6 +414,8 @@ impl Settings {
             "window_previews" => c.window_previews,
             "startup" => self.startup,
             "status_area" => c.status_area,
+            "clock_seconds" => c.clock_seconds,
+            "preview_title_bold" => c.preview_title_bold,
             "hide_taskbar" => c.hide_taskbar,
             "magic_lamp" => c.magic_lamp,
             "oled_care" => c.oled_care,
@@ -433,6 +435,8 @@ impl Settings {
             "show_running_apps" => c.show_running_apps = v,
             "window_previews" => c.window_previews = v,
             "status_area" => c.status_area = v,
+            "clock_seconds" => c.clock_seconds = v,
+            "preview_title_bold" => c.preview_title_bold = v,
             "hide_taskbar" => c.hide_taskbar = v,
             "magic_lamp" => c.magic_lamp = v,
             "oled_care" => c.oled_care = v,
@@ -452,6 +456,7 @@ impl Settings {
         let c = &self.cfg;
         match key {
             "icon_size" => c.icon_size,
+            "preview_title_size" => c.preview_title_size,
             "magnification" => c.magnification,
             "magnify_range" => c.magnify_range,
             "corner_radius" => c.corner_radius,
@@ -467,6 +472,7 @@ impl Settings {
         let c = &mut self.cfg;
         match key {
             "icon_size" => c.icon_size = v,
+            "preview_title_size" => c.preview_title_size = v,
             "magnification" => c.magnification = v,
             "magnify_range" => c.magnify_range = v,
             "corner_radius" => c.corner_radius = v,
@@ -587,6 +593,8 @@ impl Settings {
                         rows: vec![
                             row("show_running_apps", "\u{E71D}", "Show open apps that aren't pinned", "They appear after a divider", Toggle),
                             row("window_previews", "\u{E890}", "Window previews", "Rest the mouse on an open app to see each of its windows", Toggle),
+                            row("preview_title_size", "{E8D2}", "Preview title size", "How big window names are over the previews", Slider { min: 9.0, max: 20.0, step: 1.0, unit: " pt", decimals: 0 }),
+                            row("preview_title_bold", "{E8DD}", "Bold preview titles", "Window names over the previews in bold", Toggle),
                             row("startup", "\u{E7E8}", "Start with Windows", "Open Harbor Dock when you sign in", Toggle),
                         ],
                     },
@@ -607,6 +615,7 @@ impl Settings {
                     header: None,
                     rows: vec![
                         row("status_area", "\u{E823}", "Show clock and tray icons", "Time, date, tray icons, network, sound and battery at the right end of the dock", Toggle),
+                        row("clock_seconds", "{E916}", "Show seconds", "The clock shows seconds too", Toggle),
                         row("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "It comes back when you quit Harbor Dock", Toggle),
                     ],
                 },

@@ -89,11 +89,14 @@ pub fn read() -> State {
     State { time, date, long_date, net: network(), volume: volume(), battery: battery() }
 }
 
+/// Show seconds in the clock (from the settings).
+pub static SECONDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn clock() -> (String, String, String) {
     unsafe {
         let mut buf = [0u16; 128];
         let fmt = |n: i32, buf: &[u16]| String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
-        let n = GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut buf));
+        let n = GetTimeFormatEx(PCWSTR::null(), if SECONDS.load(std::sync::atomic::Ordering::Relaxed) { TIME_FORMAT_FLAGS(0) } else { TIME_NOSECONDS }, None, PCWSTR::null(), Some(&mut buf));
         let time = fmt(n, &buf);
         let n = GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, None, PCWSTR::null(), Some(&mut buf), PCWSTR::null());
         let date = fmt(n, &buf);

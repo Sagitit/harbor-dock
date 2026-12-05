@@ -77,15 +77,17 @@ struct Live {
     /// Radio on/off; None when there's no such radio (or Windows won't say).
     wifi: Option<bool>,
     bluetooth: Option<bool>,
-    /// The Wi-Fi network's name, when that's how you're online.
+    /// How you're online: the Wi-Fi network's name, or "Ethernet" for a cable.
     network: String,
+    /// The Bluetooth devices connected now (their names).
+    paired: Vec<String>,
     /// Monitor brightness 0..1, if the monitor lets us set it.
     brightness: Option<f32>,
     /// HDR on/off; None when no screen can do it.
     hdr: Option<bool>,
 }
 
-static LIVE: Mutex<Live> = Mutex::new(Live { wifi: None, bluetooth: None, network: String::new(), brightness: None, hdr: None });
+static LIVE: Mutex<Live> = Mutex::new(Live { wifi: None, bluetooth: None, network: String::new(), paired: Vec::new(), brightness: None, hdr: None });
 static PANEL: AtomicIsize = AtomicIsize::new(0);
 /// Brightness waiting to be sent to the monitor, and which monitor.
 static BRIGHT_WANT: Mutex<Option<(isize, f32)>> = Mutex::new(None);
@@ -122,13 +124,45 @@ fn read_radios() -> (Option<bool>, Option<bool>) {
 
 fn read_network() -> String {
     use windows::Networking::Connectivity::NetworkInformation;
-    // Only a Wi-Fi network's name belongs on the Wi-Fi tile.
-    NetworkInformation::GetInternetConnectionProfile()
-        .ok()
-        .filter(|p| p.IsWlanConnectionProfile().unwrap_or(false))
-        .and_then(|p| p.ProfileName().ok())
-        .map(|n| n.to_string())
-        .unwrap_or_default()
+    let Ok(p) = NetworkInformation::GetInternetConnectionProfile() else { return String::new() };
+    if p.IsWlanConnectionProfile().unwrap_or(false) {
+        return p.ProfileName().map(|n| n.to_string()).unwrap_or_default();
+    }
+    // Online through a cable (IANA type 6 is Ethernet).
+    match p.NetworkAdapter().and_then(|a| a.IanaInterfaceType()) {
+        Ok(6) => "Ethernet".into(),
+        _ => String::new(),
+    }
+}
+
+/// The names of the Bluetooth devices connected now (classic and low-energy).
+fn read_paired() -> Vec<String> {
+    use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
+    use windows::Devices::Enumeration::DeviceInformation;
+    let mut names: Vec<String> = Vec::new();
+    let selectors = [
+        BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+        BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+    ];
+    for sel in selectors.into_iter().flatten() {
+        if let Ok(list) = DeviceInformation::FindAllAsyncAqsFilter(&sel).and_then(|a| a.get()) {
+            for d in list {
+                if let Ok(n) = d.Name() {
+                    let n = n.to_string();
+                    if !n.is_empty() && !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+/// A tile's name, kept short enough to fit under it.
+fn short(name: &str) -> String {
+    const MAX: usize = 15;
+    if name.chars().count() <= MAX { name.into() } else { format!("{}…", name.chars().take(MAX - 1).collect::<String>().trim_end()) }
 }
 
 /// Runs `f` with the monitor's DDC/CI handles.
@@ -168,11 +202,13 @@ fn refresh_async(hmon: isize) {
         }
         let (wifi, bluetooth) = read_radios();
         let network = read_network();
+        let paired = read_paired();
         let hdr = crate::tiles::hdr();
         if let Ok(mut l) = LIVE.lock() {
             l.wifi = wifi;
             l.bluetooth = bluetooth;
             l.network = network;
+            l.paired = paired;
             l.hdr = hdr;
         }
         tell_panel();
@@ -211,6 +247,7 @@ fn switch_radio(wifi: bool, on: bool, hmon: isize) {
             l.wifi = w;
             l.bluetooth = b;
             l.network = read_network();
+            l.paired = read_paired();
         }
         tell_panel();
         let _ = hmon;
@@ -251,7 +288,8 @@ struct Quick {
     gfx: Gfx,
     panel: ContainerVisual,
     surface: CompositionDrawingSurface,
-    border: Option<ShapeVisual>,
+    /// Its smooth rounded corners and outline.
+    round: crate::gfx::Rounded,
     ease_in: CubicBezierEasingFunction,
     ease_out: CubicBezierEasingFunction,
     dwrite: IDWriteFactory,
@@ -392,7 +430,7 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
             let _ = blur.SetRelativeSizeAdjustment(v2(1.0, 1.0));
             panel.Children().ok()?.InsertAtTop(&blur).ok()?;
         }
-        let tint = if dark { Color { A: 170, R: 32, G: 32, B: 32 } } else { Color { A: 170, R: 243, G: 243, B: 243 } };
+        let tint = crate::gfx::panel_tint(dark);
         let fill = c.CreateSpriteVisual().ok()?;
         let _ = fill.SetBrush(&c.CreateColorBrushWithColor(tint).ok()?);
         let _ = fill.SetRelativeSizeAdjustment(v2(1.0, 1.0));
@@ -413,9 +451,9 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
         Some(Quick {
             hwnd,
             gfx,
+            round: crate::gfx::Rounded::new(&panel),
             panel,
             surface,
-            border: None,
             ease_in,
             ease_out,
             dwrite,
@@ -495,35 +533,11 @@ impl Quick {
     }
 
     fn dress(&mut self, w: f32, h: f32) {
-        let c = self.gfx.compositor.clone();
         let r = RADIUS * self.s;
         let _ = self.panel.SetSize(v2(w, h));
-        if let Ok(clip) = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, w, h, v2(r, r), v2(r, r), v2(r, r), v2(r, r)) {
-            let _ = self.panel.SetClip(&clip);
-        }
-        if let Some(old) = self.border.take() {
-            if let Ok(kids) = self.panel.Children() {
-                let _ = kids.Remove(&old);
-            }
-        }
         let (dark, _) = crate::settings::theme();
         let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-        let thick = self.s.max(1.0).round();
-        let border = (|| -> Result<ShapeVisual> {
-            let geo = c.CreateRoundedRectangleGeometry()?;
-            geo.SetCornerRadius(v2(r - thick / 2.0, r - thick / 2.0))?;
-            geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
-            geo.SetSize(v2(w - thick, h - thick))?;
-            let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
-            shape.SetStrokeBrush(&c.CreateColorBrushWithColor(edge)?)?;
-            shape.SetStrokeThickness(thick)?;
-            let sv = c.CreateShapeVisual()?;
-            sv.Shapes()?.Append(&shape)?;
-            sv.SetSize(v2(w, h))?;
-            self.panel.Children()?.InsertAtTop(&sv)?;
-            Ok(sv)
-        })();
-        self.border = border.ok();
+        let _ = self.round.fit(&self.gfx, &self.panel, r, self.s.max(1.0).round(), edge);
     }
 
     fn animate(&self, up: bool) {
@@ -661,8 +675,18 @@ impl Quick {
                 for (hit, tile) in cells {
                     use crate::tiles::Tile;
                     let (glyph, label, state): (Option<&str>, String, Option<bool>) = match tile {
-                        Tile::Wifi => (tile.glyph(), if l.wifi == Some(true) && !l.network.is_empty() { l.network.clone() } else { "Wi-Fi".into() }, l.wifi),
-                        Tile::Bluetooth => (tile.glyph(), tile.label().into(), l.bluetooth),
+                        Tile::Wifi => {
+                            let name = if l.network == "Ethernet" || (l.wifi == Some(true) && !l.network.is_empty()) { short(&l.network) } else { "Wi-Fi".into() };
+                            (tile.glyph(), name, l.wifi)
+                        }
+                        Tile::Bluetooth => {
+                            let name = match (l.bluetooth, l.paired.as_slice()) {
+                                (Some(true), [one]) => short(one),
+                                (Some(true), [first, rest @ ..]) if !rest.is_empty() => format!("{} +{}", short(first), rest.len()),
+                                _ => tile.label().into(),
+                            };
+                            (tile.glyph(), name, l.bluetooth)
+                        }
                         Tile::Mute => (Some(if muted { "\u{E74F}" } else { "\u{E767}" }), if muted { "Muted".into() } else { "Mute".into() }, self.volume.map(|(_, m)| m)),
                         Tile::Hdr => (None, tile.label().into(), l.hdr),
                         Tile::DarkMode => (tile.glyph(), tile.label().into(), Some(crate::tiles::dark_mode())),
