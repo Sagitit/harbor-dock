@@ -70,11 +70,14 @@ thread_local! {
     static SPOTS: RefCell<HashMap<String, RECT>> = RefCell::new(HashMap::new());
     /// Where you dragged icons Windows has no entry for yet (true = next to the clock).
     static CHOSEN: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    /// The order you dragged the icons into (stable ids, see `stable_id`).
+    static ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Opens the tray window. `notify`/`msg` are posted whenever the icons change.
 pub fn start(notify: HWND, msg: u32) {
     NOTIFY.with(|n| n.set((notify.0 as isize, msg)));
+    load_order();
     if HOST.with(|h| h.get()) != 0 {
         return;
     }
@@ -119,15 +122,76 @@ pub fn stop() {
     }
 }
 
-/// Icons to show, in the order apps added them.
+/// Icons to show: in the order you dragged them into, then the rest in the order apps added them.
 pub fn visible() -> Vec<Shown> {
+    let order = ORDER.with(|o| o.borrow().clone());
     ICONS.with(|i| {
-        i.borrow()
-            .iter()
-            .filter(|t| !t.hidden)
-            .map(|t| Shown { key: t.key.clone(), tip: t.tip.clone(), image: t.image.clone(), promoted: t.promoted })
-            .collect()
+        let i = i.borrow();
+        let mut shown: Vec<&TrayIcon> = i.iter().filter(|t| !t.hidden).collect();
+        // Stable: icons you never moved keep their places relative to each other.
+        shown.sort_by_key(|t| order.iter().position(|o| *o == stable_id(t)).unwrap_or(usize::MAX));
+        shown.into_iter().map(|t| Shown { key: t.key.clone(), tip: t.tip.clone(), image: t.image.clone(), promoted: t.promoted }).collect()
     })
+}
+
+/// Names an icon the same way across restarts (its key holds a window handle that changes).
+fn stable_id(t: &TrayIcon) -> String {
+    match &t.guid {
+        Some(g) => g.to_ascii_lowercase(),
+        None => format!("{}|{}", t.exe.to_ascii_lowercase(), t.uid),
+    }
+}
+
+fn order_path() -> std::path::PathBuf {
+    crate::config::config_dir().join("tray-order.txt")
+}
+
+/// Reads the order you arranged the icons in (one icon per line).
+fn load_order() {
+    let text = std::fs::read_to_string(order_path()).unwrap_or_default();
+    ORDER.with(|o| *o.borrow_mut() = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect());
+}
+
+/// Moves an icon to where it was dropped: before the first icon next to the clock whose middle
+/// is right of `screen_x` (the icons' spots are the ones the dock last drew).
+pub fn move_to(key: &str, screen_x: i32) {
+    let shown = visible();
+    let Some(moving) = ICONS.with(|i| i.borrow().iter().find(|t| t.key == key).map(stable_id)) else { return };
+    let spots = SPOTS.with(|s| s.borrow().clone());
+    let ids: HashMap<String, String> = ICONS.with(|i| i.borrow().iter().map(|t| (t.key.clone(), stable_id(t))).collect());
+    let mut order: Vec<String> = shown.iter().filter_map(|t| ids.get(&t.key).cloned()).filter(|id| *id != moving).collect();
+    // Where among the others it lands: counted over the icons beside the clock only.
+    let before = shown
+        .iter()
+        .filter(|t| t.promoted && t.key != key)
+        .find(|t| spots.get(&t.key).is_some_and(|r| screen_x < (r.left + r.right) / 2))
+        .and_then(|t| ids.get(&t.key));
+    let at = match before {
+        Some(id) => order.iter().position(|o| o == id).unwrap_or(order.len()),
+        // Right of them all: after the last icon beside the clock.
+        None => shown
+            .iter()
+            .filter(|t| t.promoted && t.key != key)
+            .filter_map(|t| ids.get(&t.key))
+            .filter_map(|id| order.iter().position(|o| o == id))
+            .max()
+            .map_or(order.len(), |p| p + 1),
+    };
+    order.insert(at, moving);
+    // Keep icons that aren't running now where they were, at the end.
+    let old = ORDER.with(|o| o.borrow().clone());
+    for id in old {
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    let path = order_path();
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, order.join("\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    ORDER.with(|o| *o.borrow_mut() = order);
+    notify();
 }
 
 /// One entry of Windows' own list of tray icons (Settings > Personalization > Taskbar >

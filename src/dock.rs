@@ -2504,15 +2504,22 @@ impl Dock {
             let _ = ReleaseCapture();
         }
         let on_island = x >= self.layout.status_left && x <= self.layout.outer_right && y >= m.win_h - m.plate_h && y <= m.win_h;
-        crate::ghost::drop(!on_island);
+        // Dropped on the island: it moves to where it was dropped. Off it: into the hidden icons.
+        crate::ghost::drop(true);
         if let Some(st) = self.status.as_mut() {
             st.pressed = None;
         }
-        self.redraw_status();
-        if !on_island {
+        if on_island {
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut wr);
+            }
+            crate::tray::move_to(&key, wr.left + x as i32);
+        } else {
             crate::tray::set_promoted(&key, false);
             self.on_mouse_leave();
         }
+        self.redraw_status();
         true
     }
 
