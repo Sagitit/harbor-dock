@@ -557,7 +557,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // process, as a topmost tool window).
                 let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
                 let popup = ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_TOPMOST.0 != 0;
-                let menu_up = popup || FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool());
+                // Or the app's menu shown as glass: the app's menu helper (ChatGPT's is see-through and off
+                // screen) hands the front to another window once the dock has read its menu.
+                let menu_up = popup || crate::menu::is_open() || crate::traymenu::reading() || FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool());
                 if fg == hwnd {
                     let _ = KillTimer(hwnd, TIMER_MENU);
                 } else if !(pid != 0 && (fg_pid == pid || fg_pid == std::process::id() || menu_up)) {

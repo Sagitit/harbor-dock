@@ -66,6 +66,12 @@ thread_local! {
     static READY: RefCell<Option<(Vec<Entry>, Vec<(Vec<usize>, Vec<String>)>)>> = const { RefCell::new(None) };
 }
 
+/// The dock is reading or about to show a tray app's menu (it may hand the front elsewhere meanwhile).
+pub fn reading() -> bool {
+    READY.with(|r| r.try_borrow().map(|r| r.is_some()).unwrap_or(true))
+        || PENDING.with(|p| p.try_borrow().map(|p| p.as_ref().is_some_and(|p| p.since.elapsed() < WAIT)).unwrap_or(true))
+}
+
 /// Notes what happened, when %TEMP%\harbor-tray.log exists (for testing).
 fn log(s: &str) {
     use std::io::Write;

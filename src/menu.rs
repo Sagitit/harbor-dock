@@ -144,6 +144,11 @@ fn with<R>(f: impl FnOnce(&mut Menu) -> R) -> Option<R> {
     })
 }
 
+/// A glass menu is showing (one of the dock's, or a tray app's shown as glass).
+pub fn is_open() -> bool {
+    WIN.with(|w| w.try_borrow().map(|m| m.as_ref().is_some_and(|m| m.open)).unwrap_or(true))
+}
+
 /// Shows the menu centred above `centre_x` with its bottom just above `dock_top` (screen
 /// pixels), and waits until something is picked (its id) or the menu is dismissed (None).
 /// `owner` is the dock's window (for its DPI).
