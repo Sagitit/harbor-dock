@@ -75,10 +75,11 @@ fn owner_pid(hwnd: HWND) -> u32 {
 }
 
 /// Saves a snapshot to disk in the background: [pid, w, h] then the pixels.
-fn save(hwnd: HWND, snap: &Snap) {
-    // On disk at preview size (every other pixel of a large one): that's all it's needed for.
+fn save(hwnd: HWND, snap: &Snap, full: bool) {
+    // On disk at preview size (every other pixel of a large one), unless it's a minimized
+    // window's: that one is what the window grows back out of, so it stays sharp.
     let (pid, key) = (owner_pid(hwnd), hwnd.0 as isize);
-    let (w, h, pixels) = if snap.w > 960 {
+    let (w, h, pixels) = if snap.w > 960 && !full {
         let (w2, h2) = (snap.w / 2, snap.h / 2);
         let mut px = Vec::with_capacity((w2 * h2 * 4) as usize);
         for y in 0..h2 {
@@ -119,6 +120,14 @@ fn load(hwnd: HWND) -> Option<Snap> {
     Some(Snap { pixels: data[12..].to_vec(), w, h, taken: old, inset: guess_inset(hwnd) })
 }
 
+/// `hwnd` is being minimized: keep its picture sharp on disk too, so it still comes back sharp
+/// after the dock restarts.
+pub fn minimized(hwnd: HWND) {
+    if let Some(s) = SNAPS.with(|s| s.borrow().get(&(hwnd.0 as isize)).cloned()) {
+        save(hwnd, &s, true);
+    }
+}
+
 /// Takes a snapshot of `hwnd` if it's showing on screen. Returns true if one was saved.
 pub fn capture(hwnd: HWND) -> bool {
     let snap = unsafe { grab(hwnd, false, None) }.or_else(|| {
@@ -132,15 +141,19 @@ pub fn capture(hwnd: HWND) -> bool {
 fn store(hwnd: HWND, snap: Option<Snap>) -> bool {
     match snap {
         Some(snap) => {
-            save(hwnd, &snap);
+            save(hwnd, &snap, false);
             SNAPS.with(|s| {
                 let mut s = s.borrow_mut();
                 s.insert(hwnd.0 as isize, Rc::new(snap));
-                // The few newest stay sharp (a window brought back from the dock grows out of its
-                // picture, then hands over to the window itself: a blurry picture would pop).
+                // Minimized windows' pictures, and the few newest, stay sharp: a window brought back
+                // from the dock grows out of its picture, then hands over to the window itself, and a
+                // blurry picture would pop. The others are only shown at preview size.
                 let mut by_age: Vec<(isize, std::time::Instant)> = s.iter().map(|(k, v)| (*k, v.taken)).collect();
                 by_age.sort_by(|a, b| b.1.cmp(&a.1));
                 for (k, _) in by_age.into_iter().skip(SHARP) {
+                    if unsafe { IsIconic(HWND(k as *mut _)) }.as_bool() {
+                        continue;
+                    }
                     if let Some(old) = s.get_mut(&k) {
                         if old.w > OLD_W {
                             *old = Rc::new(halved(old));

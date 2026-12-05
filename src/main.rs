@@ -448,6 +448,7 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
                     minanim::play(&engine, hwnd, r);
                 }
             }
+            snapshot::minimized(hwnd);
         }
         if event == EVENT_SYSTEM_FOREGROUND {
             // Once it has settled in front, save how it looks for minimized-window previews.
