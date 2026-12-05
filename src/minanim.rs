@@ -33,6 +33,9 @@ const BEND: f32 = 0.35;
 const NECK_FROM: f32 = 0.3;
 /// After a restore: how long the effect's last frame takes to fade into the real window.
 const HANDOFF_MS: u32 = 110;
+/// How long the effect's last frame stays fully over a restored window before it fades: some
+/// apps (Steam and other web-based ones) show black for a moment while they redraw.
+const HOLD_MS: u32 = 140;
 const TIMER_DONE: usize = 1;
 const TIMER_HIDE: usize = 2;
 /// Keyframes per strip path (the compositor draws straight lines between them).
@@ -86,9 +89,15 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     if on {
-        if !HELD.load(Ordering::Relaxed) && windows_animation() {
+        // A marker left by an earlier run that switched it off and then didn't get to put it
+        // back (killed, crashed): it was the user's setting, so still ours to give back.
+        if !HELD.load(Ordering::Relaxed) && (windows_animation() || held_marker().exists()) {
             set_windows_animation(false);
             HELD.store(true, Ordering::Relaxed);
+            if let Some(dir) = held_marker().parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(held_marker(), b"1");
         }
     } else {
         release_windows_animation();
@@ -235,9 +244,16 @@ fn set_windows_animation(on: bool) {
 
 /// Gives Windows its own animation back (when the effect is turned off, and on quitting).
 pub fn release_windows_animation() {
-    if HELD.swap(false, Ordering::Relaxed) {
+    if HELD.swap(false, Ordering::Relaxed) || held_marker().exists() {
         set_windows_animation(true);
+        let _ = std::fs::remove_file(held_marker());
     }
+}
+
+/// Written while the dock has Windows' own animation switched off, so a later run can put it
+/// back even if this one never got to.
+fn held_marker() -> std::path::PathBuf {
+    std::env::temp_dir().join("HarborDock").join("windows-animation-held")
 }
 
 /// Makes the effect window ahead of time, so it's ready the first time a window minimizes.
@@ -269,8 +285,9 @@ pub fn on_timer(hwnd: HWND, id: usize) {
                         let c = &lamp.gfx.compositor;
                         if let Ok(fade) = c.CreateScalarKeyFrameAnimation() {
                             let _ = fade.InsertKeyFrame(0.0, 1.0);
+                            let _ = fade.InsertKeyFrame(HOLD_MS as f32 / (HOLD_MS + HANDOFF_MS) as f32, 1.0);
                             let _ = fade.InsertKeyFrame(1.0, 0.0);
-                            let _ = fade.SetDuration(ms(HANDOFF_MS));
+                            let _ = fade.SetDuration(ms(HOLD_MS + HANDOFF_MS));
                             let _ = lamp.gfx.root.StartAnimation(&HSTRING::from("Opacity"), &fade);
                         }
                     }
@@ -278,7 +295,7 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             });
         }
         unsafe {
-            SetTimer(hwnd, TIMER_HIDE, if restored { HANDOFF_MS + 40 } else { 20 }, None);
+            SetTimer(hwnd, TIMER_HIDE, if restored { HOLD_MS + HANDOFF_MS + 40 } else { 20 }, None);
         }
         return;
     }

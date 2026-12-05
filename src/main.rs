@@ -55,6 +55,8 @@ const WM_APP_CONFIG_CHANGED: u32 = WM_APP + 1;
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 20;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+/// "Restart Harbor Dock" was picked: on the way out, start a fresh copy.
+pub static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A smart-hide check is already scheduled (so window moves don't keep postponing it).
 static SMART_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Broadcast when Explorer (and so the taskbar) restarts.
@@ -600,6 +602,16 @@ fn main() {
         // Always give the taskbar back on the way out.
         taskbar::apply(false);
         minanim::release_windows_animation();
+        if RESTART.load(Ordering::Relaxed) {
+            // Let go of the one-copy lock first, so the new copy doesn't think we're still running.
+            if let Ok(m) = &_mutex {
+                let _ = ReleaseMutex(*m);
+                let _ = CloseHandle(*m);
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        }
         // Then just end: tearing down the glass panels after the graphics engine has gone
         // makes Windows fault on the way out.
         let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);

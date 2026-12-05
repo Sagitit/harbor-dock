@@ -462,8 +462,9 @@ impl Gfx {
         Ok(surface)
     }
 
-    /// Renders a pill-shaped name label into `surface` (resizing it); returns its size.
-    pub fn draw_label(&self, surface: &CompositionDrawingSurface, text: &str, scale: f32) -> Result<(f32, f32)> {
+    /// Renders a pill-shaped name label into `surface` (resizing it); returns its size. On glass
+    /// (`on_glass`) only the text is drawn, with a soft shadow so it reads on any background.
+    pub fn draw_label(&self, surface: &CompositionDrawingSurface, text: &str, scale: f32, on_glass: bool) -> Result<(f32, f32)> {
         unsafe {
             let font = 12.5 * scale;
             let format = self.engine.dwrite.CreateTextFormat(
@@ -498,8 +499,13 @@ impl Gfx {
                 radiusX: (h - 1.0) / 2.0,
                 radiusY: (h - 1.0) / 2.0,
             };
-            ctx.FillRoundedRectangle(&pill, &bg);
-            ctx.DrawRoundedRectangle(&pill, &edge, 1.0, None);
+            if on_glass {
+                let shade = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None)?;
+                ctx.DrawTextLayout(D2D_POINT_2F { x: x + padx, y: y + pady + scale.max(1.0) }, &layout, &shade, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            } else {
+                ctx.FillRoundedRectangle(&pill, &bg);
+                ctx.DrawRoundedRectangle(&pill, &edge, 1.0, None);
+            }
             ctx.DrawTextLayout(D2D_POINT_2F { x: x + padx, y: y + pady }, &layout, &fg, D2D1_DRAW_TEXT_OPTIONS_NONE);
             interop.EndDraw()?;
             Ok((w, h))
@@ -930,8 +936,8 @@ fn create_d3d_device() -> Result<ID3D11Device> {
 /// the panel, so they only need redoing when the radius or colour changes.
 pub struct Rounded {
     layers: Vec<(SpriteVisual, CompositionBrush)>,
-    border: Option<SpriteVisual>,
-    look: Option<(f32, f32, (u8, u8, u8, u8))>,
+    border: Vec<SpriteVisual>,
+    look: Option<(f32, f32, (u8, u8, u8, u8), bool, u32)>,
 }
 
 impl Rounded {
@@ -952,12 +958,16 @@ impl Rounded {
                 }
             }
         }
-        Rounded { layers, border: None, look: None }
+        Rounded { layers, border: Vec::new(), look: None }
     }
 
     /// Rounds the layers by `r` pixels and outlines them with a `thick` line of `edge`.
     pub fn fit(&mut self, gfx: &Gfx, panel: &ContainerVisual, r: f32, thick: f32, edge: Color) -> Result<()> {
-        let look = (r, thick, (edge.A, edge.R, edge.G, edge.B));
+        // With the dock in liquid glass, its panels are the same glass: livelier colour behind
+        // them, and light along the edge instead of a hairline.
+        let cfg = crate::config::Config::load().0;
+        let liquid = cfg.glass().liquid;
+        let look = (r, thick, (edge.A, edge.R, edge.G, edge.B), liquid, cfg.liquid_rim.round() as u32);
         if self.look == Some(look) {
             return Ok(());
         }
@@ -966,7 +976,8 @@ impl Rounded {
         for (sprite, brush) in &self.layers {
             if brush.cast::<CompositionBackdropBrush>().is_ok() {
                 // Windows' mask brush won't take the blur: an alpha-mask effect will.
-                sprite.SetBrush(&crate::effects::masked(c, brush, &mask)?)?;
+                let shaped = if liquid { crate::effects::vivid_masked(c, brush, &mask, 1.7)? } else { crate::effects::masked(c, brush, &mask)? };
+                sprite.SetBrush(&shaped)?;
             } else {
                 let m = c.CreateMaskBrush()?;
                 m.SetSource(brush)?;
@@ -974,17 +985,55 @@ impl Rounded {
                 sprite.SetBrush(&m)?;
             }
         }
-        if let Some(old) = self.border.take() {
+        for old in self.border.drain(..) {
             let _ = panel.Children()?.Remove(&old);
         }
-        let border = c.CreateSpriteVisual()?;
-        border.SetBrush(&gfx.rounded_brush(r, Some((thick, edge)))?)?;
-        border.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        panel.Children()?.InsertAtTop(&border)?;
-        self.border = Some(border);
+        if liquid {
+            // The same light as the dock's glass (sized by this panel's own scale: `thick`).
+            self.border = liquid_rim(gfx, panel, r, thick, cfg.liquid_rim / 100.0)?;
+        } else {
+            let border = c.CreateSpriteVisual()?;
+            border.SetBrush(&gfx.rounded_brush(r, Some((thick, edge)))?)?;
+            border.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            panel.Children()?.InsertAtTop(&border)?;
+            self.border = vec![border];
+        }
         self.look = Some(look);
         Ok(())
     }
+}
+
+/// Liquid glass's light, like light bending through a thick slab of glass: the edge catches it
+/// brightly at the top-left and bottom-right corners and dimly elsewhere, with a soft lit band
+/// just inside the rim. `rim` is how bright (0 to 1); `s` the display scale. Returns its layers.
+pub fn liquid_rim(gfx: &Gfx, panel: &ContainerVisual, r: f32, s: f32, rim: f32) -> Result<Vec<SpriteVisual>> {
+    let c = &gfx.compositor;
+    // How much light each part of the edge gets: corner to corner, across the glass.
+    let light = |peak: f32| -> Result<CompositionLinearGradientBrush> {
+        let g = c.CreateLinearGradientBrush()?;
+        g.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        g.SetEndPoint(Vector2 { X: 1.0, Y: 1.0 })?;
+        for (at, a) in [(0.0, 1.0), (0.18, 0.35), (0.5, 0.12), (0.82, 0.3), (1.0, 0.8)] {
+            let a = (a * peak).round() as u8;
+            g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, Color { A: a, R: 255, G: 255, B: 255 })?)?;
+        }
+        Ok(g)
+    };
+    let white = Color { A: 255, R: 255, G: 255, B: 255 };
+    let mut layers = Vec::new();
+    // The soft band inside the edge (wide and faint, then narrower and brighter), then the crisp
+    // rim on top.
+    for (thick, peak) in [(6.0 * s, 33.0 * rim), (3.0 * s, 47.0 * rim), (s.max(1.0), 255.0 * rim)] {
+        let layer = c.CreateSpriteVisual()?;
+        let brush = c.CreateMaskBrush()?;
+        brush.SetSource(&gfx.rounded_brush(r, Some((thick, white)))?)?;
+        brush.SetMask(&light(peak)?)?;
+        layer.SetBrush(&brush)?;
+        layer.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        panel.Children()?.InsertAtTop(&layer)?;
+        layers.push(layer);
+    }
+    Ok(layers)
 }
 
 /// The tint of the glass panels that rise out of the dock (menus, calendar, Quick Settings):

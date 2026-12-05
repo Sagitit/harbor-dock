@@ -12,8 +12,10 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Snapshots are kept small: they're only shown at preview size.
-const MAX_W: i32 = 1920;
+/// The newest snapshot is kept sharp, at full size (the minimize effect starts from it, in
+/// place of the window itself); older ones are halved (they are only shown at preview size).
+const MAX_W: i32 = 3840;
+const OLD_W: u32 = 1280;
 
 pub struct Snap {
     /// Premultiplied BGRA (fully opaque).
@@ -114,14 +116,27 @@ fn load(hwnd: HWND) -> Option<Snap> {
 
 /// Takes a snapshot of `hwnd` if it's showing on screen. Returns true if one was saved.
 pub fn capture(hwnd: HWND) -> bool {
-    store(hwnd, unsafe { grab(hwnd, false, None) })
+    let snap = unsafe { grab(hwnd, false, None) }.or_else(|| {
+        // Some apps (Steam and other web-based ones) hand back a black picture: if the window
+        // is in front, copy it off the screen instead.
+        if unsafe { GetForegroundWindow() } == hwnd { unsafe { grab(hwnd, true, None) } } else { None }
+    });
+    store(hwnd, snap)
 }
 
 fn store(hwnd: HWND, snap: Option<Snap>) -> bool {
     match snap {
         Some(snap) => {
             save(hwnd, &snap);
-            SNAPS.with(|s| s.borrow_mut().insert(hwnd.0 as isize, Rc::new(snap)));
+            SNAPS.with(|s| {
+                let mut s = s.borrow_mut();
+                for (_, old) in s.iter_mut() {
+                    if old.w > OLD_W {
+                        *old = Rc::new(halved(old));
+                    }
+                }
+                s.insert(hwnd.0 as isize, Rc::new(snap));
+            });
             true
         }
         None => false,
@@ -195,7 +210,8 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
             if !bits.is_null() {
                 let len = (tw * th * 4) as usize;
                 let mut pixels = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
-                // GDI leaves alpha at 0; make it opaque. Also reject blank (all-black) captures.
+                // GDI leaves alpha at 0; make it opaque. Also reject blank (nearly all black) captures:
+                // an app that hands back a black picture often still has its title bar drawn.
                 let mut lit = 0usize;
                 for p in pixels.chunks_exact_mut(4) {
                     p[3] = 255;
@@ -203,7 +219,7 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
                         lit += 1;
                     }
                 }
-                if lit > pixels.len() / 4 / 50 {
+                if lit > pixels.len() / 4 / 4 {
                     result = Some(Snap { pixels, w: tw as u32, h: th as u32, taken: std::time::Instant::now() });
                 }
             }
@@ -229,4 +245,18 @@ fn picture_scale(hwnd: HWND) -> f32 {
         let ok = GetDpiForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut mx, &mut my).is_ok();
         if ok && wdpi > 0 && mx > 0 && wdpi < mx { wdpi as f32 / mx as f32 } else { 1.0 }
     }
+}
+
+/// A copy at half the size (every other pixel), for the previews.
+fn halved(s: &Snap) -> Snap {
+    let (w, h) = ((s.w / 2).max(1), (s.h / 2).max(1));
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let row = (y * 2 * s.w * 4) as usize;
+        for x in 0..w {
+            let i = row + (x * 2 * 4) as usize;
+            pixels.extend_from_slice(&s.pixels[i..i + 4]);
+        }
+    }
+    Snap { pixels, w, h, taken: s.taken }
 }

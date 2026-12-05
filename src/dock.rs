@@ -411,6 +411,17 @@ impl Dock {
         label.SetBrush(&c.CreateSurfaceBrushWithSurface(&label_surface)?)?;
         label.SetOpacity(0.0)?;
         label.SetImplicitAnimations(&label_anims)?;
+        if self.cfg.glass().liquid {
+            // In liquid glass the name label is a drop of the same glass: it follows the label
+            // as it moves and fades, and the label draws only its text on top.
+            let drop = self.glass_r((13.0 * m.s).floor())?;
+            for (prop, expr) in [("Offset", "l.Offset"), ("Size", "l.Size"), ("Opacity", "l.Opacity")] {
+                let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+                ex.SetReferenceParameter(&HSTRING::from("l"), &label)?;
+                drop.StartAnimation(&HSTRING::from(prop), &ex)?;
+            }
+            root.Children()?.InsertAtTop(&drop)?;
+        }
         root.Children()?.InsertAtTop(&label)?;
 
         self.plate = Some(plate);
@@ -914,7 +925,7 @@ impl Dock {
         if self.label_for.as_ref() != Some(&key) {
             let first_show = self.label_for.is_none() || label.Opacity().unwrap_or(0.0) < 0.01;
             if let Some(surface) = &self.label_surface {
-                if let Ok((w, h)) = self.gfx.draw_label(surface, &text, m.s) {
+                if let Ok((w, h)) = self.gfx.draw_label(surface, &text, m.s, self.cfg.glass().liquid) {
                     let _ = label.SetSize(v2(w, h));
                 }
             }
@@ -1690,6 +1701,7 @@ impl Dock {
         const HELP: usize = 11;
         const STARTUP: usize = 12;
         const QUIT: usize = 13;
+        const RESTART: usize = 23;
         const AUTOHIDE: usize = 14;
         const SMART: usize = 15;
         const HIDE_TASKBAR: usize = 16;
@@ -1793,6 +1805,7 @@ impl Dock {
                 }
                 e.push(Entry::group("Show dock on", Some('\u{E7F4}'), sub));
                 e.push(Entry::Separator);
+                e.push(Entry::item(RESTART, "Restart Harbor Dock", Some('\u{E72C}')));
                 e.push(Entry::item(QUIT, "Quit Harbor Dock", Some('\u{E7E8}')));
             }
             let picked = self.run_menu(e, centre);
@@ -1867,6 +1880,10 @@ impl Dock {
                 self.rebuild();
             }
             (QUIT, _) => unsafe { PostQuitMessage(0) },
+            (RESTART, _) => unsafe {
+                crate::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
+                PostQuitMessage(0)
+            },
             (DISPLAY_MAIN, _) => self.set_display("main".into()),
             (DISPLAY_ALL, _) => self.set_display("all".into()),
             (ONLY_HERE, _) => {
@@ -2098,10 +2115,14 @@ impl Dock {
     /// A piece of dock glass: blurred backdrop, tint and hairline border, rounded; it follows
     /// its own size. The apps' plate and the clock-and-tray island are both made of it.
     fn glass(&self) -> Result<ContainerVisual> {
+        self.glass_r(self.cfg.corner_radius * self.metrics().s)
+    }
+
+    /// A piece of dock glass with corners of radius `r`.
+    fn glass_r(&self, r: f32) -> Result<ContainerVisual> {
         let m = self.metrics();
         let c = self.gfx.compositor.clone();
         let plate = c.CreateContainerVisual()?;
-        let r = self.cfg.corner_radius * m.s;
         // Windows draws rounded clips and shapes with jagged corners here, so every layer is
         // cut by a smooth rounded shape drawn by Direct2D and stretched to fit (a nine-grid).
         let mask: CompositionBrush = self.gfx.rounded_brush(r, None)?.cast()?;
@@ -2195,31 +2216,7 @@ impl Dock {
     }
 
     fn liquid_shine(&self, plate: &ContainerVisual, _mask: &CompositionBrush, r: f32, s: f32) -> Result<()> {
-        let c = &self.gfx.compositor;
-        // How much light each part of the edge gets: corner to corner, across the glass.
-        let light = |peak: f32| -> Result<CompositionLinearGradientBrush> {
-            let g = c.CreateLinearGradientBrush()?;
-            g.SetStartPoint(v2(0.0, 0.0))?;
-            g.SetEndPoint(v2(1.0, 1.0))?;
-            for (at, a) in [(0.0, 1.0), (0.18, 0.35), (0.5, 0.12), (0.82, 0.3), (1.0, 0.8)] {
-                let a = (a * peak).round() as u8;
-                g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, windows::UI::Color { A: a, R: 255, G: 255, B: 255 })?)?;
-            }
-            Ok(g)
-        };
-        let white = windows::UI::Color { A: 255, R: 255, G: 255, B: 255 };
-        // The soft band inside the edge (wide and faint, then narrower and brighter), then the
-        // crisp rim on top.
-        let rim = self.cfg.liquid_rim / 100.0;
-        for (thick, peak) in [(6.0 * s, 33.0 * rim), (3.0 * s, 47.0 * rim), (s.max(1.0), 255.0 * rim)] {
-            let layer = c.CreateSpriteVisual()?;
-            let brush = c.CreateMaskBrush()?;
-            brush.SetSource(&self.gfx.rounded_brush(r, Some((thick, white)))?)?;
-            brush.SetMask(&light(peak)?)?;
-            layer.SetBrush(&brush)?;
-            layer.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-            plate.Children()?.InsertAtTop(&layer)?;
-        }
+        crate::gfx::liquid_rim(&self.gfx, plate, r, s, self.cfg.liquid_rim / 100.0)?;
         Ok(())
     }
 
