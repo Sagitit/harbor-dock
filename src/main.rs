@@ -211,6 +211,10 @@ extern "system" fn lamp_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             minanim::on_timer(hwnd, wp.0);
             LRESULT(0)
         }
+        minanim::WM_APP_LAMP_BUILD => {
+            minanim::on_build();
+            LRESULT(0)
+        }
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },

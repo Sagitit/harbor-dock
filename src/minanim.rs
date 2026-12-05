@@ -70,6 +70,8 @@ struct Lamp {
     last: Option<(isize, bool, Instant)>,
     /// A minimized window the effect is pouring back out: it's restored when the effect ends.
     pending: Option<HWND>,
+    /// A minimize that's covered by its plain picture, waiting for its strips.
+    queued: Option<(Rc<snapshot::Snap>, RECT, RECT, CompositionDrawingSurface)>,
 }
 
 thread_local! {
@@ -140,7 +142,21 @@ pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT) -> bool {
     ok
 }
 
-fn start(engine: &Rc<Engine>, target: HWND, snap: &snapshot::Snap, win: RECT, icon: RECT, minimizing: bool) -> bool {
+/// Posted to the effect window: build the strips for the minimize that was just covered.
+pub const WM_APP_LAMP_BUILD: u32 = WM_APP + 41;
+
+/// The strips for a minimize whose plain picture is up: build them and start the effect.
+pub fn on_build() {
+    LAMP.with(|l| {
+        let Ok(mut l) = l.try_borrow_mut() else { return };
+        let Some(lamp) = l.as_mut() else { return };
+        if let Some((snap, win, icon, picture)) = lamp.queued.take() {
+            let _ = lamp.run(&snap, win, icon, true, Some(picture));
+        }
+    });
+}
+
+fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT, icon: RECT, minimizing: bool) -> bool {
     let finish = LAMP.with(|l| {
         let mut l = l.borrow_mut();
         if l.is_none() {
@@ -150,7 +166,20 @@ fn start(engine: &Rc<Engine>, target: HWND, snap: &snapshot::Snap, win: RECT, ic
         // A restore still waiting from an effect that got cut short: do it now.
         let earlier = lamp.pending.take();
         lamp.last = Some((target.0 as isize, minimizing, Instant::now()));
-        let ok = lamp.run(snap, win, icon, minimizing).is_ok();
+        let ok = if minimizing {
+            // Some apps (browsers) vanish a few milliseconds after saying they're minimizing,
+            // sooner than the strips can be built. So first put up a plain picture of the window
+            // exactly where it was (about a millisecond), and build the strips a moment later.
+            match lamp.cover(snap, win, icon) {
+                Ok(picture) => {
+                    lamp.queued = Some((snap.clone(), win, icon, picture));
+                    unsafe { PostMessageW(lamp.hwnd, WM_APP_LAMP_BUILD, WPARAM(0), LPARAM(0)).is_ok() }
+                }
+                Err(_) => false,
+            }
+        } else {
+            lamp.run(snap, win, icon, false, None).is_ok()
+        };
         if ok && !minimizing {
             lamp.pending = Some(target);
         }
@@ -284,18 +313,46 @@ impl Lamp {
             .ok()?;
             let no_round = DWMWCP_DONOTROUND;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as *const _, 4);
+            // No fade when it's shown: it must cover the window the moment that disappears.
+            let off = BOOL(1);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
             let gfx = Gfx::new(engine, hwnd).ok()?;
-            Some(Lamp { hwnd, gfx, last: None, pending: None })
+            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None })
         }
     }
 
-    fn run(&self, snap: &snapshot::Snap, win: RECT, icon: RECT, minimizing: bool) -> Result<()> {
+    /// Shows the window's picture, still, exactly where the window was (the first frame of a
+    /// minimize, up before the window itself disappears). Returns the picture for the strips.
+    fn cover(&self, snap: &snapshot::Snap, win: RECT, icon: RECT) -> Result<CompositionDrawingSurface> {
+        let c = &self.gfx.compositor;
+        let (bx, by, bw, bh) = bounds(win, icon);
+        let kids = self.gfx.root.Children()?;
+        kids.RemoveAll()?;
+        // A hand-over fade from an earlier restore may still be running.
+        let _ = self.gfx.root.StopAnimation(&HSTRING::from("Opacity"));
+        self.gfx.root.SetOpacity(1.0)?;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DONE);
+            let _ = KillTimer(self.hwnd, TIMER_HIDE);
+        }
+        let picture = self.gfx.image_surface(&snap.pixels, snap.w, snap.h)?;
+        let brush = c.CreateSurfaceBrushWithSurface(&picture)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        let sprite = c.CreateSpriteVisual()?;
+        sprite.SetBrush(&brush)?;
+        sprite.SetOffset(v3((win.left - bx) as f32, (win.top - by) as f32, 0.0))?;
+        sprite.SetSize(v2((win.right - win.left) as f32, (win.bottom - win.top) as f32))?;
+        kids.InsertAtTop(&sprite)?;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        Ok(picture)
+    }
+
+    fn run(&self, snap: &snapshot::Snap, win: RECT, icon: RECT, minimizing: bool, picture: Option<CompositionDrawingSurface>) -> Result<()> {
         let c = &self.gfx.compositor;
         // The effect window covers the window and the icon.
-        let bx = win.left.min(icon.left) - 4;
-        let by = win.top.min(icon.top) - 4;
-        let bw = win.right.max(icon.right) + 4 - bx;
-        let bh = win.bottom.max(icon.bottom) + 4 - by;
+        let (bx, by, bw, bh) = bounds(win, icon);
         let (wx, wy, ww, wh) = ((win.left - bx) as f32, (win.top - by) as f32, (win.right - win.left) as f32, (win.bottom - win.top) as f32);
         let (ix, iy, iw, ih) = ((icon.left - bx) as f32, (icon.top - by) as f32, (icon.right - icon.left) as f32, (icon.bottom - icon.top) as f32);
         let (wcx, icx) = (wx + ww / 2.0, ix + iw / 2.0);
@@ -311,7 +368,10 @@ impl Lamp {
         // (0 = window, 1 = inside the icon) and handed to the compositor as keyframes.
         let linear = c.CreateLinearEasingFunction()?;
         // The picture goes to the graphics card once; each strip shows its own rows of it.
-        let picture = self.gfx.image_surface(&snap.pixels, snap.w, snap.h)?;
+        let picture = match picture {
+            Some(p) => p,
+            None => self.gfx.image_surface(&snap.pixels, snap.w, snap.h)?,
+        };
         for i in 0..n {
             // This strip's rows of the snapshot: the shared picture, shifted up so they show.
             // Each strip keeps its rows' own size and is only scaled, which is cheap for the
@@ -384,6 +444,13 @@ impl Lamp {
         }
         Ok(())
     }
+}
+
+/// Where the effect window goes: over both the window and its icon.
+fn bounds(win: RECT, icon: RECT) -> (i32, i32, i32, i32) {
+    let bx = win.left.min(icon.left) - 4;
+    let by = win.top.min(icon.top) - 4;
+    (bx, by, win.right.max(icon.right) + 4 - bx, win.bottom.max(icon.bottom) + 4 - by)
 }
 
 /// Where a minimized window will reappear.
