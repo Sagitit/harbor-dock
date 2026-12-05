@@ -152,10 +152,59 @@ pub fn screen(area: RECT) -> Option<Snap> {
     unsafe { grab(GetDesktopWindow(), true, Some(area)) }
 }
 
+/// A picture `capture_soon` took on its own thread, waiting for the main thread to keep it.
+static READY: std::sync::Mutex<Option<(isize, Option<Snap>)>> = std::sync::Mutex::new(None);
+/// `capture_soon` is taking one.
+static TAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Like `capture`, but the picture is taken on a thread of its own, so the dock never stops for
+/// it (a window minimizing just then would have to wait, and flash). `notify` is sent `msg`
+/// when it's ready: then `take_ready` keeps it.
+pub fn capture_soon(hwnd: HWND, notify: HWND, msg: u32) {
+    use std::sync::atomic::Ordering;
+    if TAKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // As in `capture`: off the screen only for the window in front, and not while a window
+    // coming back from the dock is hidden under the effect's cover.
+    let screen_ok = unsafe { GetForegroundWindow() } == hwnd && !crate::minanim::covering();
+    let (h, n) = (hwnd.0 as isize, notify.0 as isize);
+    std::thread::spawn(move || {
+        let hwnd = HWND(h as *mut _);
+        let snap = unsafe { grab(hwnd, false, None) }.or_else(|| if screen_ok { unsafe { grab(hwnd, true, None) } } else { None });
+        // A window that minimized meanwhile: its picture may be of it going.
+        let snap = snap.filter(|_| !unsafe { IsIconic(hwnd) }.as_bool());
+        if let Some(s) = &snap {
+            save(hwnd, s, false);
+        }
+        if let Ok(mut r) = READY.lock() {
+            *r = Some((h, snap));
+        }
+        TAKING.store(false, Ordering::Release);
+        unsafe {
+            let _ = PostMessageW(HWND(n as *mut _), msg, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// Keeps the picture `capture_soon` took. Returns its window, and whether there was a picture.
+pub fn take_ready() -> Option<(HWND, bool)> {
+    let (h, snap) = READY.lock().ok()?.take()?;
+    let hwnd = HWND(h as *mut _);
+    let snap = snap.filter(|_| !unsafe { IsIconic(hwnd) }.as_bool());
+    Some((hwnd, keep(hwnd, snap)))
+}
+
 fn store(hwnd: HWND, snap: Option<Snap>) -> bool {
+    if let Some(s) = &snap {
+        save(hwnd, s, false);
+    }
+    keep(hwnd, snap)
+}
+
+fn keep(hwnd: HWND, snap: Option<Snap>) -> bool {
     match snap {
         Some(snap) => {
-            save(hwnd, &snap, false);
             SNAPS.with(|s| {
                 let mut s = s.borrow_mut();
                 s.insert(hwnd.0 as isize, Rc::new(snap));

@@ -56,6 +56,8 @@ const WM_APP_CONFIG_CHANGED: u32 = WM_APP + 1;
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 20;
 /// Open the setup screen (first run, Settings' "Run setup again", or --setup from another copy).
 const WM_APP_OPEN_SETUP: u32 = WM_APP + 21;
+/// A picture of the window in front, taken on another thread, is ready.
+const WM_APP_SNAP_READY: u32 = WM_APP + 22;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// "Restart Harbor Dock" was picked: on the way out, start a fresh copy.
@@ -269,7 +271,11 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     // A maximized window is no game, even when it fills the screen (the taskbar is
                     // hidden, and browsers draw their own title bar): keep its picture fresh.
                     if !IsIconic(fg).as_bool() && (IsZoomed(fg).as_bool() || !apps::foreground_is_fullscreen(mi.rcMonitor)) {
-                        snapshot::capture(fg);
+                        // With the fresh picture, the minimize cover waits ready over it.
+                        // Taken on a thread of its own (see WM_APP_SNAP_READY).
+                        snapshot::capture_soon(fg, hwnd, WM_APP_SNAP_READY);
+                    } else {
+                        minanim::stand_down_all();
                     }
                     // With the magic lamp on, keep the picture fresh: a minimize then starts
                     // straight away instead of waiting on a slow read of the screen.
@@ -316,6 +322,16 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_APP_OPEN_SETUP => {
             if let Some(engine) = ENGINE.with(|e| e.borrow().clone()) {
                 setup::open(&engine);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SNAP_READY => {
+            // A fresh picture of the window in front: keep it, and have the minimize cover wait
+            // ready over the window with it.
+            match (snapshot::take_ready(), ENGINE.with(|e| e.borrow().clone())) {
+                (Some((w, true)), Some(engine)) if unsafe { GetForegroundWindow() } == w => minanim::stand_by(&engine, w),
+                (Some(_), _) => minanim::stand_down_all(),
+                _ => {}
             }
             LRESULT(0)
         }
@@ -434,12 +450,17 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
             SetTimer(controller(), TIMER_TASKBAR, 30, None);
             return;
         }
+        if event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_CLOAKED {
+            // A minimize cover waiting over it would be wrong now.
+            minanim::stand_down(hwnd, false);
+        }
         if event == EVENT_OBJECT_LOCATIONCHANGE {
             // A window moved or resized (also maximize/restore). Check smart hide at most
             // every 100 ms, so it keeps up while a window is being dragged.
             if hwnd.is_invalid() || GetAncestor(hwnd, GA_ROOT) != hwnd {
                 return;
             }
+            minanim::stand_down(hwnd, true);
             // Maximized or un-maximized: zoom it (the magic lamp's stand-in for Windows' zoom).
             if minanim::on_moved(ENGINE.with(|e| e.borrow().clone()), hwnd) {
                 // A fresh picture of its new look, for the zoom back.

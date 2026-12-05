@@ -113,6 +113,22 @@ struct Lamp {
     /// with new pictures of the window), the picture's size, the window's place, and when
     /// the window came back.
     live: Option<(HWND, CompositionDrawingSurface, u32, u32, RECT, Option<Instant>)>,
+    /// The cover for the window in front, built ahead of time and waiting over it, invisible
+    /// (see `stand_by`).
+    standby: Option<Standby>,
+}
+
+/// A minimize cover made ready before the minimize: for which window, the window's place and
+/// its icon's when it was made, and what `start` would have put up.
+struct Standby {
+    target: isize,
+    place: RECT,
+    icon: RECT,
+    snap: Rc<snapshot::Snap>,
+    win: RECT,
+    picture: CompositionDrawingSurface,
+    /// When it was built (not just repainted).
+    made: Instant,
 }
 
 thread_local! {
@@ -139,6 +155,7 @@ pub fn set_enabled(on: bool) {
         }
     } else {
         release_windows_animation();
+        stand_down_all();
     }
 }
 
@@ -169,6 +186,12 @@ pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT, any_age: bool) -> boo
             return true;
         }
         let t0 = Instant::now();
+        // The cover is already built and waiting over the window: just make it visible.
+        let ready = LAMP.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.as_mut().map(|lamp| lamp.take_standby(target, win, icon))).unwrap_or(false));
+        if ready {
+            log(&format!("minimize: waiting cover shown in {:?}", t0.elapsed()));
+            return true;
+        }
         // The dock keeps a fresh picture of the window in front. Without a recent one, say so:
         // the caller then tries to take one now.
         let Some(snap) = snapshot::get(target).filter(|s| any_age || s.taken.elapsed().as_millis() < 3000) else { return false };
@@ -243,22 +266,165 @@ pub fn on_build() {
     });
 }
 
-fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT, icon: RECT, minimizing: bool) -> bool {
-    // The picture is of the window's visible part: put it exactly there, not over the invisible
-    // resize borders Windows counts as part of the window (it would land a few pixels off and
-    // stretched, then jump sharp when the window itself takes over).
+/// The picture is of the window's visible part: put it exactly there, not over the invisible
+/// resize borders Windows counts as part of the window (it would land a few pixels off and
+/// stretched, then jump sharp when the window itself takes over).
+fn visible_part(snap: &snapshot::Snap, win: RECT) -> RECT {
     let (l, t, r, b) = snap.inset;
-    let win = if win.right - win.left > l + r + 40 && win.bottom - win.top > t + b + 40 {
+    if win.right - win.left > l + r + 40 && win.bottom - win.top > t + b + 40 {
         RECT { left: win.left + l, top: win.top + t, right: win.right - r, bottom: win.bottom - b }
     } else {
         win
+    }
+}
+
+/// Where a window that's showing would be put back after a minimize (what `restored_rect`
+/// says once it's minimized).
+fn place_now(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            return GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool().then_some(mi.rcWork);
+        }
+    }
+    restored_rect(hwnd)
+}
+
+/// The dock has just taken a fresh picture of the window in front: build its minimize cover now
+/// and leave it over the window, invisible (and see-through to the mouse). Windows only says a
+/// window is minimizing after it has started to go, a screen refresh too late to build the cover
+/// then without a flash of what's behind; a cover that's ready only has to be made visible.
+pub fn stand_by(engine: &Rc<Engine>, target: HWND) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return stand_down_all();
+    }
+    let usable = unsafe { !IsIconic(target).as_bool() && IsWindowVisible(target).as_bool() && (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0 };
+    let spot = crate::dock::icon_spot(target);
+    let snap = snapshot::get(target).filter(|s| s.taken.elapsed().as_millis() < 1000);
+    let (true, Some(place), Some(icon), Some(snap)) = (usable, place_now(target), spot, snap) else {
+        return stand_down_all();
     };
+    LAMP.with(|l| {
+        let Ok(mut l) = l.try_borrow_mut() else { return };
+        if l.is_none() {
+            *l = Lamp::new(engine);
+        }
+        let Some(lamp) = l.as_mut() else { return };
+        if lamp.busy() {
+            return;
+        }
+        let win = visible_part(&snap, place);
+        // The same window in the same place: only the picture is new. Paint it over the old one
+        // in place: a cover that's rebuilt is blank for a moment (until the graphics card has
+        // drawn it), and a minimize just then would show what's behind for a frame.
+        let same = lamp.standby.as_ref().is_some_and(|s| s.target == target.0 as isize && s.place == place && s.icon == icon && s.win == win && s.snap.w == snap.w && s.snap.h == snap.h);
+        if same {
+            let pixels = lamp.shaped(&snap, win);
+            let painted = lamp.standby.as_ref().is_some_and(|s| lamp.gfx.draw_pixels(&s.picture, &pixels, snap.w, snap.h).is_ok());
+            if painted {
+                if let Some(s) = lamp.standby.as_mut() {
+                    s.snap = snap;
+                }
+                return;
+            }
+        }
+        unsafe {
+            let _ = SetLayeredWindowAttributes(lamp.hwnd, COLORREF(0), 0, LWA_ALPHA);
+        }
+        match lamp.cover(&snap, win, icon) {
+            Ok(picture) => lamp.standby = Some(Standby { target: target.0 as isize, place, icon, snap, win, picture, made: Instant::now() }),
+            Err(e) => {
+                log(&format!("waiting cover failed: {e:?}"));
+                lamp.standby = None;
+                unsafe {
+                    let _ = ShowWindow(lamp.hwnd, SW_HIDE);
+                }
+                lamp.clear_standby();
+            }
+        }
+    });
+}
+
+/// `hwnd` moved, hid or went away: a cover waiting for it would now be wrong. (`moved`: only if
+/// its place really changed.) A window that's minimizing keeps it: that's what it's for.
+pub fn stand_down(hwnd: HWND, moved: bool) {
+    LAMP.with(|l| {
+        let Ok(mut l) = l.try_borrow_mut() else { return };
+        let Some(lamp) = l.as_mut() else { return };
+        let Some(s) = lamp.standby.as_ref() else { return };
+        if s.target != hwnd.0 as isize || unsafe { IsIconic(hwnd) }.as_bool() || (moved && place_now(hwnd) == Some(s.place)) {
+            return;
+        }
+        lamp.clear_standby();
+    });
+}
+
+/// The dock itself is about to minimize `hwnd` (its icon was clicked): if its cover is waiting,
+/// show it now, before the window goes, instead of waiting for Windows to say it's minimizing
+/// (which can come a screen refresh too late). Pass the result to `after_minimize`.
+pub fn before_minimize(hwnd: HWND) -> bool {
+    LAMP.with(|l| {
+        let Ok(mut l) = l.try_borrow_mut() else { return false };
+        let Some(lamp) = l.as_mut() else { return false };
+        let fits = lamp.standby.as_ref().is_some_and(|s| s.target == hwnd.0 as isize && place_now(hwnd) == Some(s.place) && crate::dock::icon_spot(hwnd) == Some(s.icon));
+        if fits {
+            // A newer picture of it (the dock takes one just before): paint it in first.
+            let newer = snapshot::get(hwnd).filter(|n| lamp.standby.as_ref().is_some_and(|s| n.taken > s.snap.taken && n.w == s.snap.w && n.h == s.snap.h && n.inset == s.snap.inset));
+            if let Some(n) = newer {
+                let win = lamp.standby.as_ref().map(|s| s.win).unwrap_or_default();
+                let pixels = lamp.shaped(&n, win);
+                if lamp.standby.as_ref().is_some_and(|s| lamp.gfx.draw_pixels(&s.picture, &pixels, n.w, n.h).is_ok()) {
+                    if let Some(s) = lamp.standby.as_mut() {
+                        s.snap = n;
+                    }
+                }
+            }
+            unsafe {
+                let _ = SetLayeredWindowAttributes(lamp.hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetWindowPos(lamp.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        fits
+    })
+}
+
+/// After the dock asked `hwnd` to minimize: a cover shown for it goes invisible again if the
+/// window didn't (when it did, the effect takes the cover over as usual).
+pub fn after_minimize(hwnd: HWND, shown: bool) {
+    if !shown || unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    LAMP.with(|l| {
+        if let Some(lamp) = l.try_borrow().ok().as_ref().and_then(|l| l.as_ref()) {
+            if lamp.standby.as_ref().is_some_and(|s| s.target == hwnd.0 as isize) {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(lamp.hwnd, COLORREF(0), 0, LWA_ALPHA);
+                }
+            }
+        }
+    });
+}
+
+/// Puts away any cover that's waiting.
+pub fn stand_down_all() {
+    LAMP.with(|l| {
+        if let Ok(mut l) = l.try_borrow_mut() {
+            if let Some(lamp) = l.as_mut() {
+                lamp.clear_standby();
+            }
+        }
+    });
+}
+
+fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT, icon: RECT, minimizing: bool) -> bool {
+    let win = visible_part(snap, win);
     let finish = LAMP.with(|l| {
         let mut l = l.borrow_mut();
         if l.is_none() {
             *l = Lamp::new(engine);
         }
         let lamp = l.as_mut()?;
+        lamp.clear_standby();
         // A restore still waiting from an effect that got cut short: do it now.
         let earlier = lamp.pending.take().or(lamp.early.take());
         lamp.drop_backdrop();
@@ -500,7 +666,7 @@ impl Lamp {
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 w!("HarborDockLamp"),
                 w!("Harbor Dock minimize effect"),
                 WS_POPUP,
@@ -520,8 +686,49 @@ impl Lamp {
             let off = BOOL(1);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
             let gfx = Gfx::new(engine, hwnd).ok()?;
-            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), backdrop: None, early: None, live: None })
+            // Layered and see-through to the mouse: it can wait over a window, invisible (see
+            // `stand_by`), and be made visible in an instant.
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), backdrop: None, early: None, live: None, standby: None })
         }
+    }
+
+    /// Playing something (not just a cover waiting, invisible).
+    fn busy(&self) -> bool {
+        (unsafe { IsWindowVisible(self.hwnd) }.as_bool() && self.standby.is_none()) || self.queued.is_some() || self.pending.is_some() || self.early.is_some() || self.live.is_some()
+    }
+
+    /// Puts a waiting cover away, and makes the effect window visible again for what comes next.
+    fn clear_standby(&mut self) {
+        if self.standby.take().is_some() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            let _ = self.gfx.root.Children().map(|k| k.RemoveAll());
+            *self.shade.borrow_mut() = None;
+        }
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
+    }
+
+    /// `target` is minimizing from `place` into `icon`: if the cover waiting is for just that,
+    /// show it (the strips follow, as after `cover`). Otherwise leaves it for `start` to clear.
+    fn take_standby(&mut self, target: HWND, place: RECT, icon: RECT) -> bool {
+        let fits = self.standby.as_ref().is_some_and(|s| s.target == target.0 as isize && s.place == place && s.icon == icon && s.snap.taken.elapsed().as_millis() < 5000);
+        if !fits {
+            return false;
+        }
+        let Some(s) = self.standby.take() else { return false };
+        log(&format!("minimize: cover built {:?} ago", s.made.elapsed()));
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
+            // Above everything, the dock too (it may have come up over it since).
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        self.last = Some((target.0 as isize, true, Instant::now()));
+        self.queued = Some((s.snap, s.win, s.icon, s.picture));
+        unsafe { PostMessageW(self.hwnd, WM_APP_LAMP_BUILD, WPARAM(0), LPARAM(0)).is_ok() }
     }
 
     /// The window that hides a window coming back from the dock: a still picture of what was
@@ -971,7 +1178,8 @@ pub fn on_moved(engine: Option<Rc<Engine>>, hwnd: HWND) -> bool {
             if l.is_none() {
                 *l = Lamp::new(&engine);
             }
-            if let Some(lamp) = l.as_ref() {
+            if let Some(lamp) = l.as_mut() {
+                lamp.clear_standby();
                 let _ = lamp.zoom(&snap, was, now);
             }
         });

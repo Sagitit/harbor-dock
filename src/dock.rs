@@ -970,17 +970,21 @@ impl Dock {
         let m = self.metrics();
         let l = &self.rest;
         let bottom = (m.win_h + self.margin_px()) as i32;
-        // A few pixels above the glass too: its outline sits on its very top edge, and a region
-        // cut exactly there shaves the line off (only the rounded corners would be left).
-        let top = (m.win_h - m.plate_h - (2.0 * m.s).ceil()).max(0.0) as i32;
+        // A few pixels of room around the glass: its outline sits on its very edge, and a region
+        // cut exactly there shaves the line off (only the rounded corners would be left). The
+        // room follows the dock's small burn-in drift (OLED care), which moves the glass.
+        let pad = (2.0 * m.s).ceil();
+        let drift = self.rest_offset();
+        let top = (m.win_h - m.plate_h - pad + drift.Y).max(0.0) as i32;
+        let (left, right) = ((l.left - pad + drift.X).floor() as i32, (l.outer_right + pad + drift.X).ceil() as i32);
         unsafe {
             let rgn = if self.tucked {
                 let strip = (3.0 * m.s).round().max(2.0) as i32 + self.margin_px() as i32;
                 CreateRectRgn(l.left.round() as i32, bottom - strip, l.outer_right.round() as i32, bottom)
             } else if self.cfg.auto_hide {
-                CreateRectRgn(l.left.round() as i32, top, l.outer_right.round() as i32 + 1, bottom)
+                CreateRectRgn(left, top, right, bottom)
             } else {
-                CreateRectRgn(l.left.round() as i32, top, l.outer_right.round() as i32 + 1, m.win_h as i32)
+                CreateRectRgn(left, top, right, m.win_h as i32)
             };
             SetWindowRgn(self.hwnd, rgn, true);
         }
@@ -1065,6 +1069,10 @@ impl Dock {
     fn move_to_rest(&self) {
         if !self.tucked {
             let _ = self.gfx.root.SetOffset(self.rest_offset());
+            // The visible area moves with it (while the mouse is away; hovering lifts it).
+            if !self.hovering && self.drag.is_none() {
+                self.set_rest_region();
+            }
         }
     }
 

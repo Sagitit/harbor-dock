@@ -397,9 +397,12 @@ pub fn activate(hwnd: HWND) {
 }
 
 pub fn minimize(hwnd: HWND) {
+    // The minimize effect's cover goes up first, so there's no frame without the window.
+    let shown = crate::minanim::before_minimize(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_MINIMIZE);
     }
+    crate::minanim::after_minimize(hwnd, shown);
 }
 
 pub fn close(hwnd: HWND) {
