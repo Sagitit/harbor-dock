@@ -26,6 +26,9 @@ pub struct Snap {
     pub h: u32,
     /// When it was taken.
     pub taken: std::time::Instant,
+    /// How far the window's visible edges sit inside its window rectangle (left, top, right,
+    /// bottom; screen pixels): Windows counts invisible resize borders as part of the window.
+    pub inset: (i32, i32, i32, i32),
 }
 
 thread_local! {
@@ -113,7 +116,7 @@ fn load(hwnd: HWND) -> Option<Snap> {
         return None;
     }
     let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)).unwrap_or_else(std::time::Instant::now);
-    Some(Snap { pixels: data[12..].to_vec(), w, h, taken: old })
+    Some(Snap { pixels: data[12..].to_vec(), w, h, taken: old, inset: guess_inset(hwnd) })
 }
 
 /// Takes a snapshot of `hwnd` if it's showing on screen. Returns true if one was saved.
@@ -175,6 +178,7 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
             return None;
         }
         let (cx, cy) = ((fr.left - wr.left).max(0), (fr.top - wr.top).max(0));
+        let inset = (cx, cy, (wr.right - fr.right).max(0), (wr.bottom - fr.bottom).max(0));
         let tw = cw.min(MAX_W);
         let th = ((ch as f32) * tw as f32 / cw as f32).round().max(1.0) as i32;
 
@@ -228,7 +232,7 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
                     }
                 }
                 if lit > pixels.len() / 4 / 4 {
-                    result = Some(Snap { pixels, w: tw as u32, h: th as u32, taken: std::time::Instant::now() });
+                    result = Some(Snap { pixels, w: tw as u32, h: th as u32, taken: std::time::Instant::now(), inset });
                 }
             }
             SelectObject(small_dc, old_small);
@@ -266,5 +270,20 @@ fn halved(s: &Snap) -> Snap {
             pixels.extend_from_slice(&s.pixels[i..i + 4]);
         }
     }
-    Snap { pixels, w, h, taken: s.taken }
+    Snap { pixels, w, h, taken: s.taken, inset: s.inset }
+}
+
+/// The invisible resize borders of a window that can't be asked (minimized): Windows' sizing
+/// border plus padding on the left, right and bottom, none at the top.
+fn guess_inset(hwnd: HWND) -> (i32, i32, i32, i32) {
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if style & WS_THICKFRAME.0 == 0 {
+            return (0, 0, 0, 0);
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let b = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        (b, 0, b, b)
+    }
 }

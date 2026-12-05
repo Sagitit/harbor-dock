@@ -134,7 +134,7 @@ pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT) -> bool {
         // the caller then tries to take one now.
         let Some(snap) = snapshot::get(target).filter(|s| s.taken.elapsed().as_millis() < 3000) else { return false };
         start(engine, target, &snap, win, icon, true);
-        log(&format!("minimize: effect ready in {:?}", t0.elapsed()));
+        log(&format!("minimize: effect ready in {:?}, picture {}x{} for window {}x{}", t0.elapsed(), snap.w, snap.h, win.right - win.left, win.bottom - win.top));
         true
     }
 }
@@ -149,7 +149,7 @@ pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT) -> bool {
     let t0 = Instant::now();
     let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get(target)) else { return false };
     let ok = start(engine, target, &snap, win, icon, false);
-    log(&format!("restore: effect ready in {:?}", t0.elapsed()));
+    log(&format!("restore: effect ready in {:?}, picture {}x{} for window {}x{}", t0.elapsed(), snap.w, snap.h, win.right - win.left, win.bottom - win.top));
     ok
 }
 
@@ -168,6 +168,15 @@ pub fn on_build() {
 }
 
 fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT, icon: RECT, minimizing: bool) -> bool {
+    // The picture is of the window's visible part: put it exactly there, not over the invisible
+    // resize borders Windows counts as part of the window (it would land a few pixels off and
+    // stretched, then jump sharp when the window itself takes over).
+    let (l, t, r, b) = snap.inset;
+    let win = if win.right - win.left > l + r + 40 && win.bottom - win.top > t + b + 40 {
+        RECT { left: win.left + l, top: win.top + t, right: win.right - r, bottom: win.bottom - b }
+    } else {
+        win
+    };
     let finish = LAMP.with(|l| {
         let mut l = l.borrow_mut();
         if l.is_none() {
@@ -441,6 +450,26 @@ impl Lamp {
                 strip.StartAnimation(&HSTRING::from(prop), &anim)?;
             }
             kids.InsertAtTop(&strip)?;
+        }
+        if !minimizing {
+            // The strips overlap a pixel and sit at in-between positions (no seams while they
+            // move), which leaves the opened-out window slightly soft. On the very last frame a
+            // single picture, exactly over the window and pixel for pixel, takes their place,
+            // so the hand-over to the window itself is sharp to sharp.
+            let brush = c.CreateSurfaceBrushWithSurface(&picture)?;
+            brush.SetStretch(CompositionStretch::Fill)?;
+            let sharp = c.CreateSpriteVisual()?;
+            sharp.SetBrush(&brush)?;
+            sharp.SetOffset(v3(wx, wy, 0.0))?;
+            sharp.SetSize(v2(ww, wh))?;
+            sharp.SetOpacity(0.0)?;
+            let show = c.CreateScalarKeyFrameAnimation()?;
+            show.InsertKeyFrame(0.0, 0.0)?;
+            show.InsertKeyFrameWithEasingFunction(0.985, 0.0, &linear)?;
+            show.InsertKeyFrameWithEasingFunction(1.0, 1.0, &linear)?;
+            show.SetDuration(ms(DURATION_MS))?;
+            sharp.StartAnimation(&HSTRING::from("Opacity"), &show)?;
+            kids.InsertAtTop(&sharp)?;
         }
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
