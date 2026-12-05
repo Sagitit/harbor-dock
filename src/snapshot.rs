@@ -12,10 +12,12 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// The newest snapshot is kept sharp, at full size (the minimize effect starts from it, in
+/// The newest snapshots are kept sharp, at full size (the minimize effect starts from it, in
 /// place of the window itself); older ones are halved (they are only shown at preview size).
 const MAX_W: i32 = 3840;
 const OLD_W: u32 = 1280;
+/// How many of the newest snapshots are kept sharp.
+const SHARP: usize = 4;
 
 pub struct Snap {
     /// Premultiplied BGRA (fully opaque).
@@ -130,12 +132,18 @@ fn store(hwnd: HWND, snap: Option<Snap>) -> bool {
             save(hwnd, &snap);
             SNAPS.with(|s| {
                 let mut s = s.borrow_mut();
-                for (_, old) in s.iter_mut() {
-                    if old.w > OLD_W {
-                        *old = Rc::new(halved(old));
+                s.insert(hwnd.0 as isize, Rc::new(snap));
+                // The few newest stay sharp (a window brought back from the dock grows out of its
+                // picture, then hands over to the window itself: a blurry picture would pop).
+                let mut by_age: Vec<(isize, std::time::Instant)> = s.iter().map(|(k, v)| (*k, v.taken)).collect();
+                by_age.sort_by(|a, b| b.1.cmp(&a.1));
+                for (k, _) in by_age.into_iter().skip(SHARP) {
+                    if let Some(old) = s.get_mut(&k) {
+                        if old.w > OLD_W {
+                            *old = Rc::new(halved(old));
+                        }
                     }
                 }
-                s.insert(hwnd.0 as isize, Rc::new(snap));
             });
             true
         }

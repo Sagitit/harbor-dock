@@ -35,6 +35,7 @@ pub struct Engine {
 pub struct Gfx {
     pub compositor: Compositor,
     pub root: ContainerVisual,
+    pub hwnd: HWND,
     engine: Rc<Engine>,
     _target: DesktopWindowTarget,
 }
@@ -85,7 +86,7 @@ impl Gfx {
             let root = compositor.CreateContainerVisual()?;
             root.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
             target.SetRoot(&root)?;
-            Ok(Gfx { compositor, root, engine: engine.clone(), _target: target })
+            Ok(Gfx { compositor, root, hwnd, engine: engine.clone(), _target: target })
         }
     }
 
@@ -937,7 +938,36 @@ fn create_d3d_device() -> Result<ID3D11Device> {
 pub struct Rounded {
     layers: Vec<(SpriteVisual, CompositionBrush)>,
     border: Vec<SpriteVisual>,
-    look: Option<(f32, f32, (u8, u8, u8, u8), bool, u32)>,
+    look: Option<(f32, f32, (u8, u8, u8, u8), bool, u32, usize)>,
+}
+
+/// Liquid glass for a pop-up panel: its part of the screen copy, taken a little larger than
+/// the panel and squeezed at the edges (a nine-grid), cut to the panel's rounded shape. Like
+/// the dock's glass (`Dock::liquid_lens`); it follows the panel as it slides and grows.
+fn lens(c: &Compositor, panel: &ContainerVisual, area: &crate::liquid::Area, r: f32, reach: f32, s: f32, mask: &CompositionBrush) -> Result<CompositionMaskBrush> {
+    let band = (r * 0.95).max(8.0 * s).round();
+    let patch = c.CreateVisualSurface()?;
+    patch.SetSourceVisual(&area.visual)?;
+    // The copy starts `area.reach` up and left of the window; the patch `reach` around the panel.
+    let shift = area.reach as f32 - reach;
+    for (prop, expr) in [
+        ("SourceOffset", format!("Vector2(p.Offset.X + {shift}, p.Offset.Y + {shift})")),
+        ("SourceSize", format!("Vector2(p.Size.X + {}, p.Size.Y + {})", 2.0 * reach, 2.0 * reach)),
+    ] {
+        let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+        ex.SetReferenceParameter(&HSTRING::from("p"), panel)?;
+        patch.StartAnimation(&HSTRING::from(prop), &ex)?;
+    }
+    let picture = c.CreateSurfaceBrushWithSurface(&patch)?;
+    picture.SetStretch(CompositionStretch::Fill)?;
+    let grid = c.CreateNineGridBrush()?;
+    grid.SetSource(&picture)?;
+    grid.SetInsets(reach + band)?;
+    grid.SetInsetScales(band / (reach + band))?;
+    let shaped = c.CreateMaskBrush()?;
+    shaped.SetSource(&grid)?;
+    shaped.SetMask(mask)?;
+    Ok(shaped)
 }
 
 impl Rounded {
@@ -967,14 +997,26 @@ impl Rounded {
         // them, and light along the edge instead of a hairline.
         let cfg = crate::config::Config::load().0;
         let liquid = cfg.glass().liquid;
-        let look = (r, thick, (edge.A, edge.R, edge.G, edge.B), liquid, cfg.liquid_rim.round() as u32);
+        // The dock's own copy of the screen behind this pop-up, bent at its edges like the
+        // dock's glass (not Windows' blur, which only hands out an already-blurred picture).
+        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(gfx.hwnd) }.max(96) as f32 / 96.0;
+        let reach = (cfg.liquid_bend * scale).round().max(0.0);
+        let area = if liquid { crate::liquid::area(&gfx.compositor, gfx.hwnd, reach as i32) } else { None };
+        if area.is_some() {
+            // It may have moved or opened: bring its copy up to date.
+            crate::liquid::refresh();
+        }
+        let lens_key = area.as_ref().map(|a| std::rc::Rc::as_ptr(a) as usize).unwrap_or(0);
+        let look = (r, thick, (edge.A, edge.R, edge.G, edge.B), liquid, cfg.liquid_rim.round() as u32, lens_key);
         if self.look == Some(look) {
             return Ok(());
         }
         let c = &gfx.compositor;
         let mask: CompositionBrush = gfx.rounded_brush(r, None)?.cast()?;
         for (sprite, brush) in &self.layers {
-            if brush.cast::<CompositionBackdropBrush>().is_ok() {
+            if let (true, Some(a)) = (brush.cast::<CompositionBackdropBrush>().is_ok(), area.as_ref()) {
+                sprite.SetBrush(&lens(c, panel, a, r, reach, scale, &mask)?)?;
+            } else if brush.cast::<CompositionBackdropBrush>().is_ok() {
                 // Windows' mask brush won't take the blur: an alpha-mask effect will.
                 let shaped = if liquid { crate::effects::vivid_masked(c, brush, &mask, 1.7)? } else { crate::effects::masked(c, brush, &mask)? };
                 sprite.SetBrush(&shaped)?;

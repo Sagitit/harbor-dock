@@ -34,27 +34,125 @@ use windows::core::*;
 /// Posted to the dock window when the screen behind it has changed.
 pub const WM_APP_LIQUID: u32 = WM_APP + 40;
 
+/// The copy of the screen behind one pop-up window (a menu, the previews, the calendar…), so
+/// its glass is the same liquid glass as the dock's. Drawn from the dock's own screen capture,
+/// a little larger than the window (by `reach`) so its edges have something to bend in.
+pub struct Area {
+    hwnd: HWND,
+    pub reach: i32,
+    surface: CompositionDrawingSurface,
+    pub visual: SpriteVisual,
+    size: std::cell::Cell<(i32, i32)>,
+    /// Asked to be drawn (it may not be showing yet: it asks just before it opens).
+    wanted: std::cell::Cell<bool>,
+}
+
+thread_local! {
+    /// The pop-up windows that show liquid glass, by window.
+    static AREAS: std::cell::RefCell<std::collections::HashMap<isize, std::rc::Rc<Area>>> = Default::default();
+    /// The capture's drawing device (pop-up copies are drawn with it too), once a dock has one.
+    static DEVICE: std::cell::RefCell<Option<CompositionGraphicsDevice>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The screen copy for pop-up window `hwnd`, if a dock is capturing the screen (liquid glass on).
+pub fn area(c: &Compositor, hwnd: HWND, reach: i32) -> Option<std::rc::Rc<Area>> {
+    if let Some(a) = AREAS.with(|a| a.borrow().get(&(hwnd.0 as isize)).cloned()) {
+        if a.reach == reach {
+            return Some(a);
+        }
+    }
+    let device = DEVICE.with(|d| d.borrow().clone())?;
+    let surface = device
+        .CreateDrawingSurface(windows::Foundation::Size { Width: 1.0, Height: 1.0 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)
+        .ok()?;
+    let visual = c.CreateSpriteVisual().ok()?;
+    let brush = c.CreateSurfaceBrushWithSurface(&surface).ok()?;
+    let _ = brush.SetStretch(CompositionStretch::None);
+    let _ = brush.SetHorizontalAlignmentRatio(0.0);
+    let _ = brush.SetVerticalAlignmentRatio(0.0);
+    let _ = visual.SetBrush(&brush);
+    unsafe {
+        // Like the dock: left out of the capture, or it would see its own glass.
+        if !std::env::var("HARBOR_LIQUID_TEST").is_ok_and(|v| v == "1") {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+    let a = std::rc::Rc::new(Area { hwnd, reach, surface, visual, size: std::cell::Cell::new((1, 1)), wanted: std::cell::Cell::new(true) });
+    AREAS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|k, _| unsafe { IsWindow(HWND(*k as *mut _)) }.as_bool());
+        m.insert(hwnd.0 as isize, a.clone());
+    });
+    refresh();
+    Some(a)
+}
+
+/// A pop-up moved, resized or opened: redraw the pop-ups' copies from the newest frame (the
+/// pop-ups are left out of the capture, so nothing else would tell the dock).
+pub fn refresh() {
+    AREAS.with(|a| a.borrow().values().for_each(|a| a.wanted.set(true)));
+    FEEDS.with(|f| {
+        for h in f.borrow().iter().filter_map(|f| f.try_borrow().ok().map(|f| f.hwnd)) {
+            unsafe {
+                let _ = PostMessageW(HWND(h as *mut _), WM_APP_LIQUID, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+
+type Frame = windows::Graphics::Capture::Direct3D11CaptureFrame;
+
+/// One display's capture, kept apart from its dock: a menu opened from the dock holds the
+/// dock busy, and the pop-ups' copies must still be drawn meanwhile.
+struct Feed {
+    /// The dock window the capture tells about new frames.
+    hwnd: isize,
+    pool: Direct3D11CaptureFramePool,
+    /// A frame is waiting (the capture thread only posts once until it's taken).
+    waiting: Arc<AtomicBool>,
+    /// The newest frame, kept so a settings change or a pop-up opening shows at once.
+    last: Option<Frame>,
+    /// A newer frame than the dock's own copy was drawn from.
+    fresh: bool,
+    /// The display's top-left corner on screen (capture pixels start there).
+    origin: POINT,
+    /// The display's area on screen.
+    monitor: RECT,
+    s: f32,
+    /// Blur radius (at 100% scaling) and colour boost, from the settings.
+    blur: f32,
+    vivid: f32,
+}
+
+thread_local! {
+    static FEEDS: std::cell::RefCell<Vec<std::rc::Rc<std::cell::RefCell<Feed>>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The capture for dock window `hwnd` has a new frame (or a pop-up asked for its copy): take
+/// it and draw the pop-ups' copies. The dock draws its own copy after, when it's free.
+pub fn on_message(hwnd: HWND) {
+    let Some(feed) = FEEDS.with(|f| f.borrow().iter().find(|f| f.borrow().hwnd == hwnd.0 as isize).cloned()) else { return };
+    let Ok(mut f) = feed.try_borrow_mut() else { return };
+    f.waiting.store(false, Ordering::Release);
+    while let Ok(frame) = f.pool.TryGetNextFrame() {
+        f.last = Some(frame);
+        f.fresh = true;
+    }
+    let _ = draw_areas(&f);
+}
 
 pub struct Liquid {
     hwnd: HWND,
+    feed: std::rc::Rc<std::cell::RefCell<Feed>>,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     token: windows::Foundation::EventRegistrationToken,
-    /// A frame is waiting (the capture thread only posts once until it's drawn).
-    waiting: Arc<AtomicBool>,
     surface: CompositionDrawingSurface,
     /// The copy, laid out like the dock window (not shown itself: the glass pieces take their
     /// parts of it).
     pub visual: SpriteVisual,
     size: (i32, i32),
-    /// The display's top-left corner on screen (capture pixels start there).
-    origin: POINT,
-    s: f32,
-    /// Blur radius (at 100% scaling) and colour boost, from the settings.
-    pub blur: f32,
-    pub vivid: f32,
-    /// The newest frame, kept so a settings change shows at once.
-    last: Option<windows::Graphics::Capture::Direct3D11CaptureFrame>,
     _device: CompositionGraphicsDevice,
 }
 
@@ -116,48 +214,51 @@ impl Liquid {
             visual.SetBrush(&brush)?;
             visual.SetSize(windows::Foundation::Numerics::Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
             session.StartCapture()?;
-            Ok(Liquid {
-                hwnd,
-                pool,
-                session,
-                token,
+            DEVICE.with(|d| *d.borrow_mut() = Some(device.clone()));
+            let feed = std::rc::Rc::new(std::cell::RefCell::new(Feed {
+                hwnd: hwnd.0 as isize,
+                pool: pool.clone(),
                 waiting,
-                surface,
-                visual,
-                size,
+                last: None,
+                fresh: false,
                 origin: if test { POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top + 260 } } else { POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top } },
+                monitor: mi.rcMonitor,
                 s,
                 blur: 1.6,
                 vivid: 1.45,
-                last: None,
-                _device: device,
-            })
+            }));
+            FEEDS.with(|f| f.borrow_mut().push(feed.clone()));
+            Ok(Liquid { hwnd, feed, pool, session, token, surface, visual, size, _device: device })
+        }
+    }
+
+    /// The blur and colour boost from the settings.
+    pub fn set_look(&self, blur: f32, vivid: f32) {
+        if let Ok(mut f) = self.feed.try_borrow_mut() {
+            f.blur = blur;
+            f.vivid = vivid;
         }
     }
 
     /// The screen behind the dock changed: redraw the copy from the newest frame.
     pub fn on_frame(&mut self, skip: bool) {
-        self.waiting.store(false, Ordering::Release);
-        let mut last = None;
-        while let Ok(f) = self.pool.TryGetNextFrame() {
-            last = Some(f);
+        let fresh = self.feed.try_borrow().map(|f| f.fresh).unwrap_or(false);
+        if fresh && !skip {
+            self.redraw();
         }
-        let Some(frame) = last else { return };
-        if !skip {
-            let _ = self.draw(&frame);
-        }
-        self.last = Some(frame);
     }
 
     /// Draws the copy again from the newest frame (after a settings change).
     pub fn redraw(&mut self) {
-        if let Some(f) = self.last.take() {
-            let _ = self.draw(&f);
-            self.last = Some(f);
+        let feed = self.feed.clone();
+        let Ok(mut f) = feed.try_borrow_mut() else { return };
+        f.fresh = false;
+        if let Some(frame) = f.last.as_ref() {
+            let _ = self.draw(&f, frame);
         }
     }
 
-    fn draw(&mut self, frame: &windows::Graphics::Capture::Direct3D11CaptureFrame) -> Result<()> {
+    fn draw(&mut self, f: &Feed, frame: &Frame) -> Result<()> {
         unsafe {
             let mut wr = RECT::default();
             GetWindowRect(self.hwnd, &mut wr)?;
@@ -167,43 +268,83 @@ impl Liquid {
                 self.visual.SetSize(windows::Foundation::Numerics::Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
                 self.size = size;
             }
-            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-            let dxgi: IDXGISurface = access.GetInterface()?;
-            let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
-            let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
-            let result = (|| -> Result<()> {
-                ctx.SetDpi(96.0, 96.0);
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                let screen = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&props))?;
-                let blur = ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-                blur.SetInput(0, &screen, true);
-                set_f32(&blur, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, self.blur * self.s)?;
-                set_u32(&blur, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_BORDER_MODE_HARD.0 as u32)?;
-                let vivid = ctx.CreateEffect(&CLSID_D2D1Saturation)?;
-                vivid.SetInput(0, &blur.GetOutput()?, true);
-                set_f32(&vivid, D2D1_SATURATION_PROP_SATURATION.0 as u32, self.vivid)?;
-                // The part of the display behind the dock window.
-                let (x, y) = ((wr.left - self.origin.x) as f32, (wr.top - self.origin.y) as f32);
-                let area = D2D_RECT_F { left: x, top: y, right: x + size.0 as f32, bottom: y + size.1 as f32 };
-                ctx.DrawImage(
-                    &vivid.GetOutput()?,
-                    Some(&D2D_POINT_2F { x: off.x as f32, y: off.y as f32 }),
-                    Some(&area),
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    D2D1_COMPOSITE_MODE_SOURCE_COPY,
-                );
-                Ok(())
-            })();
-            interop.EndDraw()?;
-            result
+            // The part of the display behind the dock window.
+            paint(f, &self.surface, frame, POINT { x: wr.left - f.origin.x, y: wr.top - f.origin.y }, size)
         }
+    }
+}
+
+/// Draws the copies behind the open pop-ups on this feed's display.
+fn draw_areas(f: &Feed) -> Result<()> {
+    let Some(frame) = f.last.as_ref() else { return Ok(()) };
+    let areas: Vec<std::rc::Rc<Area>> = AREAS.with(|a| a.borrow().values().cloned().collect());
+    for a in areas {
+        unsafe {
+            let mut wr = RECT::default();
+            if GetWindowRect(a.hwnd, &mut wr).is_err() {
+                continue;
+            }
+            let (cx, cy) = ((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
+            let m = f.monitor;
+            if cx < m.left || cx >= m.right || cy < m.top || cy >= m.bottom {
+                continue;
+            }
+            if !a.wanted.replace(false) && !IsWindowVisible(a.hwnd).as_bool() {
+                continue;
+            }
+            let r = a.reach;
+            let size = ((wr.right - wr.left + 2 * r).max(1), (wr.bottom - wr.top + 2 * r).max(1));
+            if size != a.size.get() {
+                a.surface.Resize(SizeInt32 { Width: size.0, Height: size.1 })?;
+                a.visual.SetSize(windows::Foundation::Numerics::Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
+                a.size.set(size);
+            }
+            let at = POINT { x: wr.left - r - f.origin.x, y: wr.top - r - f.origin.y };
+            paint(f, &a.surface, frame, at, size)?;
+        }
+    }
+    Ok(())
+}
+
+/// Draws the part of the display at `at` (display pixels), `size` big, blurred and made more
+/// vivid, onto `surface`.
+fn paint(f: &Feed, surface: &CompositionDrawingSurface, frame: &Frame, at: POINT, size: (i32, i32)) -> Result<()> {
+    unsafe {
+        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        let dxgi: IDXGISurface = access.GetInterface()?;
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        let mut off = POINT::default();
+        let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+        let result = (|| -> Result<()> {
+            ctx.SetDpi(96.0, 96.0);
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let screen = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&props))?;
+            let blur = ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+            blur.SetInput(0, &screen, true);
+            set_f32(&blur, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, f.blur * f.s)?;
+            set_u32(&blur, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_BORDER_MODE_HARD.0 as u32)?;
+            let vivid = ctx.CreateEffect(&CLSID_D2D1Saturation)?;
+            vivid.SetInput(0, &blur.GetOutput()?, true);
+            set_f32(&vivid, D2D1_SATURATION_PROP_SATURATION.0 as u32, f.vivid)?;
+            let (x, y) = (at.x as f32, at.y as f32);
+            let area = D2D_RECT_F { left: x, top: y, right: x + size.0 as f32, bottom: y + size.1 as f32 };
+            ctx.DrawImage(
+                &vivid.GetOutput()?,
+                Some(&D2D_POINT_2F { x: off.x as f32, y: off.y as f32 }),
+                Some(&area),
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_COPY,
+            );
+            Ok(())
+        })();
+        interop.EndDraw()?;
+        result
     }
 }
 
@@ -212,6 +353,17 @@ impl Drop for Liquid {
         let _ = self.pool.RemoveFrameArrived(self.token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
+        let me = self.hwnd.0 as isize;
+        FEEDS.with(|f| f.borrow_mut().retain(|f| f.try_borrow().map(|f| f.hwnd != me).unwrap_or(true)));
+        if FEEDS.with(|f| f.borrow().is_empty()) {
+            // Liquid glass is off: the pop-ups go back to Windows' blur, and to screenshots.
+            DEVICE.with(|d| *d.borrow_mut() = None);
+            for (k, _) in AREAS.with(|a| std::mem::take(&mut *a.borrow_mut())) {
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(HWND(k as *mut _), WDA_NONE);
+                }
+            }
+        }
         unsafe {
             let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
         }

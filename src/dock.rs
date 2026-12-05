@@ -343,8 +343,7 @@ impl Dock {
                 self.liquid = crate::liquid::Liquid::new(&c, self.hwnd, m.s).ok();
             }
             if let Some(l) = self.liquid.as_mut() {
-                l.blur = self.cfg.liquid_blur;
-                l.vivid = self.cfg.liquid_vivid;
+                l.set_look(self.cfg.liquid_blur, self.cfg.liquid_vivid);
                 l.redraw();
             }
         } else {

@@ -301,6 +301,7 @@ impl Preview {
 
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, win_x, win_y, win_w, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            crate::liquid::refresh();
         }
         self.win_x = win_x;
         self.win_w = win_w;
