@@ -21,6 +21,7 @@ mod jumplist;
 mod tiles;
 mod calendar;
 mod effects;
+mod frames;
 mod notes;
 mod ghost;
 mod overflow;
@@ -28,6 +29,7 @@ mod quick;
 mod settings;
 mod status;
 mod tray;
+mod traymenu;
 mod snapshot;
 mod taskbar;
 

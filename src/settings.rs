@@ -26,8 +26,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-const TIMER_ANIM: usize = 1;
 const TIMER_SAVE: usize = 2;
+/// Posted once per frame of the display while something moves.
+const WM_APP_FRAME: u32 = WM_APP + 43;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const NAV_W: f32 = 280.0;
 
@@ -238,6 +239,9 @@ struct Settings {
     dark: bool,
     accent: D2D1_COLOR_F,
     last_save: Instant,
+    /// Drives the animations at the display's refresh rate, and when the last frame was.
+    frames: crate::frames::FrameClock,
+    anim_last: Option<Instant>,
     save_pending: bool,
     tracking: bool,
 }
@@ -381,6 +385,8 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             dark,
             accent,
             last_save: Instant::now(),
+            frames: crate::frames::FrameClock::new(),
+            anim_last: None,
             save_pending: false,
             tracking: false,
         })
@@ -889,20 +895,24 @@ impl Settings {
     }
 
     fn start_anim(&self) {
-        unsafe {
-            SetTimer(self.hwnd, TIMER_ANIM, 15, None);
-        }
+        self.frames.start(self.hwnd, WM_APP_FRAME);
     }
 
     /// One animation frame: knobs slide, the selection pill glides, scrolling eases.
     fn tick(&mut self) {
+        // Eases by time, not frames, so it feels the same at any refresh rate: each 1/64 s
+        // closes 28% of the gap.
+        let now = Instant::now();
+        let dt = self.anim_last.map_or(1000.0 / 240.0, |t| now.duration_since(t).as_secs_f32() * 1000.0).min(50.0);
+        self.anim_last = Some(now);
+        let k = 1.0 - (1.0f32 - 0.28).powf(dt / 15.625);
         let mut busy = false;
         let mut ease = |v: &mut f32, target: f32, snap: f32| {
             let d = target - *v;
             if d.abs() < snap {
                 *v = target;
             } else {
-                *v += d * 0.28;
+                *v += d * k;
                 busy = true;
             }
         };
@@ -916,9 +926,8 @@ impl Settings {
         self.knobs.retain(|k| k.1 != 0.0 && k.1 != 1.0);
         self.repaint();
         if !busy {
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_ANIM);
-            }
+            self.frames.stop();
+            self.anim_last = None;
         }
     }
 
@@ -1174,11 +1183,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(|s| s.on_wheel(delta));
                 LRESULT(0)
             }
+            WM_APP_FRAME => {
+                with(|s| {
+                    s.frames.arrived();
+                    s.tick();
+                });
+                LRESULT(0)
+            }
             WM_TIMER => {
                 match wp.0 {
-                    TIMER_ANIM => {
-                        with(|s| s.tick());
-                    }
                     TIMER_SAVE => {
                         let _ = KillTimer(hwnd, TIMER_SAVE);
                         with(|s| {

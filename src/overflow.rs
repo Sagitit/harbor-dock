@@ -549,10 +549,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 .flatten();
                 if let Some((key, at)) = target {
                     if msg == WM_RBUTTONUP {
-                        // Like Windows: the app's menu opens over the panel, which stays until
-                        // the menu takes the front.
-                        with(|o| o.menu_pid = crate::tray::owner_pid(&key));
-                        crate::tray::click(&key, crate::tray::Click::Right, at);
+                        // The app's menu shows as glass above the dock (the panel makes way).
+                        if let Some((engine, owner, dock_top)) = with(|o| (o.gfx.engine(), o.hwnd, o.dock_top)) {
+                            close();
+                            crate::traymenu::right_click(&engine, owner, &key, at, at.x, dock_top);
+                        }
                     } else {
                         close();
                         crate::tray::click(&key, crate::tray::Click::Left, at);

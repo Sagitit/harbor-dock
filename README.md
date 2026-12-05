@@ -21,6 +21,8 @@ engine (the same GPU animation layer WinUI is built on).
   settings; the rest wait behind the ^ button, in a small popup like Windows' (click, right-click
   and tooltips go to the app). Drag an icon out of the popup onto the dock to keep it next to
   the clock, or drag one off the island to hide it again (Windows' taskbar settings follow).
+  Right-click a tray icon and its app's menu opens as a glass menu too, for apps that use
+  Windows' standard menus (apps that draw their own menus show them as usual).
   The network, volume and battery icons open the dock's own Quick Settings: buttons for Wi-Fi,
   Bluetooth, mute, HDR, dark mode, night light, screen snip, project, cast, accessibility and live
   captions (the pencil picks which ones show; right-click one for its settings page), brightness

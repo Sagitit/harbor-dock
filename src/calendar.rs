@@ -53,7 +53,7 @@ const WM_APP_NOTES: u32 = WM_APP + 41;
 const RISE_MS: u32 = 300;
 const SINK_MS: u32 = 180;
 const TIMER_HIDE: usize = 1;
-/// Posted once per frame of the display while cards move (see [`Frames`]).
+/// Posted once per frame of the display while cards move (see [`crate::frames`]).
 const WM_APP_FRAME: u32 = WM_APP + 42;
 /// A dismissed card slides off and fades for OUT_MS (with "Clear all" each card starts
 /// STAGGER_MS after the one above it), then the rest close up over CLOSE_MS.
@@ -99,37 +99,6 @@ fn swipe_fade(dx: f32, card_w: f32) -> f32 {
     (1.0 - dx.abs() / card_w * 0.8).clamp(0.0, 1.0)
 }
 
-/// A frame clock in step with the display (240 Hz on a 240 Hz screen): a thread waits for
-/// each frame Windows composes and posts WM_APP_FRAME, one at a time.
-struct Frames;
-static FRAMES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static FRAME_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-impl Frames {
-    fn start(hwnd: HWND) {
-        use std::sync::atomic::Ordering;
-        if FRAMES_ON.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let h = hwnd.0 as isize;
-        std::thread::spawn(move || {
-            while FRAMES_ON.load(Ordering::Acquire) {
-                if unsafe { DwmFlush() }.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(4));
-                }
-                if !FRAME_QUEUED.swap(true, Ordering::AcqRel) {
-                    unsafe {
-                        let _ = PostMessageW(HWND(h as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }
-        });
-    }
-
-    fn stop() {
-        FRAMES_ON.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
 
 fn ease_out(p: f32) -> f32 {
     1.0 - (1.0 - p.clamp(0.0, 1.0)).powi(3)
@@ -180,6 +149,7 @@ struct Calendar {
     /// A card being swiped with the mouse, or springing back.
     drag: Option<Drag>,
     back: Option<Back>,
+    frames: crate::frames::FrameClock,
     ease_in: CubicBezierEasingFunction,
     ease_out: CubicBezierEasingFunction,
     dwrite: IDWriteFactory,
@@ -419,6 +389,7 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             win_h: 0.0,
             drag: None,
             back: None,
+            frames: crate::frames::FrameClock::new(),
             ease_in,
             ease_out,
             dwrite,
@@ -667,7 +638,7 @@ impl Calendar {
         let to_nh = self.height_for(left);
         self.fx = Some(Fx { start: std::time::Instant::now(), ids, from_nh: self.nh, to_nh, from_dx });
         self.hover = None;
-        Frames::start(self.hwnd);
+        self.frames.start(self.hwnd, WM_APP_FRAME);
         self.draw();
     }
 
@@ -691,7 +662,7 @@ impl Calendar {
             }
         }
         if self.fx.is_none() && self.back.is_none() {
-            Frames::stop();
+            self.frames.stop();
         }
         self.draw();
     }
@@ -766,7 +737,7 @@ impl Calendar {
             self.leave_from(vec![d.id], d.dx.max(0.0));
         } else {
             self.back = Some(Back { id: d.id, from_dx: d.dx, start: std::time::Instant::now() });
-            Frames::start(self.hwnd);
+            self.frames.start(self.hwnd, WM_APP_FRAME);
         }
         true
     }
@@ -1132,8 +1103,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_APP_FRAME => {
-                FRAME_QUEUED.store(false, std::sync::atomic::Ordering::Release);
-                with(|c| c.tick());
+                with(|c| {
+                    c.frames.arrived();
+                    c.tick();
+                });
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_HIDE => {

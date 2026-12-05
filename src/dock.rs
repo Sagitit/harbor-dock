@@ -2413,7 +2413,11 @@ impl Dock {
                 crate::overflow::toggle(&self.gfx.engine(), zone, dock_top);
                 self.redraw_status();
             }
-            Some(Zone::Tray(key)) => crate::tray::click(&key, if right { crate::tray::Click::Right } else { crate::tray::Click::Left }, at),
+            Some(Zone::Tray(key)) if right => {
+                self.on_mouse_leave();
+                crate::traymenu::right_click(&self.gfx.engine(), self.hwnd, &key, at, (zone.left + zone.right) / 2, dock_top);
+            }
+            Some(Zone::Tray(key)) => crate::tray::click(&key, crate::tray::Click::Left, at),
             Some(Zone::System) if !right => {
                 self.on_mouse_leave();
                 crate::quick::toggle(&self.gfx.engine(), zone, dock_top);
