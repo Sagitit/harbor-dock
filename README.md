@@ -1,96 +1,143 @@
-# Harbor Dock (prototype)
+<div align="center">
 
-A lightweight, macOS/GNOME-style dock for Windows 11, written in Rust on the Windows Composition
-engine (the same GPU animation layer WinUI is built on).
+<img src="assets/icon-256.png" width="112" alt="Harbor Dock icon">
+
+# Harbor Dock
+
+**A fast, glassy, macOS-style dock for Windows 11.**
+
+A single 1 MB program written in Rust, drawn on the same GPU animation engine as Windows itself.
+
+[![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](#getting-started)
+[![Rust](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#building-from-source)
+[![Latest](https://img.shields.io/github/v/release/Sagitit/harbor-dock?style=for-the-badge&label=Download&color=2ea44f)](https://github.com/Sagitit/harbor-dock/releases/latest)
+
+<br>
+
+<img src="docs/dock.png" alt="Harbor Dock at the bottom of the screen, with apps on the left and the clock and tray on a glass island beside them" width="860">
+
+</div>
+
+<br>
+
+## Highlights
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 🪟 Live window previews
+Rest the mouse on an open app to see a live picture of each of its windows. Click one to switch to it, or its × to close it.
+
+### 🧞 Magic-lamp minimize
+A minimizing window bends into a funnel and pours into its dock icon, then pours back out when you click it.
+
+### 🕒 Clock, tray and calendar
+The clock and tray icons sit on their own glass island. The calendar rises out of the dock with your notifications on top: swipe one away or clear them all.
+
+</td>
+<td width="50%" valign="top">
+
+### ⚡ Quick Settings
+Wi-Fi, Bluetooth, volume, brightness, HDR, dark mode, night light, casting and more, one click from the dock.
+
+### ✨ Glass everywhere
+Menus, tray menus (even Discord's), previews and panels are frosted glass that rises from the dock. Animations run at your screen's full refresh rate: 240 Hz on a 240 Hz monitor.
+
+### 🖥️ Built for real setups
+Auto-hide that only gets out of the way when a window needs the room, a dock on every screen, and OLED care.
+
+</td>
+</tr>
+</table>
+
+<div align="center">
+<img src="docs/menu.png" alt="A glass right-click menu rising from the dock" width="420">
+&nbsp;
+<img src="docs/settings.png" alt="The Harbor Dock settings window, styled like Windows 11 Settings" width="420">
+</div>
+
+## Getting started
+
+1. Download **HarborDock.exe** from the [latest release](https://github.com/Sagitit/harbor-dock/releases/latest). There is nothing to install.
+2. Double-click it. The dock appears at the bottom of your main screen.
+3. Right-click the dock and choose **Start with Windows** to keep it.
+
+> [!TIP]
+> Set the Windows taskbar to auto-hide, or right-click the dock and choose **Hide Windows taskbar**, so only the dock shows.
 
 ## Using it
 
-- **Run:** double-click `dist\HarborDock.exe`. The dock appears at the bottom of your main screen.
-- **Click** an app: opens it, brings it to the front, or minimizes it if it's already in front.
-  If it has several windows, clicking again cycles through them.
-- **Window previews:** rest the mouse on an open app and a live picture of each of its windows
-  pops up above it. Click a picture to switch to that window, or its Ã— to close it. Turn off in
-  the right-click menu ("Show window previews").
-- **Magic-lamp minimize:** a minimizing window bends into a funnel and pours into its dock icon;
-  click the icon and it pours back out. Turn off in the right-click menu ("Magic-lamp minimize
-  effect") to get Windows' own shrink into the icon. While it's on, Windows' own
-  minimize/maximize animation is switched off (only until the dock quits), so the two never
-  play on top of each other and maximizing is instant.
-- **Clock and tray:** the apps stay centred on screen; the clock and tray sit beside them on a
-  glass island of their own. It shows the tray icons you chose to show in Windows' taskbar
-  settings; the rest wait behind the ^ button, in a small popup like Windows' (click, right-click
-  and tooltips go to the app). Drag an icon out of the popup onto the dock to keep it next to
-  the clock, or drag one off the island to hide it again (Windows' taskbar settings follow).
-  Right-click a tray icon and its app's menu opens as a glass menu too, for apps that use
-  Windows' standard menus (apps that draw their own menus show them as usual).
-  The network, volume and battery icons open the dock's own Quick Settings: buttons for Wi-Fi,
-  Bluetooth, mute, HDR, dark mode, night light, screen snip, project, cast, accessibility and live
-  captions (the pencil picks which ones show; right-click one for its settings page), brightness
-  (when the monitor allows it) and volume sliders, and the battery. Scroll on the icons to change the volume;
-  right-click them for settings. The time and date open the
-  dock's own calendar, which rises out of the dock with your notifications on top: click one to
-  open its app, the x that appears on hover (or swipe it to the right) to dismiss it, or Clear all (arrows, the mouse wheel
-  or arrow keys change the month; its bell button opens Windows' notification centre). A small
-  dot after the time means you have notifications. Right-click the time for date/time
-  settings, Task Manager, Show desktop. Panels close when you click their icon again or click
-  elsewhere.
-  Turn off with "Show clock and tray" in the right-click menu.
-- **Middle-click:** opens a new window of that app.
-- **Drag** an icon left or right to reorder. Drag an open app (right of the divider) into the
-  pinned section to keep it in the dock. Drag a pinned icon up and off the dock (it fades)
-  and let go to remove it.
-- **Right-click** an app: its own jump list (for example Steam's recent games, Store, Library and Friends), then New window, Keep in dock / Unpin, Close window(s). The dock's menus are glass panels that rise out of the dock, with switches for on/off settings; groups such as Icon shape unfold in place.
-- **Right-click** an empty part of the dock: Customize, Customization guide, Auto-hide dock,
-  Start with Windows, Show dock on, Quit.
-- **Auto-hide:** when on, the dock slides off-screen once the mouse leaves it. Push the mouse to
-  the bottom edge of the screen, under where the dock sits, to bring it back. Works best with
-  the Windows taskbar also set to auto-hide.
-- **Smart hide** (on by default with auto-hide): the dock only hides when a window is in its way,
-  such as a maximized app. When nothing covers it, it stays visible. Turn it off in the
-  right-click menu ("Only hide when a window is in the way") to always hide.
-- **OLED care** (Settings > Behaviour > Screen, off by default): for OLED screens. The dock drifts
-  a few pixels every couple of minutes and dims after two minutes without the mouse or keyboard,
-  so nothing stays lit in one place.
-- **Icon shape:** every app icon sits on the same rounded-square tile by default, so the dock
-  looks tidy. Right-click â†’ **Icon shape** to pick Rounded square, Circle, or Original.
-- **Hide Windows taskbar:** right-click â†’ **Hide Windows taskbar** to hide it while the dock runs.
-  It comes back when you untick it or quit the dock.
-- **Several screens:** right-click the dock â†’ **Show dock on** â†’ Main display, All displays, or
-  one specific display (numbered left to right). With a dock on every display, tick
-  **Each dock shows only apps on its display** so each dock lists just the windows on that screen
-  (pinned apps always show). Docks appear and disappear by themselves as screens are plugged in
-  or removed.
+| Do this | And this happens |
+|---|---|
+| **Click** an app | Opens it, brings it to the front, or minimizes it. With several windows, each click shows the next one. |
+| **Middle-click** an app | Opens a new window. |
+| **Right-click** an app | Its jump list (for example Steam's recent games), plus New window, Keep in dock / Unpin and Close. |
+| **Drag** an icon | Reorders it. Drag an open app left of the divider to keep it, or drag a pinned icon up and off to remove it. |
+| **Right-click** the dock | Settings, Auto-hide, Start with Windows, Show dock on, Quit. |
+| **Click** the time | The calendar with your notifications. A small dot after the time means you have some. |
+| **Click** network or volume | Quick Settings. Scroll on them to change the volume. |
+| **Click** the **^** button | Hidden tray icons. Drag one onto the dock to keep it next to the clock. |
+| **Right-click** a tray icon | The app's own menu, as glass. |
+
+<details>
+<summary><b>Everything it can do</b></summary>
+
+<br>
+
+**Window previews.** Rest the mouse on an open app and a live picture of each of its windows pops up above it. Click a picture to switch to that window, or its × to close it. Turn off with "Show window previews" in the right-click menu.
+
+**Magic-lamp minimize.** A minimizing window bends into a funnel and pours into its dock icon; click the icon and it pours back out. While it's on, Windows' own minimize/maximize animation is switched off (only until the dock quits), so the two never play on top of each other and maximizing is instant. Turn off with "Magic-lamp minimize effect" to get Windows' own shrink into the icon.
+
+**Clock and tray.** The apps stay centred on screen; the clock and tray sit beside them on a glass island of their own. It shows the tray icons you chose to show in Windows' taskbar settings. The rest wait behind the ^ button, in a small popup like Windows' (click, right-click and tooltips go to the app). Drag an icon out of the popup onto the dock to keep it next to the clock, or drag one off the island to hide it again; Windows' taskbar settings follow. Right-click a tray icon and its app's menu opens as a glass menu. This works for apps that use Windows' standard menus and for apps such as Discord that draw their own; Steam's can't be read, so it keeps its own look.
+
+**Quick Settings.** The network, volume and battery icons open the dock's own Quick Settings: buttons for Wi-Fi, Bluetooth, mute, HDR, dark mode, night light, screen snip, project, cast, accessibility and live captions (the pencil picks which ones show; right-click one for its settings page), sliders for brightness (when the monitor allows it) and volume, and the battery. Right-click the icons for settings.
+
+**Calendar and notifications.** The time and date open the dock's own calendar, which rises out of the dock with your notifications on top. Click a notification to open its app. Dismiss it with the × that appears on hover or by swiping it to the right, or use Clear all. The arrows, the mouse wheel or the arrow keys change the month, and the bell opens Windows' notification centre. Right-click the time for date/time settings, Task Manager and Show desktop. Panels close when you click their icon again or click elsewhere. Turn the whole island off with "Show clock and tray".
+
+**Auto-hide.** The dock slides off-screen once the mouse leaves it. Push the mouse to the bottom edge of the screen, under the dock, to bring it back. With **smart hide** (on by default) it only hides when a window is in its way, such as a maximized app. Turn that off with "Only hide when a window is in the way" to always hide.
+
+**OLED care** (Settings › Behaviour › Screen, off by default). The dock drifts a few pixels every couple of minutes and dims after two minutes without mouse or keyboard input, so nothing stays lit in one place.
+
+**Icon shape.** Every app icon sits on the same rounded-square tile by default, so the dock looks tidy. Right-click › **Icon shape** to pick Rounded square, Circle or Original.
+
+**Hide Windows taskbar.** Right-click › **Hide Windows taskbar** to hide it while the dock runs. It comes back when you untick it or quit the dock.
+
+**Several screens.** Right-click › **Show dock on** › Main display, All displays, or one specific display (numbered left to right). With a dock on every display, tick **Each dock shows only apps on its display**. Each dock then lists just the windows on its screen, and pinned apps always show. Docks appear and disappear by themselves as screens are plugged in or removed.
+
+</details>
 
 ## Customizing
 
-Right-click the dock and choose **Settingsâ€¦** (or run `HarborDock.exe --settings`). The settings
-window follows Windows 11's own Settings app (Mica, light/dark theme, your accent colour), with pages
-for appearance, hiding, the clock and tray, animations and displays. Every change applies instantly.
+Right-click the dock and choose **Settings…** (or run `HarborDock.exe --settings`). The settings window follows Windows 11's own Settings app: Mica, light and dark themes, your accent colour. It has pages for appearance, behaviour, the clock and tray, animations and displays, and every change applies instantly.
 
-Everything is also in a plain settings file you can edit (About â†’ Settings file), and the
-**Customization guide** explains every setting in it.
+Everything is also in a plain settings file, `%APPDATA%\HarborDock\config.json` (About › Settings file). The **Customization guide** in the right-click menu explains every setting in it.
 
-Settings are stored in `%APPDATA%\HarborDock\config.json`.
-
-## Measured on this PC
+## Light on your PC
 
 | | |
 |---|---|
-| Program size | ~540 KB, a single .exe with nothing to install |
-| Memory | ~14 MB private |
-| CPU when idle | ~0% (only wakes up when windows open or close) |
+| 📦 **Size** | ~1 MB, a single .exe with nothing to install |
+| 🧠 **Memory** | ~14 MB |
+| 💤 **Idle CPU** | ~0%. It only wakes up when windows open or close, or you use it. |
 
-## Rebuilding from source
+## Building from source
 
-Needs Rust (rustup, GNU toolchain). From this folder:
+You need [Rust](https://rustup.rs) (GNU toolchain). From this folder:
 
-```
+```powershell
 cargo build --release
 ```
 
-The new .exe is written to `C:\Users\<you>\.harbor-dock-build\release\harbor-dock.exe`.
+The .exe is written to `release\harbor-dock.exe` inside the build folder set in `.cargo\config.toml`. Change that path to one on your PC; a short one avoids long-path problems on Windows.
 
-## Known limits (prototype)
+## Known limits
 
-- Bottom edge only.
+- The dock sits on the bottom edge only.
 - Jump lists show the items apps add themselves; Windows' own recent-files lists aren't read yet.
+- Steam's tray menu keeps its own look (Steam turns off the accessibility interface needed to read it).
+
+<div align="center">
+<br>
+<sub>Made for Windows 11 · Rust + Windows Composition</sub>
+</div>
