@@ -296,6 +296,16 @@ pub enum Click {
     Hover,
 }
 
+/// The process that owns an icon, or 0.
+pub fn owner_pid(key: &str) -> u32 {
+    let Some(owner) = ICONS.with(|i| i.borrow().iter().find(|t| t.key == key).map(|t| t.owner)) else {
+        return 0;
+    };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)) };
+    pid
+}
+
 /// Sends an icon's app the messages the taskbar sends when its icon is clicked.
 /// `at` is the icon's centre on screen (where the app opens its menu or window).
 pub fn click(key: &str, kind: Click, at: POINT) {
@@ -473,6 +483,12 @@ unsafe fn on_icon_message(b: &[u8]) -> bool {
         Some(g) => format!("guid:{}", g.iter().map(|x| format!("{x:02x}")).collect::<String>()),
         None => format!("{hwnd:x}:{uid}"),
     };
+    if let Ok(path) = std::env::var("HARBOR_TRAY_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "cmd={cmd} key={key} flags={flags:#x} state={:?} mask={:?} exe={}", field(280), field(284), crate::apps::window_exe(owner));
+        }
+    }
     let mut changed = false;
     let mut kept = false;
     let mut added = false;

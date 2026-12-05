@@ -33,7 +33,7 @@ engine (the same GPU animation layer WinUI is built on).
   pinned section to keep it in the dock. Drag a pinned icon up and off the dock (it fades)
   and let go to remove it.
 - **Right-click** an app: New window, Keep in dock / Unpin, Close window(s).
-- **Right-click** anywhere on the dock: Customize, Customization guide, Auto-hide dock,
+- **Right-click** an empty part of the dock: Customize, Customization guide, Auto-hide dock,
   Start with Windows, Show dock on, Quit.
 - **Auto-hide:** when on, the dock slides off-screen once the mouse leaves it. Push the mouse to
   the bottom edge of the screen, under where the dock sits, to bring it back. Works best with

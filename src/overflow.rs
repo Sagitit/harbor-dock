@@ -32,6 +32,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const RISE_MS: u32 = 240;
 const SINK_MS: u32 = 150;
 const TIMER_HIDE: usize = 1;
+/// Watches an app's right-click menu, so the panel stays while the menu is up.
+const TIMER_MENU: usize = 2;
 const RADIUS: f32 = 8.0;
 
 struct Overflow {
@@ -60,6 +62,8 @@ struct Overflow {
     down: Option<(f32, f32)>,
     /// The icon being dragged out (to show it next to the clock).
     dragging: Option<String>,
+    /// The app whose right-click menu may be open (its process id), or 0.
+    menu_pid: u32,
 }
 
 thread_local! {
@@ -115,6 +119,10 @@ pub fn close() {
             return None;
         }
         o.open = false;
+        o.menu_pid = 0;
+        unsafe {
+            let _ = KillTimer(o.hwnd, TIMER_MENU);
+        }
         o.animate(false);
         Some(o.hwnd)
     })
@@ -243,6 +251,7 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
             tracking: false,
             down: None,
             dragging: None,
+            menu_pid: 0,
         })
     }
 }
@@ -542,11 +551,28 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if msg == WM_RBUTTONUP {
                         // Like Windows: the app's menu opens over the panel, which stays until
                         // the menu takes the front.
+                        with(|o| o.menu_pid = crate::tray::owner_pid(&key));
                         crate::tray::click(&key, crate::tray::Click::Right, at);
                     } else {
                         close();
                         crate::tray::click(&key, crate::tray::Click::Left, at);
                     }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_MENU => {
+                let pid = with(|o| o.menu_pid).unwrap_or(0);
+                let fg = GetForegroundWindow();
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                let menu_up = FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool());
+                if fg == hwnd {
+                    let _ = KillTimer(hwnd, TIMER_MENU);
+                } else if !(pid != 0 && (fg_pid == pid || menu_up)) {
+                    // The menu is gone and something else is in front.
+                    let _ = KillTimer(hwnd, TIMER_MENU);
+                    with(|o| o.menu_pid = 0);
+                    close();
                 }
                 LRESULT(0)
             }
@@ -560,7 +586,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_ACTIVATE => {
                 // Another window came to the front: like any flyout, go away.
                 if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                    close();
+                    if with(|o| o.menu_pid).unwrap_or(0) != 0 {
+                        // Probably the menu of the icon just right-clicked: stay while it's up.
+                        SetTimer(hwnd, TIMER_MENU, 150, None);
+                    } else {
+                        close();
+                    }
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_MENU);
                 }
                 LRESULT(0)
             }

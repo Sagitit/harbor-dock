@@ -1600,8 +1600,9 @@ impl Dock {
                     let text = if n == 1 { "Close window".to_string() } else { format!("Close all {n} windows") };
                     let _ = AppendMenuW(menu, MF_STRING, CLOSE, &HSTRING::from(text));
                 }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             }
+            // The dock's own settings only when you right-click the dock itself, not an app.
+            if item.is_none() {
             let _ = AppendMenuW(menu, MF_STRING, CUSTOMIZE, w!("Settings..."));
             let _ = AppendMenuW(menu, MF_STRING, HELP, w!("Customization guide"));
             let startup_flag = if startup_enabled() { MF_CHECKED } else { MF_UNCHECKED };
@@ -1660,6 +1661,7 @@ impl Dock {
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit Harbor Dock"));
+            }
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(self.hwnd);

@@ -424,6 +424,23 @@ pub fn foreground_is_fullscreen(monitor: RECT) -> bool {
             return false;
         }
         let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let ex = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+        // Tray apps (Discord, Steam...) bring a hidden or see-through helper window to the front
+        // to open their menus: that's not a full-screen game or video.
+        if !IsWindowVisible(fg).as_bool() || cls == "#32768" || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0 {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+            return false;
+        }
+        if ex & WS_EX_LAYERED.0 != 0 {
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(fg, None, Some(&mut alpha), Some(&mut flags)).is_ok() && flags.0 & LWA_ALPHA.0 != 0 && alpha < 16 {
+                return false;
+            }
+        }
         let borderless = style & WS_CAPTION.0 != WS_CAPTION.0;
         borderless && r.left <= monitor.left && r.top <= monitor.top && r.right >= monitor.right && r.bottom >= monitor.bottom
     }
