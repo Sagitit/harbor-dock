@@ -42,7 +42,9 @@ const PAGES: [(&str, &str); 6] = [
 ];
 
 /// Dock background presets: id, name, colour, blur.
-const BACKGROUNDS: [(&str, &str, &str, bool); 4] = [
+const BACKGROUNDS: [(&str, &str, &str, bool); 6] = [
+    ("system", "Follow device (dark or light glass)", "system", true),
+    ("liquid", "Liquid glass", "liquid", true),
     ("dark", "Dark glass", "#1C1C1E66", true),
     ("light", "Light glass", "#F2F2F799", true),
     ("clear", "Clear glass", "#FFFFFF14", true),

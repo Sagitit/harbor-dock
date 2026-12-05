@@ -143,10 +143,14 @@ impl Config {
             Ok(text) => match serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}')) {
                 Ok(cfg) => (cfg.sanitized(), text),
                 // A typo in the file must not kill the dock: keep defaults but don't overwrite the file.
-                Err(_) => (Config { pinned: default_pins(), ..Config::default() }, text),
+                // Damaged (say, by a power cut): the copy from the save before, else defaults.
+                Err(_) => match backup() {
+                    Some(cfg) => (cfg.sanitized(), text),
+                    None => (Config { pinned: default_pins(), ..Config::default() }, text),
+                },
             },
             Err(_) => {
-                let cfg = Config { pinned: default_pins(), ..Config::default() };
+                let cfg = backup().map(Config::sanitized).unwrap_or_else(|| Config { pinned: default_pins(), ..Config::default() });
                 let text = cfg.save();
                 write_help_file();
                 (cfg, text)
@@ -157,7 +161,7 @@ impl Config {
     pub fn save(&self) -> String {
         let _ = std::fs::create_dir_all(config_dir());
         let text = serde_json::to_string_pretty(self).unwrap_or_default();
-        let _ = std::fs::write(config_path(), &text);
+        write_safely(&config_path(), &text);
         text
     }
 
@@ -176,6 +180,33 @@ impl Config {
     }
 }
 
+/// Writes the settings so a power cut can't lose or damage them: to a new file, forced onto
+/// the disk, then swapped in. The copy it replaces is kept as config.json.bak.
+fn write_safely(path: &Path, text: &str) {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    let ok = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    if ok.is_err() {
+        let _ = std::fs::write(path, text);
+        return;
+    }
+    // Only a file that reads back as settings becomes the backup.
+    if std::fs::read_to_string(path).is_ok_and(|t| serde_json::from_str::<Config>(t.trim_start_matches('\u{feff}')).is_ok()) {
+        let _ = std::fs::copy(path, path.with_extension("json.bak"));
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn backup() -> Option<Config> {
+    let text = std::fs::read_to_string(config_path().with_extension("json.bak")).ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
 /// Parses "#RRGGBB" or "#RRGGBBAA" into (r, g, b, a).
 pub fn parse_color(s: &str, fallback: (u8, u8, u8, u8)) -> (u8, u8, u8, u8) {
     let h = s.trim().trim_start_matches('#');
@@ -184,6 +215,35 @@ pub fn parse_color(s: &str, fallback: (u8, u8, u8, u8)) -> (u8, u8, u8, u8) {
         6 => (|| Some((byte(0)?, byte(2)?, byte(4)?, 255)))().unwrap_or(fallback),
         8 => (|| Some((byte(0)?, byte(2)?, byte(4)?, byte(6)?)))().unwrap_or(fallback),
         _ => fallback,
+    }
+}
+
+/// How the dock's glass looks, worked out from `background_color`, which is a colour or one of
+/// the words "system" (dark or light glass, following Windows' theme) and "liquid".
+pub struct Glass {
+    pub tint: (u8, u8, u8, u8),
+    pub border: (u8, u8, u8, u8),
+    pub blur: bool,
+    /// Liquid glass: nearly clear, with a bright rim and a shine across the top.
+    pub liquid: bool,
+    /// A light glass: text and dots on it are drawn dark.
+    pub light: bool,
+}
+
+pub const DARK_GLASS: (u8, u8, u8, u8) = (28, 28, 30, 102);
+pub const LIGHT_GLASS: (u8, u8, u8, u8) = (242, 242, 247, 153);
+
+impl Config {
+    pub fn glass(&self) -> Glass {
+        let border = parse_color(&self.border_color, (255, 255, 255, 46));
+        let (tint, liquid) = match self.background_color.trim().to_lowercase().as_str() {
+            "system" => (if crate::tiles::dark_mode() { DARK_GLASS } else { LIGHT_GLASS }, false),
+            "liquid" => ((24, 24, 28, 40), true),
+            c => (parse_color(c, DARK_GLASS), false),
+        };
+        let (r, g, b, a) = tint;
+        let light = a >= 96 && 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 160.0;
+        Glass { tint, border, blur: self.background_blur || liquid, liquid, light }
     }
 }
 
@@ -239,6 +299,7 @@ SETTINGS
   background_blur    true = frosted glass, false = plain colour.
   background_color   Colour as #RRGGBBAA. The last two digits are opacity (00 clear, FF solid).
                      Dark glass: #1C1C1E66   Light glass: #F2F2F799   Solid black: #000000FF
+                     Or a word: "system" (dark or light glass, following Windows) or "liquid".
   border_color       Outline colour (#RRGGBBAA). Use #00000000 for no outline.
   indicator_color    Colour of the dot under running apps.
   show_labels        true/false: show app names when hovering.

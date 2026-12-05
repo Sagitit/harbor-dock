@@ -523,6 +523,8 @@ pub struct StatusLook<'a> {
     pub dot: bool,
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
+    /// Light glass: draw dark instead of white.
+    pub ink: bool,
 }
 
 impl Gfx {
@@ -585,7 +587,8 @@ impl Gfx {
             let result = (|| -> Result<()> {
                 let (ox, oy) = (off.x as f32, off.y as f32);
                 let first = look.overflow as usize;
-                let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a }, None);
+                let v = if look.ink { 0.0 } else { 1.0 };
+                let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: v, g: v, b: v, a }, None);
                 // Hover highlight (WinUI subtle fill), pill-shaped like the taskbar's.
                 let pill_h = (h - 14.0 * s).min(44.0 * s);
                 let pill_top = (h - pill_h) / 2.0;
@@ -990,7 +993,9 @@ pub fn panel_tint(dark: bool) -> Color {
     if !dark {
         return Color { A: 170, R: 243, G: 243, B: 243 };
     }
-    let cfg = crate::config::Config::load().0;
-    let (r, g, b, a) = crate::config::parse_color(&cfg.background_color, (28, 28, 30, 102));
+    let look = crate::config::Config::load().0.glass();
+    // Light or nearly clear dock glass: the panels keep the dark glass, so their text reads.
+    let (r, g, b, a) = if look.light { crate::config::DARK_GLASS } else { look.tint };
+    let a = a.max(102);
     Color { A: a, R: r, G: g, B: b }
 }

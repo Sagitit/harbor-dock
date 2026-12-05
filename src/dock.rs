@@ -368,7 +368,7 @@ impl Dock {
         let right = "(g.R + g.H * (g.MR - g.R))";
         bind(&c, &plate, "Offset", &format!("Vector3({left}, {}, 0)", m.win_h - m.plate_h), &[("g", &g)])?;
         bind(&c, &plate, "Size", &format!("Vector2({right} - {left}, {})", m.plate_h), &[("g", &g)])?;
-        let border_col = parse_color(&self.cfg.border_color, (255, 255, 255, 46));
+        let border_col = self.cfg.glass().border;
         // The whole dock slides down/up as one piece for auto-hide.
         self.tucked = false;
         root.SetOffset(v3(0.0, 0.0, 0.0))?;
@@ -376,7 +376,8 @@ impl Dock {
         root.Children()?.InsertAtTop(&plate)?;
 
         let sep = c.CreateSpriteVisual()?;
-        sep.SetBrush(&c.CreateColorBrushWithColor(color((border_col.0, border_col.1, border_col.2, border_col.3.max(60))))?)?;
+        let sep_col = if self.cfg.glass().light { (0, 0, 0, 56) } else { (border_col.0, border_col.1, border_col.2, border_col.3.max(60)) };
+        sep.SetBrush(&c.CreateColorBrushWithColor(color(sep_col))?)?;
         let sep_size = v2(m.s.max(1.0).round(), (m.base * 0.62).round());
         sep.SetSize(sep_size)?;
         sep.SetOpacity(0.0)?;
@@ -450,7 +451,12 @@ impl Dock {
         let dot = c.CreateSpriteVisual()?;
         let d = (4.0 * m.s).round();
         dot.SetSize(v2(d, d))?;
-        dot.SetBrush(&c.CreateColorBrushWithColor(color(parse_color(&self.cfg.indicator_color, (255, 255, 255, 224))))?)?;
+        // The usual white dot would vanish on light glass: dark there.
+        let mut dot_col = parse_color(&self.cfg.indicator_color, (255, 255, 255, 224));
+        if self.cfg.glass().light && dot_col.0 > 200 && dot_col.1 > 200 && dot_col.2 > 200 {
+            dot_col = (0, 0, 0, 190);
+        }
+        dot.SetBrush(&c.CreateColorBrushWithColor(color(dot_col))?)?;
         dot.SetClip(&c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, d, d, v2(d / 2.0, d / 2.0), v2(d / 2.0, d / 2.0), v2(d / 2.0, d / 2.0), v2(d / 2.0, d / 2.0))?)?;
         dot.SetOpacity(0.0)?;
         let label = self.label.clone().expect("scene built");
@@ -2073,7 +2079,8 @@ impl Dock {
         // Windows draws rounded clips and shapes with jagged corners here, so every layer is
         // cut by a smooth rounded shape drawn by Direct2D and stretched to fit (a nine-grid).
         let mask: CompositionBrush = self.gfx.rounded_brush(r, None)?.cast()?;
-        if self.cfg.background_blur {
+        let look = self.cfg.glass();
+        if look.blur {
             if let Ok(backdrop) = c.CreateHostBackdropBrush() {
                 let blur = c.CreateSpriteVisual()?;
                 // The blur goes through an alpha-mask effect (Windows' mask brush won't take it).
@@ -2097,12 +2104,16 @@ impl Dock {
         }
         let tint = c.CreateSpriteVisual()?;
         let tint_brush = c.CreateMaskBrush()?;
-        tint_brush.SetSource(&c.CreateColorBrushWithColor(color(parse_color(&self.cfg.background_color, (28, 28, 30, 102))))?)?;
+        tint_brush.SetSource(&c.CreateColorBrushWithColor(color(look.tint))?)?;
         tint_brush.SetMask(&mask)?;
         tint.SetBrush(&tint_brush)?;
         tint.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         plate.Children()?.InsertAtTop(&tint)?;
-        let border_col = parse_color(&self.cfg.border_color, (255, 255, 255, 46));
+        if look.liquid {
+            self.liquid_shine(&plate, &mask, r, m.s)?;
+            return Ok(plate);
+        }
+        let border_col = look.border;
         if border_col.3 > 0 {
             let thick = m.s.max(1.0).round();
             let border = c.CreateSpriteVisual()?;
@@ -2111,6 +2122,40 @@ impl Dock {
             plate.Children()?.InsertAtTop(&border)?;
         }
         Ok(plate)
+    }
+
+    /// Liquid glass's light: a soft shine across the top of the glass, and a bright rim that
+    /// catches the light along the top edge and fades down the sides.
+    fn liquid_shine(&self, plate: &ContainerVisual, mask: &CompositionBrush, r: f32, s: f32) -> Result<()> {
+        let c = &self.gfx.compositor;
+        let gradient = |stops: &[(f32, u8)]| -> Result<CompositionLinearGradientBrush> {
+            let g = c.CreateLinearGradientBrush()?;
+            g.SetStartPoint(v2(0.0, 0.0))?;
+            g.SetEndPoint(v2(0.0, 1.0))?;
+            for &(at, a) in stops {
+                g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, windows::UI::Color { A: a, R: 255, G: 255, B: 255 })?)?;
+            }
+            Ok(g)
+        };
+        // The shine, cut to the glass's rounded shape.
+        let shine = c.CreateSpriteVisual()?;
+        let shine_brush = c.CreateMaskBrush()?;
+        shine_brush.SetSource(&gradient(&[(0.0, 46), (0.45, 10), (1.0, 0)])?)?;
+        shine_brush.SetMask(mask)?;
+        shine.SetBrush(&shine_brush)?;
+        shine.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        plate.Children()?.InsertAtTop(&shine)?;
+        // The rim: a bright outline, faded by a top-to-bottom gradient (a little light at the
+        // bottom too, as if it came through the glass).
+        let thick = (1.2 * s).max(1.0);
+        let rim = c.CreateSpriteVisual()?;
+        let rim_brush = c.CreateMaskBrush()?;
+        rim_brush.SetSource(&self.gfx.rounded_brush(r, Some((thick, windows::UI::Color { A: 255, R: 255, G: 255, B: 255 })))?)?;
+        rim_brush.SetMask(&gradient(&[(0.0, 190), (0.5, 40), (1.0, 90)])?)?;
+        rim.SetBrush(&rim_brush)?;
+        rim.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        plate.Children()?.InsertAtTop(&rim)?;
+        Ok(())
     }
 
     fn make_status(&mut self) -> Result<()> {
@@ -2180,6 +2225,7 @@ impl Dock {
             dot: crate::notes::count() > 0,
             hover: st.hover,
             pressed: st.pressed,
+            ink: self.cfg.glass().light,
         };
         let look_dot = look.dot;
         // The clock and tray grow and shrink with the dock (sized for the default 52 px icons).
