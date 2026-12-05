@@ -565,7 +565,8 @@ impl Gfx {
         // Room either side of the time for the notifications dot (it sits just after the time).
         let clock_w = (dw.max(tw + 20.0 * s) + 8.0 * s).ceil();
         zones.push([x, x + clock_w]);
-        x += clock_w + 6.0 * s;
+        // The clock ends as far from the right edge as the first icon starts from the left.
+        x += clock_w + 10.0 * s;
         (x.ceil(), zones)
     }
 
