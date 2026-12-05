@@ -13,7 +13,7 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Snapshots are kept small: they're only shown at preview size.
-const MAX_W: i32 = 960;
+const MAX_W: i32 = 1920;
 
 pub struct Snap {
     /// Premultiplied BGRA (fully opaque).
@@ -69,7 +69,22 @@ fn owner_pid(hwnd: HWND) -> u32 {
 
 /// Saves a snapshot to disk in the background: [pid, w, h] then the pixels.
 fn save(hwnd: HWND, snap: &Snap) {
-    let (pid, w, h, pixels, key) = (owner_pid(hwnd), snap.w, snap.h, snap.pixels.clone(), hwnd.0 as isize);
+    // On disk at preview size (every other pixel of a large one): that's all it's needed for.
+    let (pid, key) = (owner_pid(hwnd), hwnd.0 as isize);
+    let (w, h, pixels) = if snap.w > 960 {
+        let (w2, h2) = (snap.w / 2, snap.h / 2);
+        let mut px = Vec::with_capacity((w2 * h2 * 4) as usize);
+        for y in 0..h2 {
+            let row = (y * 2 * snap.w * 4) as usize;
+            for x in 0..w2 {
+                let i = row + (x * 2 * 4) as usize;
+                px.extend_from_slice(&snap.pixels[i..i + 4]);
+            }
+        }
+        (w2, h2, px)
+    } else {
+        (snap.w, snap.h, snap.pixels.clone())
+    };
     std::thread::spawn(move || {
         let dir = folder();
         let _ = std::fs::create_dir_all(&dir);

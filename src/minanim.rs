@@ -23,8 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 /// Strips are about this many pixels tall: thinner = smoother curve.
-const STRIP_PX: f32 = 6.0;
-const MAX_STRIPS: usize = 140;
+const STRIP_PX: f32 = 2.0;
+const MAX_STRIPS: usize = 520;
 /// Length of the whole effect.
 const DURATION_MS: u32 = 420;
 /// Share of the effect spent bending before the slide starts.
@@ -293,6 +293,8 @@ impl Lamp {
             brush.SetStretch(CompositionStretch::Fill)?;
             let strip = c.CreateSpriteVisual()?;
             strip.SetBrush(&brush)?;
+            // Soft edges: the funnel's sides come out smooth, not stepped.
+            strip.SetBorderMode(CompositionBorderMode::Soft)?;
 
             let (ys, ye) = (wy + i as f32 * hs, iy + i as f32 * he);
             // Where the strip is and how wide, at progress p.
