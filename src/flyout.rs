@@ -78,6 +78,11 @@ thread_local! {
     static CLOSE_SOON: Cell<Option<Panel>> = const { Cell::new(None) };
 }
 
+/// Is a panel the dock opened still up (or on its way)?
+pub fn active() -> bool {
+    OPEN.with(|o| o.try_borrow().ok().is_some_and(|o| o.is_some()))
+}
+
 /// Opens a panel above `zone` (or closes it if it's already open: clicking the icon again).
 pub fn open(panel: Panel, zone: RECT, dock_top: i32) {
     if panel.is_open() {
@@ -173,10 +178,11 @@ fn place(h: HWND, o: &Open) {
         let (y, height) = match o.panel {
             // Quick Settings lays itself out for the screen minus a taskbar (48 px), whatever its
             // window's size, so the window keeps that height and moves up instead: its drawing
-            // stops ~14 px above the window's bottom, and should end 10 px above the dock.
+            // stops ~14 px above the window's bottom, and ends 16 px above the dock, so the
+            // shadow Windows draws under it (~13 px) falls on the desktop, not on the dock.
             Panel::QuickSettings => {
                 let height = full - (48.0 * s) as i32;
-                let bottom = o.dock_top - (10.0 * s) as i32 + (14.4 * s) as i32;
+                let bottom = o.dock_top - (16.0 * s) as i32 + (14.4 * s) as i32;
                 (bottom - height, height)
             }
             // The notification centre fills the whole screen's height and animates itself; moving

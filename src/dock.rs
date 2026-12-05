@@ -852,7 +852,10 @@ impl Dock {
         let Some(label) = self.label.clone() else { return };
         // The previews show the app's windows with their titles, so the name label steps aside.
         let m = self.metrics();
-        let active = self.hovering && !self.preview_visible();
+        // A panel opened from the dock (calendar, hidden icons, Quick Settings…) is what you're
+        // looking at now: no labels behind it.
+        let panel_open = crate::calendar::is_open() || crate::overflow::is_open() || crate::flyout::active();
+        let active = self.hovering && !self.preview_visible() && !panel_open;
         // (identity, text, centre x, top of what it labels)
         let target = if !active {
             None
@@ -2257,7 +2260,10 @@ impl Dock {
                 self.redraw_status();
             }
             Some(Zone::Tray(key)) => crate::tray::click(&key, if right { crate::tray::Click::Right } else { crate::tray::Click::Left }, at),
-            Some(Zone::System) if !right => crate::flyout::open(crate::flyout::Panel::QuickSettings, zone, dock_top),
+            Some(Zone::System) if !right => {
+                crate::flyout::open(crate::flyout::Panel::QuickSettings, zone, dock_top);
+                self.update_label();
+            }
             Some(Zone::Clock) if !right => {
                 self.on_mouse_leave();
                 crate::calendar::toggle(&self.gfx.engine(), zone, dock_top);
