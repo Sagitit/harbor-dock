@@ -278,21 +278,18 @@ impl Lamp {
         let linear = c.CreateLinearEasingFunction()?;
         // The picture goes to the graphics card once; each strip shows its own rows of it.
         let picture = self.gfx.image_surface(&snap.pixels, snap.w, snap.h)?;
-        let whole = c.CreateSpriteVisual()?;
-        let whole_brush = c.CreateSurfaceBrushWithSurface(&picture)?;
-        whole_brush.SetStretch(CompositionStretch::Fill)?;
-        whole.SetBrush(&whole_brush)?;
-        whole.SetSize(v2(snap.w as f32, snap.h as f32))?;
         for i in 0..n {
-            // This strip's rows of the snapshot.
+            // This strip's rows of the snapshot: the shared picture, shifted up so they show.
+            // Each strip keeps its rows' own size and is only scaled, which is cheap for the
+            // graphics card: nothing is redrawn while the effect plays.
             let r0 = (i * snap.h as usize) / n;
             let r1 = (((i + 1) * snap.h as usize) / n).max(r0 + 1).min(snap.h as usize);
-            let rows = c.CreateVisualSurface()?;
-            rows.SetSourceVisual(&whole)?;
-            rows.SetSourceOffset(v2(0.0, r0 as f32))?;
-            rows.SetSourceSize(v2(snap.w as f32, (r1 - r0) as f32))?;
-            let brush = c.CreateSurfaceBrushWithSurface(&rows)?;
-            brush.SetStretch(CompositionStretch::Fill)?;
+            let rows = (r1 - r0) as f32;
+            let brush = c.CreateSurfaceBrushWithSurface(&picture)?;
+            brush.SetStretch(CompositionStretch::None)?;
+            brush.SetHorizontalAlignmentRatio(0.0)?;
+            brush.SetVerticalAlignmentRatio(0.0)?;
+            brush.SetOffset(v2(0.0, -(r0 as f32)))?;
             let strip = c.CreateSpriteVisual()?;
             strip.SetBrush(&brush)?;
             // Soft edges: the funnel's sides come out smooth, not stepped.
@@ -300,7 +297,7 @@ impl Lamp {
 
             let (ys, ye) = (wy + i as f32 * hs, iy + i as f32 * he);
             // Where the strip is and how wide, at progress p.
-            let at = |p: f32| -> (windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector2) {
+            let at = |p: f32| -> (windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector3) {
                 let bend = (p / BEND).clamp(0.0, 1.0);
                 let slide = ((p - BEND) / (1.0 - BEND)).clamp(0.0, 1.0);
                 let y = ys + (ye - ys) * slide;
@@ -312,10 +309,10 @@ impl Lamp {
                 let k = bend * g * g * g * (g * (g * 6.0 - 15.0) + 10.0);
                 let w = ww + (iw - ww) * k;
                 let cx = wcx + (icx - wcx) * k;
-                (v3(cx - w / 2.0, y, 0.0), v2(w, h + 1.0))
+                (v3(cx - w / 2.0, y, 0.0), v3(w / snap.w as f32, (h + 1.0) / rows, 1.0))
             };
             let offset = c.CreateVector3KeyFrameAnimation()?;
-            let size = c.CreateVector2KeyFrameAnimation()?;
+            let size = c.CreateVector3KeyFrameAnimation()?;
             for s in 0..=STEPS {
                 let t = s as f32 / STEPS as f32;
                 let e = ease(t);
@@ -325,8 +322,9 @@ impl Lamp {
             }
             let (o, z) = at(if minimizing { 0.0 } else { 1.0 });
             strip.SetOffset(o)?;
-            strip.SetSize(z)?;
-            for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Size", size.cast::<CompositionAnimation>()?)] {
+            strip.SetSize(v2(snap.w as f32, rows))?;
+            strip.SetScale(z)?;
+            for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Scale", size.cast::<CompositionAnimation>()?)] {
                 anim.cast::<KeyFrameAnimation>()?.SetDuration(ms(DURATION_MS))?;
                 strip.StartAnimation(&HSTRING::from(prop), &anim)?;
             }
