@@ -1,7 +1,7 @@
 //! The tray overflow: the small acrylic panel above the dock's "^" button with the tray icons
 //! Windows doesn't show next to the clock, like the taskbar's "Show hidden icons".
 
-use crate::gfx::{Engine, Gfx, v2};
+use crate::gfx::{Engine, Gfx, ms, v2, v3};
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -29,9 +29,21 @@ const TIP_H: f32 = 30.0;
 const MAX_COLS: usize = 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+const RISE_MS: u32 = 240;
+const SINK_MS: u32 = 150;
+const TIMER_HIDE: usize = 1;
+const RADIUS: f32 = 8.0;
+
 struct Overflow {
     hwnd: HWND,
-    _gfx: Gfx,
+    gfx: Gfx,
+    /// The glass and its contents; it rises out of the dock and sinks back into it.
+    panel: ContainerVisual,
+    border: Option<ShapeVisual>,
+    ease_in: CubicBezierEasingFunction,
+    ease_out: CubicBezierEasingFunction,
+    /// Shown, and not on its way out.
+    open: bool,
     surface: CompositionDrawingSurface,
     _sprite: SpriteVisual,
     dwrite: IDWriteFactory,
@@ -63,7 +75,7 @@ fn with<R>(f: impl FnOnce(&mut Overflow) -> R) -> Option<R> {
 }
 
 pub fn is_open() -> bool {
-    WIN.with(|w| w.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|o| unsafe { IsWindowVisible(o.hwnd) }.as_bool())))
+    WIN.with(|w| w.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|o| o.open)))
 }
 
 /// The "^" button was clicked.
@@ -97,10 +109,19 @@ fn hidden_icons() -> Vec<crate::tray::Shown> {
 }
 
 pub fn close() {
-    let h = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|o| o.hwnd)));
+    // Sinks back into the dock, then the window goes.
+    let h = with(|o| {
+        if !o.open {
+            return None;
+        }
+        o.open = false;
+        o.animate(false);
+        Some(o.hwnd)
+    })
+    .flatten();
     if let Some(h) = h {
         unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
+            SetTimer(h, TIMER_HIDE, SINK_MS + 10, None);
         }
     }
     hook(false);
@@ -123,8 +144,13 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
         o.dock_top = dock_top;
         o.hover = None;
         o.pressed = None;
+        o.open = true;
         o.layout();
         o.draw();
+        unsafe {
+            let _ = KillTimer(o.hwnd, TIMER_HIDE);
+        }
+        o.animate(true);
         o.hwnd
     });
     let Some(hwnd) = hwnd else { return };
@@ -162,41 +188,48 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
             None,
         )
         .ok()?;
-        // Rounded corners and a soft shadow from Windows; the glass itself is the dock's
-        // (blurred desktop + tint + hairline border), so it stays acrylic even without focus.
+        // No frame from Windows: the dock's own glass (blurred desktop + tint + hairline border,
+        // rounded), which moves as the panel opens and closes.
         let (dark, _) = crate::settings::theme();
-        let v = BOOL(dark as i32);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4);
         let on = BOOL(1);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as *const _, 4);
-        let round = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
+        let no_round = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as *const _, 4);
         let gfx = Gfx::new(engine, hwnd).ok()?;
-        let c = &gfx.compositor;
+        let c = gfx.compositor.clone();
+        let panel = c.CreateContainerVisual().ok()?;
         if let Ok(backdrop) = c.CreateHostBackdropBrush() {
             let blur = c.CreateSpriteVisual().ok()?;
             let _ = blur.SetBrush(&backdrop);
             let _ = blur.SetRelativeSizeAdjustment(v2(1.0, 1.0));
-            gfx.root.Children().ok()?.InsertAtTop(&blur).ok()?;
+            panel.Children().ok()?.InsertAtTop(&blur).ok()?;
         }
-        let tint = if dark { Color { A: 150, R: 32, G: 32, B: 32 } } else { Color { A: 150, R: 243, G: 243, B: 243 } };
+        let tint = if dark { Color { A: 170, R: 32, G: 32, B: 32 } } else { Color { A: 170, R: 243, G: 243, B: 243 } };
         let fill = c.CreateSpriteVisual().ok()?;
         let _ = fill.SetBrush(&c.CreateColorBrushWithColor(tint).ok()?);
         let _ = fill.SetRelativeSizeAdjustment(v2(1.0, 1.0));
-        gfx.root.Children().ok()?.InsertAtTop(&fill).ok()?;
+        panel.Children().ok()?.InsertAtTop(&fill).ok()?;
         let surface = gfx.new_surface(1.0, 1.0).ok()?;
-        let brush = gfx.compositor.CreateSurfaceBrushWithSurface(&surface).ok()?;
+        let brush = c.CreateSurfaceBrushWithSurface(&surface).ok()?;
         let _ = brush.SetStretch(CompositionStretch::None);
         let _ = brush.SetHorizontalAlignmentRatio(0.0);
         let _ = brush.SetVerticalAlignmentRatio(0.0);
-        let sprite = gfx.compositor.CreateSpriteVisual().ok()?;
+        let sprite = c.CreateSpriteVisual().ok()?;
         let _ = sprite.SetBrush(&brush);
         let _ = sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0));
-        gfx.root.Children().ok()?.InsertAtTop(&sprite).ok()?;
+        panel.Children().ok()?.InsertAtTop(&sprite).ok()?;
+        gfx.root.Children().ok()?.InsertAtTop(&panel).ok()?;
+        let ease_out = c.CreateCubicBezierEasingFunction(v2(0.1, 0.9), v2(0.2, 1.0)).ok()?;
+        let ease_in = c.CreateCubicBezierEasingFunction(v2(0.7, 0.0), v2(1.0, 0.5)).ok()?;
         let dwrite = gfx.dwrite();
         Some(Overflow {
             hwnd,
-            _gfx: gfx,
+            gfx,
+            panel,
+            border: None,
+            ease_in,
+            ease_out,
+            open: false,
             surface,
             _sprite: sprite,
             dwrite,
@@ -235,7 +268,62 @@ impl Overflow {
             let y = self.dock_top - (10.0 * s) as i32 - h;
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
+            self.dress(w as f32, h as f32);
         }
+    }
+
+    /// Fits the glass's rounded corners and outline to the panel's size.
+    fn dress(&mut self, w: f32, h: f32) {
+        let c = self.gfx.compositor.clone();
+        let r = RADIUS * self.s;
+        let _ = self.panel.SetSize(v2(w, h));
+        if let Ok(clip) = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, w, h, v2(r, r), v2(r, r), v2(r, r), v2(r, r)) {
+            let _ = self.panel.SetClip(&clip);
+        }
+        if let Some(old) = self.border.take() {
+            if let Ok(kids) = self.panel.Children() {
+                let _ = kids.Remove(&old);
+            }
+        }
+        let (dark, _) = crate::settings::theme();
+        let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
+        let thick = self.s.max(1.0).round();
+        let border = (|| -> Result<ShapeVisual> {
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            geo.SetCornerRadius(v2(r - thick / 2.0, r - thick / 2.0))?;
+            geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
+            geo.SetSize(v2(w - thick, h - thick))?;
+            let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+            shape.SetStrokeBrush(&c.CreateColorBrushWithColor(edge)?)?;
+            shape.SetStrokeThickness(thick)?;
+            let sv = c.CreateShapeVisual()?;
+            sv.Shapes()?.Append(&shape)?;
+            sv.SetSize(v2(w, h))?;
+            self.panel.Children()?.InsertAtTop(&sv)?;
+            Ok(sv)
+        })();
+        self.border = border.ok();
+    }
+
+    /// Rises out of the dock (`true`) or sinks back into it.
+    fn animate(&self, up: bool) {
+        let c = &self.gfx.compositor;
+        let (_, h) = self.size();
+        let run = || -> Result<()> {
+            let (from, to, ease, dur) = if up { (h, 0.0, &self.ease_out, RISE_MS) } else { (0.0, h, &self.ease_in, SINK_MS) };
+            let a = c.CreateVector3KeyFrameAnimation()?;
+            a.InsertKeyFrame(0.0, v3(0.0, from, 0.0))?;
+            a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, to, 0.0), ease)?;
+            a.SetDuration(ms(dur))?;
+            self.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
+            let f = c.CreateScalarKeyFrameAnimation()?;
+            f.InsertKeyFrame(0.0, if up { 0.0 } else { 1.0 })?;
+            f.InsertKeyFrameWithEasingFunction(1.0, if up { 1.0 } else { 0.0 }, ease)?;
+            f.SetDuration(ms(if up { dur * 2 / 3 } else { dur }))?;
+            self.panel.StartAnimation(&HSTRING::from("Opacity"), &f)?;
+            Ok(())
+        };
+        let _ = run();
     }
 
     fn grid_left(&self, w: f32) -> f32 {
@@ -380,7 +468,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         if (x - dx).hypot(y - dy) > 5.0 * o.s {
                             if let Some(t) = o.icons.get(i) {
                                 if let Some(img) = t.image.as_deref() {
-                                    crate::ghost::show(img, pt);
+                                    crate::ghost::show(img, o.cell_screen(i), pt);
                                 }
                                 o.dragging = Some(t.key.clone());
                                 o.hover = None;
@@ -418,7 +506,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_LBUTTONUP if with(|o| o.dragging.is_some()) == Some(true) => {
                 let _ = ReleaseCapture();
-                crate::ghost::hide();
                 let key = with(|o| {
                     o.down = None;
                     o.pressed = None;
@@ -430,6 +517,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
                 let outside = pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom;
+                crate::ghost::drop(outside);
                 if let (Some(key), true) = (key, outside) {
                     crate::tray::set_promoted(&key, true);
                 } else {
@@ -451,9 +539,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 })
                 .flatten();
                 if let Some((key, at)) = target {
-                    close();
-                    let kind = if msg == WM_RBUTTONUP { crate::tray::Click::Right } else { crate::tray::Click::Left };
-                    crate::tray::click(&key, kind, at);
+                    if msg == WM_RBUTTONUP {
+                        // Like Windows: the app's menu opens over the panel, which stays until
+                        // the menu takes the front.
+                        crate::tray::click(&key, crate::tray::Click::Right, at);
+                    } else {
+                        close();
+                        crate::tray::click(&key, crate::tray::Click::Left, at);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_HIDE => {
+                let _ = KillTimer(hwnd, TIMER_HIDE);
+                if !is_open() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 LRESULT(0)
             }

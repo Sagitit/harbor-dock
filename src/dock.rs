@@ -1376,7 +1376,7 @@ impl Dock {
     /// Capture lost mid-drag (e.g. Alt+Tab): put everything back.
     pub fn cancel_drag(&mut self) {
         if let Some((_, _, true)) = self.status.as_mut().and_then(|s| s.tray_drag.take()) {
-            crate::ghost::hide();
+            crate::ghost::drop(false);
             self.redraw_status();
         }
         if let Some(d) = self.drag.take() {
@@ -2200,7 +2200,13 @@ impl Dock {
             }
             *active = true;
             if let Some(img) = crate::tray::image(key) {
-                crate::ghost::show(&img, pt);
+                // Home is where it was picked up (it glides back there if the drop doesn't count).
+                let mut wr = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut wr);
+                }
+                let home = POINT { x: wr.left + start.0 as i32, y: wr.top + start.1 as i32 };
+                crate::ghost::show(&img, home, pt);
             }
             st.pressed = None;
             st.hover = None;
@@ -2225,8 +2231,8 @@ impl Dock {
         unsafe {
             let _ = ReleaseCapture();
         }
-        crate::ghost::hide();
         let on_island = x >= self.layout.status_left && x <= self.layout.outer_right && y >= m.win_h - m.plate_h && y <= m.win_h;
+        crate::ghost::drop(!on_island);
         if let Some(st) = self.status.as_mut() {
             st.pressed = None;
         }

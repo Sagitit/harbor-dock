@@ -216,18 +216,42 @@ impl Preview {
         let s = scale;
         self.scale = s;
         let n = windows.len().max(1) as f32;
-        // Sizes at 100% scaling; shrunk if the panel wouldn't fit across the screen.
+        // Sizes at 100% scaling. Every picture is the same height and as wide as its window's
+        // shape needs (a tall window gets a narrow tile, a wide one a wide tile); all of it
+        // shrinks together if the panel wouldn't fit across the screen.
         let (pad, gap, title_h, inner) = (8.0 * s, 4.0 * s, 32.0 * s, 8.0 * s);
-        let mut box_w = 216.0 * s;
+        let aspects: Vec<f32> = windows
+            .iter()
+            .map(|&hwnd| {
+                let snap = if unsafe { IsIconic(hwnd).as_bool() } { crate::snapshot::get(hwnd) } else { None };
+                let (w, h) = match snap {
+                    Some(sn) => (sn.w as f32, sn.h as f32),
+                    None => {
+                        let mut r = RECT::default();
+                        let live = !unsafe { IsIconic(hwnd).as_bool() } && unsafe { GetWindowRect(hwnd, &mut r) }.is_ok();
+                        if live { ((r.right - r.left) as f32, (r.bottom - r.top) as f32) } else { (16.0, 10.0) }
+                    }
+                };
+                // Very tall or very wide windows stay readable.
+                (w / h.max(1.0)).clamp(0.5, 2.4)
+            })
+            .collect();
         let room = (screen.right - screen.left) as f32 - 24.0 * s;
-        let needed = |bw: f32| n * (bw + inner * 2.0) + (n - 1.0) * gap + pad * 2.0;
-        if needed(box_w) > room {
-            box_w = ((room - pad * 2.0 - (n - 1.0) * gap) / n - inner * 2.0).max(60.0 * s);
+        let mut box_h = 136.0 * s;
+        // Narrowest a tile gets, so its title and × button fit.
+        let min_box = 120.0 * s;
+        let widths = |bh: f32| -> Vec<f32> { aspects.iter().map(|a| (bh * a).max(min_box)).collect() };
+        let needed = |ws: &[f32]| ws.iter().map(|bw| bw + inner * 2.0).sum::<f32>() + (n - 1.0) * gap + pad * 2.0;
+        let mut box_ws = widths(box_h);
+        let full = needed(&box_ws);
+        if full > room {
+            box_h = (box_h * room / full).max(60.0 * s);
+            box_ws = widths(box_h).into_iter().map(|bw| bw * (room / full).max(0.4)).collect();
         }
-        let box_h = (box_w * 0.6).round();
-        let tile_w = box_w + inner * 2.0;
+        let box_ws: Vec<f32> = box_ws.into_iter().map(|bw| bw.round()).collect();
+        let box_h = box_h.round();
         let tile_h = title_h + box_h + inner;
-        let w = needed(box_w).min(room.max(tile_w + pad * 2.0)).ceil();
+        let w = needed(&box_ws).min(room.max(box_ws.first().copied().unwrap_or(min_box) + inner * 2.0 + pad * 2.0)).ceil();
         let h = (tile_h + pad * 2.0).ceil();
 
         // The popup spans the display's width so the panel can glide along it.
@@ -245,8 +269,10 @@ impl Preview {
             let _ = k.InsertAtTop(&layer.text);
         });
         let _ = layer.text.SetSize(v2(w, h));
+        let mut left = pad;
         for (i, &hwnd) in windows.iter().enumerate() {
-            let left = pad + i as f32 * (tile_w + gap);
+            let box_w = box_ws[i];
+            let tile_w = box_w + inner * 2.0;
             let rect = [left, pad, left + tile_w, pad + tile_h];
             let cs = 28.0 * s;
             let close = [rect[2] - 4.0 * s - cs, pad + 4.0 * s, rect[2] - 4.0 * s, pad + 4.0 * s + cs];
@@ -277,6 +303,7 @@ impl Preview {
                 }
             }
             self.tiles.push(Tile { hwnd, title: window_title(hwnd), rect, close, picture, thumb: None });
+            left += tile_w + gap;
         }
 
         self.hover = None;
