@@ -150,9 +150,34 @@ fn speakers() -> Option<IAudioEndpointVolume> {
     })
 }
 
-fn volume() -> Option<(f32, bool)> {
+/// Volume 0..1 and whether it's muted.
+pub fn volume() -> Option<(f32, bool)> {
     let v = speakers()?;
     unsafe { Some((v.GetMasterVolumeLevelScalar().ok()?, v.GetMute().ok()?.as_bool())) }
+}
+
+/// Sets the volume (0..1); any sound above zero also unmutes.
+pub fn set_volume(level: f32) {
+    let Some(v) = speakers() else { return };
+    unsafe {
+        let _ = v.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
+        if level > 0.0 {
+            let _ = v.SetMute(false, std::ptr::null());
+        }
+    }
+}
+
+pub fn set_mute(muted: bool) {
+    if let Some(v) = speakers() {
+        unsafe {
+            let _ = v.SetMute(muted, std::ptr::null());
+        }
+    }
+}
+
+/// Battery percent and plugged in; None on PCs without a battery.
+pub fn battery_now() -> Option<(u8, bool)> {
+    battery()
 }
 
 /// Turns the volume up or down by `delta` (0..1 scale); turning it up also unmutes.

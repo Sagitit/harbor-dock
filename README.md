@@ -18,8 +18,11 @@ engine (the same GPU animation layer WinUI is built on).
   glass island of their own. It shows the tray icons you chose to show in Windows' taskbar
   settings; the rest wait behind the ^ button, in a small popup like Windows' (click, right-click
   and tooltips go to the app). Drag an icon out of the popup onto the dock to keep it next to
-  the clock, or drag one off the island to hide it again (Windows' taskbar settings follow). The network, volume and battery icons open Quick Settings (scroll
-  to change the volume, right-click for settings), above the icons. The time and date open the
+  the clock, or drag one off the island to hide it again (Windows' taskbar settings follow).
+  The network, volume and battery icons open the dock's own Quick Settings: Wi-Fi, Bluetooth
+  and mute switches (right-click one for its settings page), brightness (when the monitor
+  allows it) and volume sliders, and the battery. Scroll on the icons to change the volume;
+  right-click them for settings. The time and date open the
   dock's own calendar, which rises out of the dock (arrows, the mouse wheel or arrow keys change
   the month; its bell button opens Windows' notifications). Right-click the time for date/time
   settings, Task Manager, Show desktop. Panels close when you click their icon again or click

@@ -1,0 +1,910 @@
+//! The dock's own Quick Settings: a glass panel that rises out of the dock above the network,
+//! sound and battery icons, with Wi-Fi, Bluetooth and mute switches, brightness and volume
+//! sliders, and the battery.
+//!
+//! Wi-Fi and Bluetooth are switched with Windows' radio controls, brightness is set on the
+//! monitor itself (DDC/CI; the slider only shows when the monitor answers). Those can take a
+//! moment, so they run on a helper thread and the panel redraws when they're done.
+
+use crate::gfx::{Engine, Gfx, ms, v2, v3};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Graphics::SizeInt32;
+use windows::UI::Color;
+use windows::UI::Composition::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+// Layout, in DIPs.
+const W: f32 = 360.0;
+const SIDE: f32 = 16.0;
+const TILE_Y: f32 = 16.0;
+const TILE_H: f32 = 48.0;
+const TILE_GAP: f32 = 12.0;
+const LABEL_H: f32 = 24.0;
+const SLIDERS_Y: f32 = TILE_Y + TILE_H + LABEL_H + 12.0;
+const SLIDER_H: f32 = 48.0;
+const FOOT_H: f32 = 48.0;
+const RADIUS: f32 = 8.0;
+
+const RISE_MS: u32 = 300;
+const SINK_MS: u32 = 180;
+const TIMER_HIDE: usize = 1;
+const TIMER_POLL: usize = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The helper thread finished something: redraw.
+const WM_APP_LIVE: u32 = WM_APP + 1;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Slider {
+    Brightness,
+    Volume,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Tile(usize),
+    Icon(Slider),
+    Track(Slider),
+    Battery,
+    Settings,
+}
+
+/// What the helper thread found out.
+#[derive(Clone, Default)]
+struct Live {
+    /// Radio on/off; None when there's no such radio (or Windows won't say).
+    wifi: Option<bool>,
+    bluetooth: Option<bool>,
+    /// The Wi-Fi network's name, when that's how you're online.
+    network: String,
+    /// Monitor brightness 0..1, if the monitor lets us set it.
+    brightness: Option<f32>,
+}
+
+static LIVE: Mutex<Live> = Mutex::new(Live { wifi: None, bluetooth: None, network: String::new(), brightness: None });
+static PANEL: AtomicIsize = AtomicIsize::new(0);
+/// Brightness waiting to be sent to the monitor, and which monitor.
+static BRIGHT_WANT: Mutex<Option<(isize, f32)>> = Mutex::new(None);
+static BRIGHT_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn live() -> Live {
+    LIVE.lock().map(|l| l.clone()).unwrap_or_default()
+}
+
+fn tell_panel() {
+    let h = PANEL.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_APP_LIVE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// On the helper thread: Windows' radios, as (Wi-Fi, Bluetooth).
+fn read_radios() -> (Option<bool>, Option<bool>) {
+    use windows::Devices::Radios::*;
+    let mut out = (None, None);
+    let Ok(list) = Radio::GetRadiosAsync().and_then(|a| a.get()) else { return out };
+    for r in list {
+        let on = r.State().map(|s| s == RadioState::On).ok();
+        match r.Kind() {
+            Ok(k) if k == RadioKind::WiFi => out.0 = out.0.or(on),
+            Ok(k) if k == RadioKind::Bluetooth => out.1 = out.1.or(on),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn read_network() -> String {
+    use windows::Networking::Connectivity::NetworkInformation;
+    // Only a Wi-Fi network's name belongs on the Wi-Fi tile.
+    NetworkInformation::GetInternetConnectionProfile()
+        .ok()
+        .filter(|p| p.IsWlanConnectionProfile().unwrap_or(false))
+        .and_then(|p| p.ProfileName().ok())
+        .map(|n| n.to_string())
+        .unwrap_or_default()
+}
+
+/// Runs `f` with the monitor's DDC/CI handles.
+fn with_monitor<R>(hmon: isize, f: impl FnOnce(HANDLE) -> Option<R>) -> Option<R> {
+    use windows::Win32::Devices::Display::*;
+    unsafe {
+        let hmon = HMONITOR(hmon as *mut _);
+        let mut n = 0u32;
+        GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut n).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let mut mons = vec![PHYSICAL_MONITOR::default(); n as usize];
+        GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons).ok()?;
+        let r = f(mons[0].hPhysicalMonitor);
+        let _ = DestroyPhysicalMonitors(&mons);
+        r
+    }
+}
+
+fn read_brightness(hmon: isize) -> Option<f32> {
+    use windows::Win32::Devices::Display::*;
+    with_monitor(hmon, |h| unsafe {
+        let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
+        if GetMonitorBrightness(h, &mut lo, &mut cur, &mut hi) == 0 || hi <= lo {
+            return None;
+        }
+        Some((cur - lo) as f32 / (hi - lo) as f32)
+    })
+}
+
+/// Reads everything again on the helper thread, then redraws the panel.
+fn refresh_async(hmon: isize) {
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let (wifi, bluetooth) = read_radios();
+        let network = read_network();
+        if let Ok(mut l) = LIVE.lock() {
+            l.wifi = wifi;
+            l.bluetooth = bluetooth;
+            l.network = network;
+        }
+        tell_panel();
+        // The monitor is slowest to answer.
+        let brightness = read_brightness(hmon);
+        if let Ok(mut l) = LIVE.lock() {
+            l.brightness = brightness;
+        }
+        tell_panel();
+    });
+}
+
+/// Turns Wi-Fi (`wifi`) or Bluetooth on or off.
+fn switch_radio(wifi: bool, on: bool, hmon: isize) {
+    if let Ok(mut l) = LIVE.lock() {
+        // Show it switched straight away; the real state follows.
+        if wifi { l.wifi = Some(on) } else { l.bluetooth = Some(on) }
+    }
+    std::thread::spawn(move || {
+        use windows::Devices::Radios::*;
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let want = if wifi { RadioKind::WiFi } else { RadioKind::Bluetooth };
+        let _ = Radio::RequestAccessAsync().and_then(|a| a.get());
+        if let Ok(list) = Radio::GetRadiosAsync().and_then(|a| a.get()) {
+            for r in list {
+                if r.Kind().is_ok_and(|k| k == want) {
+                    let _ = r.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|a| a.get());
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (w, b) = read_radios();
+        if let Ok(mut l) = LIVE.lock() {
+            l.wifi = w;
+            l.bluetooth = b;
+            l.network = read_network();
+        }
+        tell_panel();
+        let _ = hmon;
+    });
+}
+
+/// Asks the monitor for a brightness; while it's busy, only the latest wish is kept.
+fn set_brightness(hmon: isize, level: f32) {
+    if let Ok(mut l) = LIVE.lock() {
+        l.brightness = Some(level);
+    }
+    if let Ok(mut w) = BRIGHT_WANT.lock() {
+        *w = Some((hmon, level));
+    }
+    if BRIGHT_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        use windows::Win32::Devices::Display::*;
+        loop {
+            let next = BRIGHT_WANT.lock().ok().and_then(|mut w| w.take());
+            let Some((hmon, level)) = next else { break };
+            with_monitor(hmon, |h| unsafe {
+                let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
+                if GetMonitorBrightness(h, &mut lo, &mut cur, &mut hi) != 0 && hi > lo {
+                    let v = lo + ((hi - lo) as f32 * level).round() as u32;
+                    SetMonitorBrightness(h, v);
+                }
+                Some(())
+            });
+        }
+        BRIGHT_BUSY.store(false, Ordering::Release);
+    });
+}
+
+struct Quick {
+    hwnd: HWND,
+    gfx: Gfx,
+    panel: ContainerVisual,
+    surface: CompositionDrawingSurface,
+    border: Option<ShapeVisual>,
+    ease_in: CubicBezierEasingFunction,
+    ease_out: CubicBezierEasingFunction,
+    dwrite: IDWriteFactory,
+    hover: Option<Hit>,
+    /// The slider being dragged.
+    sliding: Option<Slider>,
+    tracking: bool,
+    zone: RECT,
+    dock_top: i32,
+    monitor: isize,
+    s: f32,
+    /// Sliders laid out (brightness only when the monitor answers).
+    sliders: Vec<Slider>,
+    /// Last sound level drawn (to notice changes made elsewhere).
+    volume: Option<(f32, bool)>,
+    open: bool,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Quick>> = const { RefCell::new(None) };
+    static HOOK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Quick) -> R) -> Option<R> {
+    WIN.with(|w| {
+        let mut b = w.try_borrow_mut().ok()?;
+        b.as_mut().map(f)
+    })
+}
+
+pub fn is_open() -> bool {
+    WIN.with(|w| w.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|c| c.open)))
+}
+
+/// The network / sound / battery icons were clicked.
+pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
+    if is_open() {
+        close();
+    } else {
+        open(engine, zone, dock_top);
+    }
+}
+
+pub fn close() {
+    let hwnd = with(|c| {
+        if !c.open {
+            return None;
+        }
+        c.open = false;
+        c.sliding = None;
+        c.animate(false);
+        Some(c.hwnd)
+    })
+    .flatten();
+    if let Some(h) = hwnd {
+        unsafe {
+            let _ = KillTimer(h, TIMER_POLL);
+            SetTimer(h, TIMER_HIDE, SINK_MS + 10, None);
+        }
+    }
+    hook(false);
+}
+
+fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
+    if WIN.with(|w| w.borrow().is_none()) {
+        let Some(c) = create(engine) else { return };
+        PANEL.store(c.hwnd.0 as isize, Ordering::Relaxed);
+        WIN.with(|w| *w.borrow_mut() = Some(c));
+    }
+    let hwnd = with(|c| {
+        c.zone = zone;
+        c.dock_top = dock_top;
+        c.monitor = unsafe { MonitorFromRect(&zone, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+        c.hover = None;
+        c.sliding = None;
+        c.open = true;
+        c.volume = crate::status::volume();
+        c.layout();
+        c.draw();
+        unsafe {
+            let _ = KillTimer(c.hwnd, TIMER_HIDE);
+            SetTimer(c.hwnd, TIMER_POLL, 1000, None);
+        }
+        c.animate(true);
+        refresh_async(c.monitor);
+        c.hwnd
+    });
+    let Some(hwnd) = hwnd else { return };
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    hook(true);
+}
+
+fn create(engine: &Rc<Engine>) -> Option<Quick> {
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: HINSTANCE(instance.0),
+            lpszClassName: w!("HarborDockQuickSettings"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        });
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            w!("HarborDockQuickSettings"),
+            w!("Quick settings"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            HINSTANCE(instance.0),
+            None,
+        )
+        .ok()?;
+        let on = BOOL(1);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as *const _, 4);
+        let no_round = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as *const _, 4);
+        let gfx = Gfx::new(engine, hwnd).ok()?;
+        let c = gfx.compositor.clone();
+        let panel = c.CreateContainerVisual().ok()?;
+        let (dark, _) = crate::settings::theme();
+        if let Ok(backdrop) = c.CreateHostBackdropBrush() {
+            let blur = c.CreateSpriteVisual().ok()?;
+            let _ = blur.SetBrush(&backdrop);
+            let _ = blur.SetRelativeSizeAdjustment(v2(1.0, 1.0));
+            panel.Children().ok()?.InsertAtTop(&blur).ok()?;
+        }
+        let tint = if dark { Color { A: 170, R: 32, G: 32, B: 32 } } else { Color { A: 170, R: 243, G: 243, B: 243 } };
+        let fill = c.CreateSpriteVisual().ok()?;
+        let _ = fill.SetBrush(&c.CreateColorBrushWithColor(tint).ok()?);
+        let _ = fill.SetRelativeSizeAdjustment(v2(1.0, 1.0));
+        panel.Children().ok()?.InsertAtTop(&fill).ok()?;
+        let surface = gfx.new_surface(1.0, 1.0).ok()?;
+        let brush = c.CreateSurfaceBrushWithSurface(&surface).ok()?;
+        let _ = brush.SetStretch(CompositionStretch::None);
+        let _ = brush.SetHorizontalAlignmentRatio(0.0);
+        let _ = brush.SetVerticalAlignmentRatio(0.0);
+        let sprite = c.CreateSpriteVisual().ok()?;
+        let _ = sprite.SetBrush(&brush);
+        let _ = sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0));
+        panel.Children().ok()?.InsertAtTop(&sprite).ok()?;
+        gfx.root.Children().ok()?.InsertAtTop(&panel).ok()?;
+        let ease_out = c.CreateCubicBezierEasingFunction(v2(0.1, 0.9), v2(0.2, 1.0)).ok()?;
+        let ease_in = c.CreateCubicBezierEasingFunction(v2(0.7, 0.0), v2(1.0, 0.5)).ok()?;
+        let dwrite = gfx.dwrite();
+        Some(Quick {
+            hwnd,
+            gfx,
+            panel,
+            surface,
+            border: None,
+            ease_in,
+            ease_out,
+            dwrite,
+            hover: None,
+            sliding: None,
+            tracking: false,
+            zone: RECT::default(),
+            dock_top: 0,
+            monitor: 0,
+            s: 1.0,
+            sliders: Vec::new(),
+            volume: None,
+            open: false,
+        })
+    }
+}
+
+impl Quick {
+    fn height(&self) -> f32 {
+        SLIDERS_Y + SLIDER_H * self.sliders.len() as f32 + 8.0 + FOOT_H
+    }
+
+    fn foot_y(&self) -> f32 {
+        SLIDERS_Y + SLIDER_H * self.sliders.len() as f32 + 8.0
+    }
+
+    /// Centred above the icons it belongs to, bottom just above the dock.
+    fn layout(&mut self) {
+        let l = live();
+        self.sliders = if l.brightness.is_some() { vec![Slider::Brightness, Slider::Volume] } else { vec![Slider::Volume] };
+        unsafe {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromRect(&self.zone, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let screen = mi.rcMonitor;
+            let probe = WindowFromPoint(POINT { x: (self.zone.left + self.zone.right) / 2, y: (self.zone.top + self.zone.bottom) / 2 });
+            self.s = GetDpiForWindow(probe).max(96) as f32 / 96.0;
+            let s = self.s;
+            let (w, h) = ((W * s).round() as i32, (self.height() * s).round() as i32);
+            let centre = (self.zone.left + self.zone.right) / 2;
+            let x = (centre - w / 2).clamp(screen.left + (8.0 * s) as i32, screen.right - w - (8.0 * s) as i32);
+            let y = self.dock_top - (10.0 * s) as i32 - h;
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
+            self.dress(w as f32, h as f32);
+        }
+    }
+
+    fn dress(&mut self, w: f32, h: f32) {
+        let c = self.gfx.compositor.clone();
+        let r = RADIUS * self.s;
+        let _ = self.panel.SetSize(v2(w, h));
+        if let Ok(clip) = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, w, h, v2(r, r), v2(r, r), v2(r, r), v2(r, r)) {
+            let _ = self.panel.SetClip(&clip);
+        }
+        if let Some(old) = self.border.take() {
+            if let Ok(kids) = self.panel.Children() {
+                let _ = kids.Remove(&old);
+            }
+        }
+        let (dark, _) = crate::settings::theme();
+        let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
+        let thick = self.s.max(1.0).round();
+        let border = (|| -> Result<ShapeVisual> {
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            geo.SetCornerRadius(v2(r - thick / 2.0, r - thick / 2.0))?;
+            geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
+            geo.SetSize(v2(w - thick, h - thick))?;
+            let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+            shape.SetStrokeBrush(&c.CreateColorBrushWithColor(edge)?)?;
+            shape.SetStrokeThickness(thick)?;
+            let sv = c.CreateShapeVisual()?;
+            sv.Shapes()?.Append(&shape)?;
+            sv.SetSize(v2(w, h))?;
+            self.panel.Children()?.InsertAtTop(&sv)?;
+            Ok(sv)
+        })();
+        self.border = border.ok();
+    }
+
+    fn animate(&self, up: bool) {
+        let c = &self.gfx.compositor;
+        let h = self.height() * self.s;
+        let run = || -> Result<()> {
+            let (from, to, ease, dur) = if up { (h, 0.0, &self.ease_out, RISE_MS) } else { (0.0, h, &self.ease_in, SINK_MS) };
+            let a = c.CreateVector3KeyFrameAnimation()?;
+            a.InsertKeyFrame(0.0, v3(0.0, from, 0.0))?;
+            a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, to, 0.0), ease)?;
+            a.SetDuration(ms(dur))?;
+            self.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
+            let f = c.CreateScalarKeyFrameAnimation()?;
+            f.InsertKeyFrame(0.0, if up { 0.0 } else { 1.0 })?;
+            f.InsertKeyFrameWithEasingFunction(1.0, if up { 1.0 } else { 0.0 }, ease)?;
+            f.SetDuration(ms(if up { dur * 2 / 3 } else { dur }))?;
+            self.panel.StartAnimation(&HSTRING::from("Opacity"), &f)?;
+            Ok(())
+        };
+        let _ = run();
+    }
+
+    // ---- geometry (window pixels)
+
+    fn tile_w(&self) -> f32 {
+        (W - SIDE * 2.0 - TILE_GAP * 2.0) / 3.0
+    }
+
+    fn rect(&self, hit: Hit) -> D2D_RECT_F {
+        let s = self.s;
+        let r = |l: f32, t: f32, w: f32, h: f32| D2D_RECT_F { left: l * s, top: t * s, right: (l + w) * s, bottom: (t + h) * s };
+        let row = |sl: Slider| SLIDERS_Y + SLIDER_H * self.sliders.iter().position(|&x| x == sl).unwrap_or(0) as f32;
+        match hit {
+            Hit::Tile(i) => r(SIDE + i as f32 * (self.tile_w() + TILE_GAP), TILE_Y, self.tile_w(), TILE_H),
+            Hit::Icon(sl) => r(SIDE - 4.0, row(sl) + 6.0, 36.0, 36.0),
+            Hit::Track(sl) => r(SIDE + 40.0, row(sl) + 6.0, W - SIDE * 2.0 - 40.0 - 44.0, 36.0),
+            Hit::Battery => r(SIDE - 4.0, self.foot_y() + 6.0, 120.0, 36.0),
+            Hit::Settings => r(W - SIDE - 36.0, self.foot_y() + 6.0, 36.0, 36.0),
+        }
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        let inside = |r: D2D_RECT_F| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        let mut all = vec![Hit::Tile(0), Hit::Tile(1), Hit::Tile(2), Hit::Settings];
+        if crate::status::battery_now().is_some() {
+            all.push(Hit::Battery);
+        }
+        for &sl in &self.sliders {
+            all.push(Hit::Icon(sl));
+            all.push(Hit::Track(sl));
+        }
+        all.into_iter().find(|&h| inside(self.rect(h)))
+    }
+
+    fn value(&self, sl: Slider) -> f32 {
+        match sl {
+            Slider::Volume => self.volume.map_or(0.0, |(v, _)| v),
+            Slider::Brightness => live().brightness.unwrap_or(0.0),
+        }
+    }
+
+    /// The level the mouse at x points to on a slider's track.
+    fn level_at(&self, sl: Slider, x: f32) -> f32 {
+        let r = self.rect(Hit::Track(sl));
+        let pad = 10.0 * self.s;
+        ((x - r.left - pad) / (r.right - r.left - pad * 2.0)).clamp(0.0, 1.0)
+    }
+
+    fn set(&mut self, sl: Slider, level: f32) {
+        match sl {
+            Slider::Volume => {
+                crate::status::set_volume(level);
+                self.volume = crate::status::volume();
+            }
+            Slider::Brightness => set_brightness(self.monitor, level),
+        }
+        self.draw();
+    }
+
+    fn draw(&self) {
+        let _ = self.paint();
+    }
+
+    fn paint(&self) -> Result<()> {
+        let s = self.s;
+        let (dark, accent) = crate::settings::theme();
+        let ink = if dark { (1.0, 1.0, 1.0) } else { (0.0, 0.0, 0.0) };
+        let l = live();
+        let muted = self.volume.is_some_and(|(_, m)| m);
+        unsafe {
+            let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
+            let mut off = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32));
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let result = (|| -> Result<()> {
+                let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: ink.0, g: ink.1, b: ink.2, a }, None);
+                let accent_b = ctx.CreateSolidColorBrush(&accent, None)?;
+                let on_accent = ctx.CreateSolidColorBrush(&if dark { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }, None)?;
+                let text = |txt: &str, r: D2D_RECT_F, size: f32, align: DWRITE_TEXT_ALIGNMENT, b: &ID2D1Brush, font: PCWSTR| -> Result<()> {
+                    let fmt = self.dwrite.CreateTextFormat(font, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))?;
+                    fmt.SetTextAlignment(align)?;
+                    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                    let _ = fmt.SetTrimming(&trim, None);
+                    let wide: Vec<u16> = txt.encode_utf16().collect();
+                    ctx.DrawText(&wide, &fmt, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    Ok(())
+                };
+                let ui = w!("Segoe UI Variable Text");
+                let icons = w!("Segoe Fluent Icons");
+                let hover_fill = brush(if dark { 0.08 } else { 0.05 })?;
+
+                // Tiles: Wi-Fi, Bluetooth, mute.
+                let tiles: [(&str, String, Option<bool>); 3] = [
+                    ("\u{E701}", if l.wifi == Some(true) && !l.network.is_empty() { l.network.clone() } else { "Wi-Fi".into() }, l.wifi),
+                    ("\u{E702}", "Bluetooth".into(), l.bluetooth),
+                    (if muted { "\u{E74F}" } else { "\u{E767}" }, if muted { "Muted".into() } else { "Mute".into() }, self.volume.map(|(_, m)| m)),
+                ];
+                for (i, (glyph, label, state)) in tiles.iter().enumerate() {
+                    let r = self.rect(Hit::Tile(i));
+                    let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s };
+                    let on = *state == Some(true);
+                    let hovered = self.hover == Some(Hit::Tile(i));
+                    if on {
+                        ctx.FillRoundedRectangle(&rr, &accent_b);
+                        if hovered {
+                            ctx.FillRoundedRectangle(&rr, &brush(0.12)?);
+                        }
+                    } else {
+                        ctx.FillRoundedRectangle(&rr, &brush(if hovered { 0.12 } else { 0.06 })?);
+                        let edge = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 }, ..rr };
+                        ctx.DrawRoundedRectangle(&edge, &brush(0.08)?, 1.0, None);
+                    }
+                    let gb: ID2D1Brush = if on { on_accent.cast()? } else { brush(if state.is_none() { 0.4 } else { 0.9 })?.cast()? };
+                    text(glyph, r, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &gb, icons)?;
+                    let lr = D2D_RECT_F { left: r.left - 4.0 * s, top: r.bottom + 2.0 * s, right: r.right + 4.0 * s, bottom: r.bottom + LABEL_H * s };
+                    text(label, lr, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, ui)?;
+                }
+
+                // Sliders.
+                for &sl in &self.sliders {
+                    let icon_r = self.rect(Hit::Icon(sl));
+                    if self.hover == Some(Hit::Icon(sl)) {
+                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
+                    }
+                    let v = self.value(sl);
+                    let glyph = match sl {
+                        Slider::Brightness => "\u{E706}",
+                        Slider::Volume if muted || v <= 0.001 => "\u{E74F}",
+                        Slider::Volume if v < 0.34 => "\u{E993}",
+                        Slider::Volume if v < 0.67 => "\u{E994}",
+                        Slider::Volume => "\u{E995}",
+                    };
+                    text(glyph, icon_r, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
+                    let tr = self.rect(Hit::Track(sl));
+                    let pad = 10.0 * s;
+                    let (x0, x1) = (tr.left + pad, tr.right - pad);
+                    let cy = (tr.top + tr.bottom) / 2.0;
+                    let xv = x0 + (x1 - x0) * v;
+                    let line = |a: f32, b: f32, br: &ID2D1Brush| {
+                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: a, top: cy - 2.0 * s, right: b, bottom: cy + 2.0 * s }, radiusX: 2.0 * s, radiusY: 2.0 * s }, br);
+                    };
+                    line(x0, x1, &brush(if dark { 0.35 } else { 0.3 })?.cast()?);
+                    let dim = sl == Slider::Volume && muted;
+                    if dim {
+                        line(x0, xv, &brush(0.55)?.cast()?);
+                    } else {
+                        line(x0, xv, &accent_b.cast()?);
+                    }
+                    // The thumb: a ring with an accent dot, bigger while hovered or dragged.
+                    let active = self.sliding == Some(sl) || self.hover == Some(Hit::Track(sl));
+                    let ring = D2D1_ELLIPSE { point: D2D_POINT_2F { x: xv, y: cy }, radiusX: 10.0 * s, radiusY: 10.0 * s };
+                    let ring_b = ctx.CreateSolidColorBrush(&if dark { D2D1_COLOR_F { r: 0.27, g: 0.27, b: 0.27, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }, None)?;
+                    ctx.FillEllipse(&ring, &ring_b);
+                    let dot_r = if active { 7.0 } else { 5.0 } * s;
+                    let dot = D2D1_ELLIPSE { point: D2D_POINT_2F { x: xv, y: cy }, radiusX: dot_r, radiusY: dot_r };
+                    if dim {
+                        ctx.FillEllipse(&dot, &brush(0.55)?);
+                    } else {
+                        ctx.FillEllipse(&dot, &accent_b);
+                    }
+                    let pr = D2D_RECT_F { left: tr.right, top: tr.top, right: (W - SIDE) * s, bottom: tr.bottom };
+                    text(&format!("{}", (v * 100.0).round()), pr, 12.0, DWRITE_TEXT_ALIGNMENT_TRAILING, &brush(0.8)?.cast()?, ui)?;
+                }
+
+                // Footer: battery, and all settings.
+                let fy = self.foot_y() * s;
+                let footer = D2D_RECT_F { left: 0.0, top: fy, right: W * s, bottom: self.height() * s };
+                ctx.FillRectangle(&footer, &brush(if dark { 0.04 } else { 0.03 })?);
+                ctx.FillRectangle(&D2D_RECT_F { left: 0.0, top: fy, right: W * s, bottom: fy + 1.0 }, &brush(0.08)?);
+                if let Some((pct, plugged)) = crate::status::battery_now() {
+                    let br = self.rect(Hit::Battery);
+                    if self.hover == Some(Hit::Battery) {
+                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
+                    }
+                    let step = ((pct as u32 + 5) / 10).min(10);
+                    let glyph = char::from_u32(if plugged { 0xEBAB } else { 0xEBA0 } + step).unwrap_or('\u{EBA0}').to_string();
+                    text(&glyph, D2D_RECT_F { right: br.left + 32.0 * s, ..br }, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
+                    text(&format!("{pct}%"), D2D_RECT_F { left: br.left + 34.0 * s, ..br }, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.9)?.cast()?, ui)?;
+                }
+                let gr = self.rect(Hit::Settings);
+                if self.hover == Some(Hit::Settings) {
+                    ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: gr, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
+                }
+                text("\u{E713}", gr, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
+                Ok(())
+            })();
+            interop.EndDraw()?;
+            result
+        }
+    }
+
+    fn on_move(&mut self, x: f32, y: f32) {
+        if let Some(sl) = self.sliding {
+            let v = self.level_at(sl, x);
+            self.set(sl, v);
+            return;
+        }
+        if !self.tracking {
+            self.tracking = true;
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        }
+        let h = self.hit(x, y);
+        if h != self.hover {
+            self.hover = h;
+            self.draw();
+        }
+    }
+
+    fn on_down(&mut self, x: f32, y: f32) {
+        if let Some(Hit::Track(sl)) = self.hit(x, y) {
+            self.sliding = Some(sl);
+            unsafe {
+                let _ = SetCapture(self.hwnd);
+            }
+            let v = self.level_at(sl, x);
+            self.set(sl, v);
+        }
+    }
+
+    /// A click; returns a Windows page to open, if any.
+    fn on_click(&mut self, x: f32, y: f32, right: bool) -> Option<&'static str> {
+        let l = live();
+        match self.hit(x, y)? {
+            // Right-click a tile for its settings page.
+            Hit::Tile(0) if right => return Some("ms-settings:network-wifi"),
+            Hit::Tile(1) if right => return Some("ms-settings:bluetooth"),
+            Hit::Tile(2) if right => return Some("ms-settings:sound"),
+            Hit::Tile(0) => match l.wifi {
+                Some(on) => switch_radio(true, !on, self.monitor),
+                None => return Some("ms-settings:network-wifi"),
+            },
+            Hit::Tile(1) => match l.bluetooth {
+                Some(on) => switch_radio(false, !on, self.monitor),
+                None => return Some("ms-settings:bluetooth"),
+            },
+            Hit::Tile(_) | Hit::Icon(Slider::Volume) => {
+                let muted = self.volume.is_some_and(|(_, m)| m);
+                crate::status::set_mute(!muted);
+                self.volume = crate::status::volume();
+            }
+            Hit::Icon(Slider::Brightness) => return Some("ms-settings:display"),
+            Hit::Battery => return Some("ms-settings:batterysaver"),
+            Hit::Settings => return Some("ms-settings:"),
+            Hit::Track(_) => {}
+        }
+        self.draw();
+        None
+    }
+
+    fn on_wheel(&mut self, x: f32, y: f32, up: bool) {
+        let sl = match self.hit(x, y) {
+            Some(Hit::Track(sl) | Hit::Icon(sl)) => sl,
+            _ => Slider::Volume,
+        };
+        let v = (self.value(sl) + if up { 0.02 } else { -0.02 }).clamp(0.0, 1.0);
+        self.set(sl, v);
+    }
+}
+
+fn xy(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEMOVE => {
+                let (x, y) = xy(lp);
+                with(|c| c.on_move(x, y));
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                with(|c| {
+                    c.tracking = false;
+                    if c.sliding.is_none() {
+                        c.hover = None;
+                        c.draw();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = xy(lp);
+                with(|c| c.on_down(x, y));
+                LRESULT(0)
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP => {
+                let (x, y) = xy(lp);
+                let was_sliding = with(|c| c.sliding.take().is_some()).unwrap_or(false);
+                if was_sliding {
+                    let _ = ReleaseCapture();
+                    with(|c| c.draw());
+                    return LRESULT(0);
+                }
+                if let Some(Some(uri)) = with(|c| c.on_click(x, y, msg == WM_RBUTTONUP)) {
+                    close();
+                    crate::status::open(uri);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
+                let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
+                with(|c| c.on_wheel(p.x as f32, p.y as f32, delta > 0));
+                LRESULT(0)
+            }
+            WM_APP_LIVE => {
+                // Something arrived from the helper thread; the brightness slider may come or go.
+                with(|c| {
+                    if !c.open {
+                        return;
+                    }
+                    let want = if live().brightness.is_some() { 2 } else { 1 };
+                    if want != c.sliders.len() {
+                        c.layout();
+                    }
+                    c.draw();
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_POLL => {
+                // The sound may have been changed elsewhere (keyboard keys, the dock's wheel).
+                with(|c| {
+                    let v = crate::status::volume();
+                    if v != c.volume && c.sliding.is_none() {
+                        c.volume = v;
+                        c.draw();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_HIDE => {
+                let _ = KillTimer(hwnd, TIMER_HIDE);
+                if !is_open() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                with(|c| c.sliding = None);
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    close();
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+                close();
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                close();
+                LRESULT(0)
+            }
+            WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn hook(on: bool) {
+    unsafe {
+        let old = HOOK.with(|h| h.get());
+        if on && old == 0 {
+            let module = GetModuleHandleW(None).unwrap_or_default();
+            if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), HINSTANCE(module.0), 0) {
+                HOOK.with(|c| c.set(h.0 as isize));
+            }
+        } else if !on && old != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(old as *mut _));
+            HOOK.with(|c| c.set(0));
+        }
+    }
+}
+
+/// A press outside the panel (and off its icons) closes it.
+unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+            let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
+            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|c| (c.hwnd, c.zone))));
+            if let Some((h, zone)) = mine {
+                let in_zone = pt.x >= zone.left && pt.x < zone.right && pt.y >= zone.top && pt.y < zone.bottom;
+                let mut r = RECT::default();
+                let _ = GetWindowRect(h, &mut r);
+                let in_panel = pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+                if !in_zone && !in_panel {
+                    SetTimer(None, 0, 1, Some(close_soon));
+                }
+            }
+        }
+        CallNextHookEx(None, code, wp, lp)
+    }
+}
+
+unsafe extern "system" fn close_soon(_: HWND, _: u32, id: usize, _: u32) {
+    unsafe {
+        let _ = KillTimer(None, id);
+    }
+    if is_open() {
+        close();
+    }
+}

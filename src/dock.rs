@@ -854,7 +854,7 @@ impl Dock {
         let m = self.metrics();
         // A panel opened from the dock (calendar, hidden icons, Quick Settings…) is what you're
         // looking at now: no labels behind it.
-        let panel_open = crate::calendar::is_open() || crate::overflow::is_open() || crate::flyout::active();
+        let panel_open = crate::calendar::is_open() || crate::overflow::is_open() || crate::quick::is_open();
         let active = self.hovering && !self.preview_visible() && !panel_open;
         // (identity, text, centre x, top of what it labels)
         let target = if !active {
@@ -2267,8 +2267,8 @@ impl Dock {
             }
             Some(Zone::Tray(key)) => crate::tray::click(&key, if right { crate::tray::Click::Right } else { crate::tray::Click::Left }, at),
             Some(Zone::System) if !right => {
-                crate::flyout::open(crate::flyout::Panel::QuickSettings, zone, dock_top);
-                self.update_label();
+                self.on_mouse_leave();
+                crate::quick::toggle(&self.gfx.engine(), zone, dock_top);
             }
             Some(Zone::Clock) if !right => {
                 self.on_mouse_leave();
