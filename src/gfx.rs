@@ -538,7 +538,7 @@ impl Gfx {
 }
 
 /// Width of one network/sound/battery glyph slot, and the system zone's padding, in DIPs.
-const SYS_SLOT: f32 = 30.0;
+const SYS_SLOT: f32 = 32.0;
 const SYS_PAD: f32 = 0.0;
 
 impl Gfx {
@@ -555,14 +555,15 @@ impl Gfx {
             x += 32.0 * s;
         }
         // Every gap between neighbouring icons and the clock is about the same (~14 px at 100%):
-        // tray icons are 18 wide in 32-wide zones, glyphs are ~13 wide in 30-wide slots.
+        // tray icons are 18 wide in 32-wide zones, glyphs are ~13 wide in 32-wide slots.
         let sys_w = SYS_SLOT * s * look.glyphs.len() as f32 + 2.0 * SYS_PAD * s;
         zones.push([x, x + sys_w]);
         x += sys_w;
         let font = 12.5 * s;
         let tw = self.text_size(look.time, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(40.0 * s);
         let dw = self.text_size(look.date, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(60.0 * s);
-        let clock_w = (tw.max(dw) + 12.0 * s).ceil();
+        // Room either side of the time for the notifications dot (it sits just after the time).
+        let clock_w = (dw.max(tw + 20.0 * s) + 8.0 * s).ceil();
         zones.push([x, x + clock_w]);
         x += clock_w + 6.0 * s;
         (x.ceil(), zones)

@@ -53,8 +53,8 @@ const WM_APP_NOTES: u32 = WM_APP + 41;
 const RISE_MS: u32 = 300;
 const SINK_MS: u32 = 180;
 const TIMER_HIDE: usize = 1;
-/// Frames of a notification leaving.
-const TIMER_FX: usize = 2;
+/// Posted once per frame of the display while cards move (see [`Frames`]).
+const WM_APP_FRAME: u32 = WM_APP + 42;
 /// A dismissed card slides off and fades for OUT_MS (with "Clear all" each card starts
 /// STAGGER_MS after the one above it), then the rest close up over CLOSE_MS.
 const OUT_MS: f32 = 220.0;
@@ -69,6 +69,66 @@ struct Fx {
     /// Height of the notifications part before and after.
     from_nh: f32,
     to_nh: f32,
+    /// How far (px) and how faded a swiped card already was when it was let go.
+    from_dx: f32,
+}
+
+/// A card held with the mouse: it follows the pointer sideways.
+struct Drag {
+    id: u32,
+    /// Where the button went down, and how far the card has moved (px).
+    x0: f32,
+    dx: f32,
+    /// Moved far enough to be a swipe rather than a click.
+    moved: bool,
+    /// Recent pointer positions, for the speed it's let go at.
+    trail: Vec<(std::time::Instant, f32)>,
+}
+
+/// A card let go before it was far enough: it springs back.
+struct Back {
+    id: u32,
+    from_dx: f32,
+    start: std::time::Instant,
+}
+
+const BACK_MS: f32 = 220.0;
+
+/// A card fades as it's swiped further: its opacity at `dx` px.
+fn swipe_fade(dx: f32, card_w: f32) -> f32 {
+    (1.0 - dx.abs() / card_w * 0.8).clamp(0.0, 1.0)
+}
+
+/// A frame clock in step with the display (240 Hz on a 240 Hz screen): a thread waits for
+/// each frame Windows composes and posts WM_APP_FRAME, one at a time.
+struct Frames;
+static FRAMES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FRAME_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Frames {
+    fn start(hwnd: HWND) {
+        use std::sync::atomic::Ordering;
+        if FRAMES_ON.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let h = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            while FRAMES_ON.load(Ordering::Acquire) {
+                if unsafe { DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+                if !FRAME_QUEUED.swap(true, Ordering::AcqRel) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(h as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+    }
+
+    fn stop() {
+        FRAMES_ON.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn ease_out(p: f32) -> f32 {
@@ -113,6 +173,13 @@ struct Calendar {
     surface: CompositionDrawingSurface,
     /// The rounded outline, rebuilt for each size.
     border: Option<ShapeVisual>,
+    border_geo: Option<CompositionRoundedRectangleGeometry>,
+    clip: Option<RectangleClip>,
+    /// The window's height in pixels (the glass can be shorter while cards leave).
+    win_h: f32,
+    /// A card being swiped with the mouse, or springing back.
+    drag: Option<Drag>,
+    back: Option<Back>,
     ease_in: CubicBezierEasingFunction,
     ease_out: CubicBezierEasingFunction,
     dwrite: IDWriteFactory,
@@ -347,6 +414,11 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             panel,
             surface,
             border: None,
+            border_geo: None,
+            clip: None,
+            win_h: 0.0,
+            drag: None,
+            back: None,
             ease_in,
             ease_out,
             dwrite,
@@ -387,8 +459,11 @@ impl Calendar {
             let c = &self.gfx.compositor;
             let (wf, hf, r) = (w as f32, h as f32, RADIUS * s);
             let _ = self.panel.SetSize(v2(wf, hf));
-            if let Ok(clip) = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, wf, hf, v2(r, r), v2(r, r), v2(r, r), v2(r, r)) {
-                let _ = self.panel.SetClip(&clip);
+            let _ = self.panel.SetOffset(v3(0.0, 0.0, 0.0));
+            self.win_h = hf;
+            self.clip = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, wf, hf, v2(r, r), v2(r, r), v2(r, r), v2(r, r)).ok();
+            if let Some(clip) = &self.clip {
+                let _ = self.panel.SetClip(clip);
             }
             if let Some(old) = self.border.take() {
                 if let Ok(kids) = self.panel.Children() {
@@ -410,9 +485,28 @@ impl Calendar {
                 sv.Shapes()?.Append(&shape)?;
                 sv.SetSize(v2(wf, hf))?;
                 self.panel.Children()?.InsertAtTop(&sv)?;
+                self.border_geo = Some(geo);
                 Ok(sv)
             })();
             self.border = border.ok();
+        }
+    }
+
+    /// While cards leave, the glass shrinks from the top without moving the window (resizing a
+    /// window every frame can't keep up with the display): the panel moves down inside it.
+    fn set_visible_height(&self, nh: f32) {
+        let s = self.s;
+        let (wf, ph) = (W * s, ((nh + H) * s).min(self.win_h));
+        let top = self.win_h - ph;
+        let _ = self.panel.SetOffset(v3(0.0, top, 0.0));
+        let _ = self.panel.SetSize(v2(wf, ph));
+        if let Some(clip) = &self.clip {
+            let _ = clip.SetBottom(ph);
+        }
+        if let (Some(geo), Some(sv)) = (&self.border_geo, &self.border) {
+            let thick = s.max(1.0).round();
+            let _ = geo.SetSize(v2(wf.round() - thick, ph - thick));
+            let _ = sv.SetSize(v2(wf.round(), ph));
         }
     }
 
@@ -507,8 +601,20 @@ impl Calendar {
 
     /// Each card to draw now: which note, where, and how opaque.
     fn card_layout(&self) -> Vec<(usize, D2D_RECT_F, f32)> {
+        let s = self.s;
+        let card_w = (W - 2.0 * SIDE + 12.0) * s;
+        let shift = |mut r: D2D_RECT_F, dx: f32| {
+            r.left += dx;
+            r.right += dx;
+            r
+        };
         let Some(fx) = &self.fx else {
-            return (0..self.cards().0).map(|i| (i, self.card_rect(i as f32), 1.0)).collect();
+            return (0..self.cards().0)
+                .map(|i| {
+                    let dx = self.swipe_dx(self.notes[i].id);
+                    (i, shift(self.card_rect(i as f32), dx), swipe_fade(dx, card_w))
+                })
+                .collect();
         };
         let (t, out_end) = self.fx_times(fx);
         let q = ease_in_out((t - out_end) / CLOSE_MS);
@@ -517,13 +623,10 @@ impl Calendar {
         for (i, note) in self.notes.iter().enumerate() {
             if fx.ids.contains(&note.id) {
                 if i < MAX_CARDS {
-                    // Slides off to the right and fades.
-                    let p = (t - gone as f32 * STAGGER_MS) / OUT_MS;
-                    let mut r = self.card_rect(i as f32);
-                    let dx = ease_out(p) * (W * 0.6) * self.s;
-                    r.left += dx;
-                    r.right += dx;
-                    v.push((i, r, 1.0 - p.clamp(0.0, 1.0)));
+                    // Slides off to the right and fades (carrying on from where a swipe let go).
+                    let p = ((t - gone as f32 * STAGGER_MS) / OUT_MS).clamp(0.0, 1.0);
+                    let dx = lerp(fx.from_dx, card_w + 24.0 * s, ease_out(p));
+                    v.push((i, shift(self.card_rect(i as f32), dx), swipe_fade(fx.from_dx, card_w) * (1.0 - p)));
                     gone += 1;
                 }
             } else {
@@ -539,45 +642,133 @@ impl Calendar {
         v
     }
 
+    /// How far (px) a card is pulled sideways by a swipe, or springing back from one.
+    fn swipe_dx(&self, id: u32) -> f32 {
+        if let Some(d) = self.drag.as_ref().filter(|d| d.id == id && d.moved) {
+            return d.dx;
+        }
+        if let Some(b) = self.back.as_ref().filter(|b| b.id == id) {
+            let p = b.start.elapsed().as_secs_f32() * 1000.0 / BACK_MS;
+            return lerp(b.from_dx, 0.0, ease_out(p));
+        }
+        0.0
+    }
+
     /// Takes these notes out of the list with an animation.
     fn leave(&mut self, ids: Vec<u32>) {
+        self.leave_from(ids, 0.0);
+    }
+
+    /// The same, for a card already swiped `from_dx` px to the right.
+    fn leave_from(&mut self, ids: Vec<u32>, from_dx: f32) {
         self.finish_fx();
+        self.back = None;
         let left = self.notes.iter().filter(|n| !ids.contains(&n.id)).count();
         let to_nh = self.height_for(left);
-        self.fx = Some(Fx { start: std::time::Instant::now(), ids, from_nh: self.nh, to_nh });
+        self.fx = Some(Fx { start: std::time::Instant::now(), ids, from_nh: self.nh, to_nh, from_dx });
         self.hover = None;
-        unsafe {
-            SetTimer(self.hwnd, TIMER_FX, 15, None);
-        }
+        Frames::start(self.hwnd);
         self.draw();
     }
 
-    /// One frame of the leaving animation.
+    /// One frame of whatever is moving: cards leaving, the glass closing up, a card springing back.
     fn tick(&mut self) {
-        let Some(fx) = &self.fx else { return };
-        let (t, out_end) = self.fx_times(fx);
-        if t >= out_end + CLOSE_MS {
-            self.finish_fx();
-            return;
+        if self.back.as_ref().is_some_and(|b| b.start.elapsed().as_secs_f32() * 1000.0 >= BACK_MS) {
+            self.back = None;
         }
-        let nh = lerp(fx.from_nh, fx.to_nh, ease_in_out((t - out_end) / CLOSE_MS));
-        if (nh - self.nh).abs() > 0.25 {
-            self.nh = nh;
-            if self.open {
-                self.layout(self.dock_top);
+        if let Some(fx) = &self.fx {
+            let (t, out_end) = self.fx_times(fx);
+            if t >= out_end + CLOSE_MS {
+                self.finish_fx();
+            } else {
+                let nh = lerp(fx.from_nh, fx.to_nh, ease_in_out((t - out_end) / CLOSE_MS));
+                if (nh - self.nh).abs() > 0.001 {
+                    self.nh = nh;
+                    if self.open {
+                        self.set_visible_height(nh);
+                    }
+                }
             }
         }
+        if self.fx.is_none() && self.back.is_none() {
+            Frames::stop();
+        }
         self.draw();
     }
 
-    /// Ends the leaving animation: the notes are gone and the panel is its new height.
+    /// Ends the leaving animation: the notes are gone and the window is its new height.
     fn finish_fx(&mut self) {
         let Some(fx) = self.fx.take() else { return };
-        unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_FX);
-        }
         self.notes.retain(|n| !fx.ids.contains(&n.id));
-        self.refit();
+        self.nh = self.notes_height();
+        self.hover = None;
+        if self.open {
+            self.layout(self.dock_top);
+        }
+        self.draw();
+    }
+
+    /// The button went down on a card: it may be a click, or the start of a swipe.
+    fn on_press(&mut self, x: f32, y: f32) {
+        if self.fx.is_some() {
+            return;
+        }
+        if let Some(Hit::Note(i)) = self.hit(x, y) {
+            if let Some(note) = self.notes.get(i) {
+                self.back = None;
+                self.drag = Some(Drag { id: note.id, x0: x, dx: 0.0, moved: false, trail: vec![(std::time::Instant::now(), x)] });
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+        }
+    }
+
+    /// The pointer moved while a card is held: the card follows it sideways (only a little
+    /// to the left, as if on a rubber band).
+    fn on_drag(&mut self, x: f32) -> bool {
+        let s = self.s;
+        let Some(d) = self.drag.as_mut() else { return false };
+        let raw = x - d.x0;
+        if !d.moved && raw.abs() > 6.0 * s {
+            d.moved = true;
+            self.hover = None;
+        }
+        d.dx = if raw >= 0.0 { raw } else { raw * 0.25 };
+        let now = std::time::Instant::now();
+        d.trail.push((now, x));
+        d.trail.retain(|(t, _)| now.duration_since(*t).as_millis() < 80);
+        if d.moved {
+            self.draw();
+        }
+        true
+    }
+
+    /// The button came up while a card was held: far or fast enough to the right dismisses
+    /// it, otherwise it springs back. Returns whether this was a swipe (not a click).
+    fn on_release(&mut self) -> bool {
+        let Some(d) = self.drag.take() else { return false };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if !d.moved {
+            return false;
+        }
+        let s = self.s;
+        let card_w = (W - 2.0 * SIDE + 12.0) * s;
+        // Speed over the last few moments, px per ms.
+        let speed = match (d.trail.first(), d.trail.last()) {
+            (Some(a), Some(b)) if b.0 > a.0 => (b.1 - a.1) / (b.0.duration_since(a.0).as_secs_f32() * 1000.0),
+            _ => 0.0,
+        };
+        if d.dx > card_w * 0.35 || (d.dx > 12.0 * s && speed > 0.6 * s) {
+            crate::notes::dismiss(d.id);
+            self.leave_from(vec![d.id], d.dx.max(0.0));
+        } else {
+            self.back = Some(Back { id: d.id, from_dx: d.dx, start: std::time::Instant::now() });
+            Frames::start(self.hwnd);
+        }
+        true
     }
 
     /// What's clickable right now.
@@ -824,6 +1015,9 @@ impl Calendar {
     }
 
     fn on_move(&mut self, x: f32, y: f32) {
+        if self.on_drag(x) {
+            return;
+        }
         if !self.tracking {
             self.tracking = true;
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -900,8 +1094,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_LBUTTONDOWN => {
+                let (x, y) = xy(lp);
+                with(|c| c.on_press(x, y));
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                // Lost hold of the mouse mid-swipe: the card springs back.
+                with(|c| {
+                    if c.drag.is_some() {
+                        c.on_release();
+                    }
+                });
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
                 let (x, y) = xy(lp);
+                // The end of a swipe isn't a click.
+                if with(|c| c.on_release()) == Some(true) {
+                    return LRESULT(0);
+                }
                 if let Some(Some(uri)) = with(|c| c.on_click(x, y)) {
                     close();
                     if !uri.is_empty() {
@@ -919,7 +1131,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(|c| c.step_month(if delta > 0 { -1 } else { 1 }));
                 LRESULT(0)
             }
-            WM_TIMER if wp.0 == TIMER_FX => {
+            WM_APP_FRAME => {
+                FRAME_QUEUED.store(false, std::sync::atomic::Ordering::Release);
                 with(|c| c.tick());
                 LRESULT(0)
             }
