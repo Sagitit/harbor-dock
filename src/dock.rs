@@ -2195,7 +2195,7 @@ impl Dock {
         let white = windows::UI::Color { A: 255, R: 255, G: 255, B: 255 };
         // The soft band inside the edge (wide and faint, then narrower and brighter), then the
         // crisp rim on top.
-        for (thick, peak) in [(7.0 * s, 26.0), (3.5 * s, 40.0), ((1.2 * s).max(1.0), 255.0)] {
+        for (thick, peak) in [(6.0 * s, 14.0), (3.0 * s, 20.0), (s.max(1.0), 110.0)] {
             let layer = c.CreateSpriteVisual()?;
             let brush = c.CreateMaskBrush()?;
             brush.SetSource(&self.gfx.rounded_brush(r, Some((thick, white)))?)?;
