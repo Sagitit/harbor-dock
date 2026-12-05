@@ -26,9 +26,11 @@ use windows::core::*;
 const STRIP_PX: f32 = 2.0;
 const MAX_STRIPS: usize = 520;
 /// Length of the whole effect.
-const DURATION_MS: u32 = 420;
+const DURATION_MS: u32 = 480;
 /// Share of the effect spent bending before the slide starts.
 const BEND: f32 = 0.35;
+/// Share of the way down (window top to icon) before the sides start curving in.
+const NECK_FROM: f32 = 0.3;
 const TIMER_DONE: usize = 1;
 const TIMER_HIDE: usize = 2;
 /// Keyframes per strip path (the compositor draws straight lines between them).
@@ -303,9 +305,11 @@ impl Lamp {
                 let slide = ((p - BEND) / (1.0 - BEND)).clamp(0.0, 1.0);
                 let y = ys + (ye - ys) * slide;
                 let h = hs + (he - hs) * slide;
-                // How close the strip is to the icon, shaped into a smooth funnel.
+                // How close the strip is to the icon, shaped into a genie funnel: the top part
+                // stays square, then the sides curve in (S-shaped) to the icon's width.
                 let f = ((y + h / 2.0 - wy) / span).clamp(0.0, 1.0);
-                let k = bend * f * f * (3.0 - 2.0 * f);
+                let g = ((f - NECK_FROM) / (1.0 - NECK_FROM)).clamp(0.0, 1.0);
+                let k = bend * g * g * g * (g * (g * 6.0 - 15.0) + 10.0);
                 let w = ww + (iw - ww) * k;
                 let cx = wcx + (icx - wcx) * k;
                 (v3(cx - w / 2.0, y, 0.0), v2(w, h + 1.0))
