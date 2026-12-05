@@ -45,6 +45,26 @@ const TIMER_FRESH: usize = 4;
 /// How long after the window is back new pictures of it are still taken (the effect is
 /// mostly opened out by then).
 const FRESH_FOR_MS: u128 = 340;
+/// The drop shadow drawn under the window during the effect (like Windows' own): blur,
+/// darkness and how far below the window it falls (blur and drop at 100% scale).
+const SHADOW_SIGMA: f32 = 21.0;
+const SHADOW_OPACITY: f32 = 0.4;
+const SHADOW_DROP: f32 = 16.0;
+
+/// Where a genie's strips head: the window's top, how far the funnel reaches, and which way.
+struct Path {
+    wy: f32,
+    span: f32,
+    minimizing: bool,
+}
+
+/// The error function (Abramowitz and Stegun 7.1.26, good to about 1e-7): how much of a
+/// blurred edge has been crossed.
+fn erf(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let y = 1.0 - (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t * (-x * x).exp();
+    if x >= 0.0 { y } else { -y }
+}
 /// Keyframes per strip path (the compositor draws straight lines between them).
 const STEPS: usize = 20;
 
@@ -84,7 +104,7 @@ struct Lamp {
     queued: Option<(Rc<snapshot::Snap>, RECT, RECT, CompositionDrawingSurface)>,
     /// The drop shadow drawn under the effect: switched off once the real window (with its
     /// own) is back under it, so the two never stack.
-    shade: RefCell<Option<SpriteVisual>>,
+    shade: RefCell<Option<ContainerVisual>>,
     /// The still picture of what's behind a window coming back (see `bring_back_early`).
     backdrop: Option<(HWND, Gfx)>,
     /// A window to bring back as soon as the backdrop covers its spot.
@@ -252,7 +272,10 @@ fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT
                     lamp.queued = Some((snap.clone(), win, icon, picture));
                     unsafe { PostMessageW(lamp.hwnd, WM_APP_LAMP_BUILD, WPARAM(0), LPARAM(0)).is_ok() }
                 }
-                Err(_) => false,
+                Err(e) => {
+                    log(&format!("cover failed: {e:?}"));
+                    false
+                }
             }
         } else {
             match lamp.run(snap, win, icon, false, None) {
@@ -260,7 +283,10 @@ fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT
                     lamp.live = Some((target, picture, snap.w, snap.h, win, None));
                     true
                 }
-                Err(_) => false,
+                Err(e) => {
+                    log(&format!("restore effect failed: {e:?}"));
+                    false
+                }
             }
         };
         if ok && !minimizing {
@@ -403,10 +429,12 @@ pub fn on_timer(hwnd: HWND, id: usize) {
                     let _ = s.StopAnimation(&HSTRING::from("Opacity"));
                     let _ = s.SetOpacity(0.0);
                 }
-                if let Some((bd, _)) = &lamp.backdrop {
-                    unsafe {
-                        let _ = ShowWindow(*bd, SW_HIDE);
-                    }
+                // Made see-through in the same graphics update as the effect's shadow goes (the
+                // windows share one compositor), so the window's own shadow shows in the very
+                // frame the effect's leaves; hiding the window itself would land a frame apart.
+                if let Some((_, g)) = &lamp.backdrop {
+                    let _ = g.root.StopAnimation(&HSTRING::from("Opacity"));
+                    let _ = g.root.SetOpacity(0.0);
                 }
                 if let Ok(fade) = lamp.gfx.compositor.CreateScalarKeyFrameAnimation() {
                     let _ = fade.InsertKeyFrame(0.0, 1.0);
@@ -647,29 +675,102 @@ impl Lamp {
         unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0
     }
 
-    /// The window's drop shadow, like the one Windows gives it (the picture alone has none, so
-    /// the shadow would pop in or vanish when the window itself takes over). A shape of its
-    /// own that draws nothing but its shadow.
-    fn shadow(&self, win: RECT, x: f32, y: f32, w: f32, h: f32) -> Result<Option<SpriteVisual>> {
-        *self.shade.borrow_mut() = None;
+    /// The window's drop shadow as a picture, like the one Windows gives it (none for a
+    /// maximized window): a soft dark box `m` larger than the window on every side, to be
+    /// shown `off` lower than the window. Drawn at a quarter size (it's all blur) and stretched.
+    /// Returns the picture, its size in pixels, `m` and `off`.
+    fn shadow_picture(&self, win: RECT, ww: f32, wh: f32) -> Result<Option<(CompositionDrawingSurface, u32, u32, f32, f32)>> {
         if !Self::framed(win) {
             return Ok(None);
         }
-        let c = &self.gfx.compositor;
         let s = self.scale();
-        let sprite = c.CreateSpriteVisual()?;
-        sprite.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 0, R: 0, G: 0, B: 0 })?)?;
-        sprite.SetOffset(v3(x, y, 0.0))?;
-        sprite.SetSize(v2(w, h))?;
-        let shadow = c.CreateDropShadow()?;
-        shadow.SetMask(&self.gfx.rounded_brush((8.0 * s).round(), None)?)?;
-        shadow.SetBlurRadius(64.0 * s)?;
-        shadow.SetOffset(v3(0.0, 16.0 * s, 0.0))?;
-        shadow.SetColor(windows::UI::Color { A: 255, R: 0, G: 0, B: 0 })?;
-        shadow.SetOpacity(0.4)?;
-        sprite.SetShadow(&shadow)?;
-        *self.shade.borrow_mut() = Some(sprite.clone());
-        Ok(Some(sprite))
+        let sigma = SHADOW_SIGMA * s;
+        let m = (sigma * 3.0).ceil();
+        let down = 4.0;
+        let (w, h) = (((ww + 2.0 * m) / down).ceil() as usize, ((wh + 2.0 * m) / down).ceil() as usize);
+        // A blurred box is a blurred edge across times a blurred edge down.
+        let k = 1.0 / (sigma * std::f32::consts::SQRT_2);
+        let edge = |len: usize, size: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| {
+                    let x = (i as f32 + 0.5) * down;
+                    0.5 * (erf((x - m) * k) - erf((x - m - size) * k))
+                })
+                .collect()
+        };
+        let (gx, gy) = (edge(w, ww), edge(h, wh));
+        // Black, premultiplied: only the alpha is set.
+        let mut px = vec![0u8; w * h * 4];
+        for (y, fy) in gy.iter().enumerate() {
+            for (x, fx) in gx.iter().enumerate() {
+                px[(y * w + x) * 4 + 3] = (SHADOW_OPACITY * fx * fy * 255.0).round() as u8;
+            }
+        }
+        let picture = self.gfx.image_surface(&px, w as u32, h as u32)?;
+        Ok(Some((picture, w as u32, h as u32, m, (SHADOW_DROP * s).round())))
+    }
+
+    /// Cuts `picture` (`pw` by `ph` pixels) into `n` strips across and sends each along its own
+    /// path between the boxes `from` and `to` (x, y, width, height): the genie. Strips are
+    /// `overlap` pixels taller than their share, so no seams show between them.
+    #[allow(clippy::too_many_arguments)]
+    fn strips(&self, kids: &VisualCollection, picture: &CompositionDrawingSurface, pw: u32, ph: u32, n: usize, from: (f32, f32, f32, f32), to: (f32, f32, f32, f32), path: &Path, linear: &LinearEasingFunction, overlap: f32) -> Result<()> {
+        let c = &self.gfx.compositor;
+        let ((fx, fy, fw, fh), (tx, ty, tw, th)) = (from, to);
+        let (fcx, tcx) = (fx + fw / 2.0, tx + tw / 2.0);
+        let (hs, he) = (fh / n as f32, th / n as f32);
+        for i in 0..n {
+            // This strip's rows of the picture: the shared picture, shifted up so they show.
+            // Each strip keeps its rows' own size and is only scaled, which is cheap for the
+            // graphics card: nothing is redrawn while the effect plays.
+            let r0 = (i * ph as usize) / n;
+            let r1 = (((i + 1) * ph as usize) / n).max(r0 + 1).min(ph as usize);
+            let rows = (r1 - r0) as f32;
+            let brush = c.CreateSurfaceBrushWithSurface(picture)?;
+            brush.SetStretch(CompositionStretch::None)?;
+            brush.SetHorizontalAlignmentRatio(0.0)?;
+            brush.SetVerticalAlignmentRatio(0.0)?;
+            brush.SetOffset(v2(0.0, -(r0 as f32)))?;
+            let strip = c.CreateSpriteVisual()?;
+            strip.SetBrush(&brush)?;
+            // Soft edges: the funnel's sides come out smooth, not stepped.
+            strip.SetBorderMode(CompositionBorderMode::Soft)?;
+
+            let (ys, ye) = (fy + i as f32 * hs, ty + i as f32 * he);
+            // Where the strip is and how wide, at progress p (0 = window, 1 = inside the icon).
+            let at = |p: f32| -> (windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector3) {
+                let bend = (p / BEND).clamp(0.0, 1.0);
+                let slide = ((p - BEND) / (1.0 - BEND)).clamp(0.0, 1.0);
+                let y = ys + (ye - ys) * slide;
+                let h = hs + (he - hs) * slide;
+                // How close the strip is to the icon, shaped into a genie funnel: the top part
+                // stays square, then the sides curve in (S-shaped) to the icon's width.
+                let f = ((y + h / 2.0 - path.wy) / path.span).clamp(0.0, 1.0);
+                let g = ((f - NECK_FROM) / (1.0 - NECK_FROM)).clamp(0.0, 1.0);
+                let k = bend * g * g * g * (g * (g * 6.0 - 15.0) + 10.0);
+                let w = fw + (tw - fw) * k;
+                let cx = fcx + (tcx - fcx) * k;
+                (v3(cx - w / 2.0, y, 0.0), v3(w / pw as f32, (h + overlap) / rows, 1.0))
+            };
+            let offset = c.CreateVector3KeyFrameAnimation()?;
+            let size = c.CreateVector3KeyFrameAnimation()?;
+            for s in 0..=STEPS {
+                let t = s as f32 / STEPS as f32;
+                let (o, z) = at(if path.minimizing { ease(t) } else { restore_path(t) });
+                offset.InsertKeyFrameWithEasingFunction(t, o, linear)?;
+                size.InsertKeyFrameWithEasingFunction(t, z, linear)?;
+            }
+            let (o, z) = at(if path.minimizing { 0.0 } else { 1.0 });
+            strip.SetOffset(o)?;
+            strip.SetSize(v2(pw as f32, rows))?;
+            strip.SetScale(z)?;
+            for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Scale", size.cast::<CompositionAnimation>()?)] {
+                anim.cast::<KeyFrameAnimation>()?.SetDuration(ms(DURATION_MS))?;
+                strip.StartAnimation(&HSTRING::from(prop), &anim)?;
+            }
+            kids.InsertAtTop(&strip)?;
+        }
+        Ok(())
     }
 
     /// The window's picture for the graphics card, with Windows 11's rounded corners cut into
@@ -706,9 +807,12 @@ impl Lamp {
         }
         let picture = self.picture(snap, win)?;
         let (x, y, w, h) = ((win.left - bx) as f32, (win.top - by) as f32, (win.right - win.left) as f32, (win.bottom - win.top) as f32);
-        if let Some(shadow) = self.shadow(win, x, y, w, h)? {
-            kids.InsertAtTop(&shadow)?;
+        let shadow_box = self.gfx.compositor.CreateContainerVisual()?;
+        kids.InsertAtTop(&shadow_box)?;
+        if let Some((spic, _, _, m, off)) = self.shadow_picture(win, w, h)? {
+            shadow_box.Children()?.InsertAtTop(&self.framed_picture(&spic, x - m, y - m + off, w + 2.0 * m, h + 2.0 * m)?)?;
         }
+        *self.shade.borrow_mut() = Some(shadow_box);
         kids.InsertAtTop(&self.framed_picture(&picture, x, y, w, h)?)?;
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -722,92 +826,32 @@ impl Lamp {
         let (bx, by, bw, bh) = bounds(win, icon);
         let (wx, wy, ww, wh) = ((win.left - bx) as f32, (win.top - by) as f32, (win.right - win.left) as f32, (win.bottom - win.top) as f32);
         let (ix, iy, iw, ih) = ((icon.left - bx) as f32, (icon.top - by) as f32, (icon.right - icon.left) as f32, (icon.bottom - icon.top) as f32);
-        let (wcx, icx) = (wx + ww / 2.0, ix + iw / 2.0);
         // How far the funnel reaches: from the window's top down to the icon's top.
         let span = (iy - wy).max(1.0);
 
         let kids = self.gfx.root.Children()?;
         kids.RemoveAll()?;
-        // The window's shadow: it fades as the window starts to bend into the icon, and back
-        // in as the window settles into place.
-        if let Some(shadow) = self.shadow(win, wx, wy, ww, wh)? {
-            let fade = c.CreateScalarKeyFrameAnimation()?;
-            if minimizing {
-                fade.InsertKeyFrame(0.0, 1.0)?;
-                fade.InsertKeyFrame(0.22, 0.0)?;
-                fade.InsertKeyFrame(1.0, 0.0)?;
-            } else {
-                shadow.SetOpacity(0.0)?;
-                fade.InsertKeyFrame(0.0, 0.0)?;
-                fade.InsertKeyFrame(0.78, 0.0)?;
-                fade.InsertKeyFrame(1.0, 1.0)?;
-            }
-            fade.SetDuration(ms(DURATION_MS))?;
-            shadow.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
-            kids.InsertAtTop(&shadow)?;
-        }
-
-        let n = ((wh / STRIP_PX) as usize).clamp(24, MAX_STRIPS).min(snap.h as usize).max(1);
-        let (hs, he) = (wh / n as f32, ih / n as f32);
-        // Each strip gets its own path, worked out here from one progress value P
-        // (0 = window, 1 = inside the icon) and handed to the compositor as keyframes.
         let linear = c.CreateLinearEasingFunction()?;
         // The picture goes to the graphics card once; each strip shows its own rows of it.
         let picture = match picture {
             Some(p) => p,
             None => self.picture(snap, win)?,
         };
-        for i in 0..n {
-            // This strip's rows of the snapshot: the shared picture, shifted up so they show.
-            // Each strip keeps its rows' own size and is only scaled, which is cheap for the
-            // graphics card: nothing is redrawn while the effect plays.
-            let r0 = (i * snap.h as usize) / n;
-            let r1 = (((i + 1) * snap.h as usize) / n).max(r0 + 1).min(snap.h as usize);
-            let rows = (r1 - r0) as f32;
-            let brush = c.CreateSurfaceBrushWithSurface(&picture)?;
-            brush.SetStretch(CompositionStretch::None)?;
-            brush.SetHorizontalAlignmentRatio(0.0)?;
-            brush.SetVerticalAlignmentRatio(0.0)?;
-            brush.SetOffset(v2(0.0, -(r0 as f32)))?;
-            let strip = c.CreateSpriteVisual()?;
-            strip.SetBrush(&brush)?;
-            // Soft edges: the funnel's sides come out smooth, not stepped.
-            strip.SetBorderMode(CompositionBorderMode::Soft)?;
-
-            let (ys, ye) = (wy + i as f32 * hs, iy + i as f32 * he);
-            // Where the strip is and how wide, at progress p.
-            let at = |p: f32| -> (windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector3) {
-                let bend = (p / BEND).clamp(0.0, 1.0);
-                let slide = ((p - BEND) / (1.0 - BEND)).clamp(0.0, 1.0);
-                let y = ys + (ye - ys) * slide;
-                let h = hs + (he - hs) * slide;
-                // How close the strip is to the icon, shaped into a genie funnel: the top part
-                // stays square, then the sides curve in (S-shaped) to the icon's width.
-                let f = ((y + h / 2.0 - wy) / span).clamp(0.0, 1.0);
-                let g = ((f - NECK_FROM) / (1.0 - NECK_FROM)).clamp(0.0, 1.0);
-                let k = bend * g * g * g * (g * (g * 6.0 - 15.0) + 10.0);
-                let w = ww + (iw - ww) * k;
-                let cx = wcx + (icx - wcx) * k;
-                (v3(cx - w / 2.0, y, 0.0), v3(w / snap.w as f32, (h + 1.0) / rows, 1.0))
-            };
-            let offset = c.CreateVector3KeyFrameAnimation()?;
-            let size = c.CreateVector3KeyFrameAnimation()?;
-            for s in 0..=STEPS {
-                let t = s as f32 / STEPS as f32;
-                let (o, z) = at(if minimizing { ease(t) } else { restore_path(t) });
-                offset.InsertKeyFrameWithEasingFunction(t, o, &linear)?;
-                size.InsertKeyFrameWithEasingFunction(t, z, &linear)?;
-            }
-            let (o, z) = at(if minimizing { 0.0 } else { 1.0 });
-            strip.SetOffset(o)?;
-            strip.SetSize(v2(snap.w as f32, rows))?;
-            strip.SetScale(z)?;
-            for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Scale", size.cast::<CompositionAnimation>()?)] {
-                anim.cast::<KeyFrameAnimation>()?.SetDuration(ms(DURATION_MS))?;
-                strip.StartAnimation(&HSTRING::from(prop), &anim)?;
-            }
-            kids.InsertAtTop(&strip)?;
+        let path = Path { wy, span, minimizing };
+        // The window's shadow, in strips of its own that take the same paths as the window's:
+        // it bends and shrinks into the icon with the window, and grows back out with it.
+        let shadow_box = c.CreateContainerVisual()?;
+        kids.InsertAtTop(&shadow_box)?;
+        if let Some((spic, sw, sh, m, off)) = self.shadow_picture(win, ww, wh)? {
+            let (kw, kh) = (iw / ww, ih / wh);
+            let from = (wx - m, wy - m + off, ww + 2.0 * m, wh + 2.0 * m);
+            let to = (ix - m * kw, iy + (off - m) * kh, (ww + 2.0 * m) * kw, (wh + 2.0 * m) * kh);
+            let n = ((from.3 / 12.0) as usize).clamp(16, 96).min(sh as usize).max(1);
+            self.strips(&shadow_box.Children()?, &spic, sw, sh, n, from, to, &path, &linear, 0.0)?;
         }
+        *self.shade.borrow_mut() = Some(shadow_box);
+        let n = ((wh / STRIP_PX) as usize).clamp(24, MAX_STRIPS).min(snap.h as usize).max(1);
+        self.strips(&kids, &picture, snap.w, snap.h, n, (wx, wy, ww, wh), (ix, iy, iw, ih), &path, &linear, 1.0)?;
         if !minimizing {
             // The strips overlap a pixel and sit at in-between positions (no seams while they
             // move), which leaves the opened-out window slightly soft. On the very last frame a
