@@ -16,6 +16,8 @@ mod dock;
 mod gfx;
 mod preview;
 mod minanim;
+mod flyout;
+mod overflow;
 mod settings;
 mod status;
 mod tray;
@@ -250,6 +252,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         },
         WM_APP_TRAY => {
+            overflow::refresh();
             for_each_dock(|d| d.redraw_status());
             LRESULT(0)
         }

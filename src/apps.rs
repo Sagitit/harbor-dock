@@ -203,6 +203,15 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
     }
 }
 
+/// The program file a window belongs to.
+pub fn window_exe(hwnd: HWND) -> String {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 { String::new() } else { process_info(pid).exe }
+}
+
 fn process_info(pid: u32) -> ProcInfo {
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {

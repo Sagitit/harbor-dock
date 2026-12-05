@@ -45,6 +45,20 @@ pub struct TrayIcon {
     hidden: bool,
     /// Premultiplied BGRA picture of the icon, and its size.
     pub image: Option<Rc<(Vec<u8>, u32, u32)>>,
+    /// The icon's GUID as Windows writes it, e.g. "{699E423D-...}".
+    guid: Option<String>,
+    /// The program that owns the icon.
+    exe: String,
+    /// Shown next to the clock (Windows' "show in taskbar"); otherwise it's in the overflow.
+    pub promoted: bool,
+}
+
+/// An icon for the dock to draw.
+pub struct Shown {
+    pub key: String,
+    pub tip: String,
+    pub image: Option<Rc<(Vec<u8>, u32, u32)>>,
+    pub promoted: bool,
 }
 
 thread_local! {
@@ -104,8 +118,122 @@ pub fn stop() {
 }
 
 /// Icons to show, in the order apps added them.
-pub fn visible() -> Vec<(String, String, Option<Rc<(Vec<u8>, u32, u32)>>)> {
-    ICONS.with(|i| i.borrow().iter().filter(|t| !t.hidden).map(|t| (t.key.clone(), t.tip.clone(), t.image.clone())).collect())
+pub fn visible() -> Vec<Shown> {
+    ICONS.with(|i| {
+        i.borrow()
+            .iter()
+            .filter(|t| !t.hidden)
+            .map(|t| Shown { key: t.key.clone(), tip: t.tip.clone(), image: t.image.clone(), promoted: t.promoted })
+            .collect()
+    })
+}
+
+/// One entry of Windows' own list of tray icons (Settings > Personalization > Taskbar >
+/// "Other system tray icons"), which says whether each is shown next to the clock.
+struct Setting {
+    exe: String,
+    uid: Option<u32>,
+    guid: Option<String>,
+    promoted: bool,
+}
+
+/// Asks the dock to redraw its tray (e.g. the overflow opened or closed).
+pub fn changed() {
+    notify();
+}
+
+/// Reads Windows' list. Paths there start with a folder ID instead of e.g. "C:\Program Files".
+fn read_settings() -> Vec<Setting> {
+    use windows::Win32::System::Registry::*;
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let root = env("SystemRoot");
+    let program_files = Some(env("ProgramW6432")).filter(|p| !p.is_empty()).unwrap_or_else(|| env("ProgramFiles"));
+    let folders = [
+        ("{6D809377-6AF0-444B-8957-A3773F02200E}", program_files),
+        ("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}", env("ProgramFiles(x86)")),
+        ("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}", format!("{root}\\System32")),
+        ("{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}", format!("{root}\\SysWOW64")),
+        ("{F38BF404-1D43-42F2-9305-67DE0B28FC23}", root.clone()),
+    ];
+    let mut out = Vec::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Control Panel\\NotifyIconSettings"), 0, KEY_READ, &mut key).is_err() {
+            return out;
+        }
+        let text = |sub: &HSTRING, name: PCWSTR| -> Option<String> {
+            let mut buf = [0u16; 1024];
+            let mut len = (buf.len() * 2) as u32;
+            RegGetValueW(key, sub, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)).ok().ok()?;
+            let n = (len as usize / 2).saturating_sub(1);
+            Some(String::from_utf16_lossy(&buf[..n]))
+        };
+        let dword = |sub: &HSTRING, name: PCWSTR| -> Option<u32> {
+            let mut v = 0u32;
+            let mut len = 4u32;
+            RegGetValueW(key, sub, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as *mut _), Some(&mut len)).ok().ok()?;
+            Some(v)
+        };
+        for i in 0.. {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(key, i, PWSTR(name.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None).is_err() {
+                break;
+            }
+            let sub = HSTRING::from_wide(&name[..len as usize]).unwrap_or_default();
+            let Some(mut exe) = text(&sub, w!("ExecutablePath")) else { continue };
+            for (id, path) in &folders {
+                if exe.len() >= id.len() && exe[..id.len()].eq_ignore_ascii_case(id) && !path.is_empty() {
+                    exe = format!("{path}{}", &exe[id.len()..]);
+                }
+            }
+            out.push(Setting {
+                exe,
+                uid: dword(&sub, w!("UID")),
+                guid: text(&sub, w!("IconGuid")),
+                promoted: dword(&sub, w!("IsPromoted")) == Some(1),
+            });
+        }
+        let _ = RegCloseKey(key);
+    }
+    out
+}
+
+/// Is this icon one Windows shows next to the clock? Icons Windows doesn't know yet aren't.
+fn is_promoted(settings: &[Setting], t: &TrayIcon) -> bool {
+    let same_exe = |s: &&Setting| s.exe.eq_ignore_ascii_case(&t.exe);
+    let exact = settings.iter().filter(same_exe).find(|s| match (&t.guid, &s.guid) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, _) => s.uid == Some(t.uid),
+        _ => false,
+    });
+    exact.or_else(|| settings.iter().find(same_exe)).is_some_and(|s| s.promoted)
+}
+
+/// Checks Windows' list again (you may have changed it in Settings). True if anything moved.
+pub fn refresh_promotions() -> bool {
+    let settings = read_settings();
+    let changed = ICONS.with(|i| {
+        let mut changed = false;
+        for t in i.borrow_mut().iter_mut() {
+            let p = is_promoted(&settings, t);
+            changed |= p != t.promoted;
+            t.promoted = p;
+        }
+        changed
+    });
+    if changed {
+        notify();
+    }
+    changed
+}
+
+/// Formats a GUID's 16 bytes the way Windows writes it.
+fn guid_text(g: &[u8]) -> String {
+    let u32le = |i: usize| u32::from_le_bytes([g[i], g[i + 1], g[i + 2], g[i + 3]]);
+    let u16le = |i: usize| u16::from_le_bytes([g[i], g[i + 1]]);
+    let tail: String = g[10..16].iter().map(|b| format!("{b:02X}")).collect();
+    format!("{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{tail}}}", u32le(0), u16le(4), u16le(6), g[8], g[9])
 }
 
 /// The dock tells us where it drew each icon (screen pixels).
@@ -303,6 +431,7 @@ unsafe fn on_icon_message(b: &[u8]) -> bool {
     };
     let mut changed = false;
     let mut kept = false;
+    let mut added = false;
     ICONS.with(|icons| {
         let mut icons = icons.borrow_mut();
         let pos = icons.iter().position(|t| t.key == key);
@@ -312,7 +441,20 @@ unsafe fn on_icon_message(b: &[u8]) -> bool {
                     Some(i) => i,
                     // A change to an icon we missed (added before the dock started): take it in.
                     None => {
-                        icons.push(TrayIcon { key: key.clone(), owner, uid, callback: 0, version: 0, tip: String::new(), hidden: false, image: None });
+                        icons.push(TrayIcon {
+                            key: key.clone(),
+                            owner,
+                            uid,
+                            callback: 0,
+                            version: 0,
+                            tip: String::new(),
+                            hidden: false,
+                            image: None,
+                            guid: guid.map(guid_text),
+                            exe: crate::apps::window_exe(owner),
+                            promoted: false,
+                        });
+                        added = true;
                         icons.len() - 1
                     }
                 };
@@ -356,6 +498,10 @@ unsafe fn on_icon_message(b: &[u8]) -> bool {
             _ => {}
         }
     });
+    // A new icon: is it one Windows shows next to the clock? (refresh_promotions notifies.)
+    if added && refresh_promotions() {
+        return kept;
+    }
     if changed {
         notify();
     }

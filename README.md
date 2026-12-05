@@ -14,10 +14,13 @@ engine (the same GPU animation layer WinUI is built on).
 - **Magic-lamp minimize:** a minimizing window bends into a funnel and pours into its dock icon;
   click the icon and it pours back out. Turn off in the right-click menu ("Magic-lamp minimize
   effect") to get Windows' own shrink into the icon.
-- **Clock and tray:** the right end of the dock has the taskbar's tray icons (click, right-click
-  and tooltips go to the app), the network, volume and battery icons (click for Quick Settings,
-  scroll to change the volume, right-click for settings) and the time and date (click for
-  notifications and the calendar, right-click for date/time settings, Task Manager, Show desktop).
+- **Clock and tray:** the apps stay centred on screen; the clock and tray sit beside them on a
+  glass island of their own. It shows the tray icons you chose to show in Windows' taskbar
+  settings; the rest wait behind the ^ button, in a small popup like Windows' (click, right-click
+  and tooltips go to the app). The network, volume and battery icons open Quick Settings (scroll
+  to change the volume, right-click for settings); the time and date open notifications and the
+  calendar (right-click for date/time settings, Task Manager, Show desktop). Both panels open
+  above the icon you clicked and close when you click it again or click elsewhere.
   Turn off with "Show clock and tray" in the right-click menu.
 - **Middle-click:** opens a new window of that app.
 - **Drag** an icon left or right to reorder. Drag an open app (right of the divider) into the

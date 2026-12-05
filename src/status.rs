@@ -174,13 +174,3 @@ pub fn open(uri: &str) {
         ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL);
     }
 }
-
-/// Windows' Quick Settings panel (Wi-Fi, Bluetooth, volume, brightness…).
-pub fn open_quick_settings() {
-    open("ms-actioncenter:controlcenter/&showFooter=true");
-}
-
-/// Windows' notification centre, with the calendar.
-pub fn open_notifications() {
-    open("ms-actioncenter:");
-}

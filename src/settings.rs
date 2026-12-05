@@ -181,7 +181,7 @@ fn palette(dark: bool, accent: D2D1_COLOR_F) -> Pal {
 }
 
 /// Dark or light, and the accent colour WinUI uses for that theme.
-fn theme() -> (bool, D2D1_COLOR_F) {
+pub fn theme() -> (bool, D2D1_COLOR_F) {
     let ui = UISettings::new().ok();
     let dark = ui.as_ref().and_then(|u| u.GetColorValue(UIColorType::Background).ok()).is_none_or(|c| c.R < 128);
     let kind = if dark { UIColorType::AccentLight2 } else { UIColorType::AccentDark1 };

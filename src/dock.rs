@@ -121,10 +121,13 @@ struct Layout {
     centers: Vec<f32>,
     scales: Vec<f32>,
     sep_x: Option<f32>,
-    /// Left edge of the status area.
+    /// Left edge of the status area (its own glass island, right of the apps).
     status_left: f32,
     left: f32,
+    /// Right edge of the apps' plate.
     right: f32,
+    /// Right edge of everything, the status island included.
+    outer_right: f32,
 }
 
 /// Sizes in physical pixels for the current display scaling.
@@ -346,51 +349,14 @@ impl Dock {
         self.sep_visible = false;
 
         // Dock background ("plate"): blurred backdrop + tint + hairline border, rounded.
-        let plate = c.CreateContainerVisual()?;
+        let plate = self.glass()?;
         plate.SetOffset(v3(mid, m.win_h - m.plate_h, 0.0))?;
         plate.SetSize(v2(0.0, m.plate_h))?;
         let left = "(g.L + g.H * (g.ML - g.L))";
         let right = "(g.R + g.H * (g.MR - g.R))";
         bind(&c, &plate, "Offset", &format!("Vector3({left}, {}, 0)", m.win_h - m.plate_h), &[("g", &g)])?;
         bind(&c, &plate, "Size", &format!("Vector2({right} - {left}, {})", m.plate_h), &[("g", &g)])?;
-        let r = self.cfg.corner_radius * m.s;
-        let rr = v2(r, r);
-        let clip = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, 0.0, m.plate_h, rr, rr, rr, rr)?;
-        for (prop, expr) in [("Right", "p.Size.X"), ("Bottom", "p.Size.Y")] {
-            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
-            ex.SetReferenceParameter(&HSTRING::from("p"), &plate)?;
-            clip.StartAnimation(&HSTRING::from(prop), &ex)?;
-        }
-        plate.SetClip(&clip)?;
-        if self.cfg.background_blur {
-            if let Ok(backdrop) = c.CreateHostBackdropBrush() {
-                let blur = c.CreateSpriteVisual()?;
-                blur.SetBrush(&backdrop)?;
-                blur.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-                plate.Children()?.InsertAtTop(&blur)?;
-            }
-        }
-        let tint = c.CreateSpriteVisual()?;
-        tint.SetBrush(&c.CreateColorBrushWithColor(color(parse_color(&self.cfg.background_color, (28, 28, 30, 102))))?)?;
-        tint.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-        plate.Children()?.InsertAtTop(&tint)?;
         let border_col = parse_color(&self.cfg.border_color, (255, 255, 255, 46));
-        if border_col.3 > 0 {
-            let thick = m.s.max(1.0).round();
-            let geo = c.CreateRoundedRectangleGeometry()?;
-            geo.SetCornerRadius(v2((r - thick / 2.0).max(0.0), (r - thick / 2.0).max(0.0)))?;
-            geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
-            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("p.Size - Vector2({thick}, {thick})")))?;
-            ex.SetReferenceParameter(&HSTRING::from("p"), &plate)?;
-            geo.StartAnimation(&HSTRING::from("Size"), &ex)?;
-            let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
-            shape.SetStrokeBrush(&c.CreateColorBrushWithColor(color(border_col))?)?;
-            shape.SetStrokeThickness(thick)?;
-            let sv = c.CreateShapeVisual()?;
-            sv.Shapes()?.Append(&shape)?;
-            sv.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-            plate.Children()?.InsertAtTop(&sv)?;
-        }
         // The whole dock slides down/up as one piece for auto-hide.
         self.tucked = false;
         root.SetOffset(v3(0.0, 0.0, 0.0))?;
@@ -709,8 +675,15 @@ impl Dock {
         let rest_w: Vec<f32> = kinds.iter().map(|k| if k.is_some() { m.base } else { sep_w }).collect();
         let total_rest = rest_w.iter().sum::<f32>() + m.gap * (n.saturating_sub(1)) as f32;
         // The status area (clock, tray) follows the apps at the right end.
+        // The apps stay centred on the screen; the status island sits to their right
+        // (shifted left only if it wouldn't fit).
         let extra = self.status_width();
-        let x0 = ((self.win_w - total_rest.max(m.base) - extra) / 2.0).round();
+        let island_gap = if extra > 0.0 { (10.0 * m.s).round() } else { 0.0 };
+        let mut x0 = ((self.win_w - total_rest.max(m.base)) / 2.0).round();
+        let overhang = x0 + total_rest.max(m.base) + m.pad + island_gap + extra + m.pad - self.win_w;
+        if overhang > 0.0 {
+            x0 = (x0 - overhang).max(m.pad).round();
+        }
         let mut rest_start = Vec::with_capacity(n);
         let mut x = 0.0;
         for w in &rest_w {
@@ -758,11 +731,12 @@ impl Dock {
         };
         let mut layout = Layout {
             left: x0m - m.pad,
-            right: x0m + total_mag.max(m.base) + extra + m.pad,
+            right: x0m + total_mag.max(m.base) + m.pad,
+            outer_right: x0m + total_mag.max(m.base) + m.pad + if extra > 0.0 { island_gap + extra } else { 0.0 },
             centers: vec![self.drag.map_or(0.0, |d| d.pos.0); self.items.len()],
             scales: vec![1.0; self.items.len()],
             sep_x: None,
-            status_left: x0m + total_mag.max(m.base) + m.gap,
+            status_left: x0m + total_mag.max(m.base) + m.pad + island_gap,
         };
         for (i, k) in kinds.iter().enumerate() {
             let center = x0m + mag_start[i] + mag_w[i] / 2.0;
@@ -945,11 +919,11 @@ impl Dock {
         unsafe {
             let rgn = if self.tucked {
                 let strip = (3.0 * m.s).round().max(2.0) as i32 + self.margin_px() as i32;
-                CreateRectRgn(l.left.round() as i32, bottom - strip, l.right.round() as i32, bottom)
+                CreateRectRgn(l.left.round() as i32, bottom - strip, l.outer_right.round() as i32, bottom)
             } else if self.cfg.auto_hide {
-                CreateRoundRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.right.round() as i32 + 1, bottom + r, r, r)
+                CreateRoundRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.outer_right.round() as i32 + 1, bottom + r, r, r)
             } else {
-                CreateRoundRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.right.round() as i32 + 1, m.win_h as i32 + 1, r, r)
+                CreateRoundRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.outer_right.round() as i32 + 1, m.win_h as i32 + 1, r, r)
             };
             SetWindowRgn(self.hwnd, rgn, true);
         }
@@ -1003,7 +977,7 @@ impl Dock {
         let dock = RECT {
             left: wr.left + self.rest.left.round() as i32,
             top: wr.top + (m.win_h - m.plate_h) as i32,
-            right: wr.left + self.rest.right.round() as i32,
+            right: wr.left + self.rest.outer_right.round() as i32,
             bottom: wr.bottom,
         };
         let fg = unsafe { GetForegroundWindow() };
@@ -1067,7 +1041,7 @@ impl Dock {
             let rgn = CreateRectRgn(
                 (self.rest.left - grow).max(0.0) as i32,
                 0,
-                (self.rest.right + grow).min(self.win_w) as i32,
+                (self.rest.outer_right + grow).min(self.win_w) as i32,
                 (m.win_h + self.margin_px()) as i32,
             );
             SetWindowRgn(self.hwnd, rgn, true);
@@ -1097,7 +1071,7 @@ impl Dock {
             self.untuck();
         }
         if !self.hovering {
-            let in_plate = x >= self.rest.left && x <= self.rest.right && y >= m.win_h - m.plate_h;
+            let in_plate = x >= self.rest.left && x <= self.rest.outer_right && y >= m.win_h - m.plate_h;
             if !in_plate {
                 return;
             }
@@ -1114,7 +1088,7 @@ impl Dock {
                 let _ = TrackMouseEvent(&mut tme);
             }
             self.set_hover_region();
-        } else if self.drag.is_none() && (x < self.layout.left || x > self.layout.right || y < self.hover_top()) {
+        } else if self.drag.is_none() && (x < self.layout.left || x > self.layout.outer_right || y < self.hover_top()) {
             // Moved off the side, or up past the top of the magnified icons.
             self.on_mouse_leave();
             return;
@@ -1484,7 +1458,7 @@ impl Dock {
     /// After a drop, carry on magnifying if the mouse is still over the dock.
     fn after_drag(&mut self, x: f32, y: f32) {
         let m = self.metrics();
-        let over = x >= self.rest.left && x <= self.rest.right && y >= m.win_h - m.plate_h - m.base * (m.mag - 1.0);
+        let over = x >= self.rest.left && x <= self.rest.outer_right && y >= m.win_h - m.plate_h - m.base * (m.mag - 1.0);
         if over && self.hovering {
             self.set_hover_region();
             self.mouse = (x, y);
@@ -1899,45 +1873,119 @@ pub fn set_startup(on: bool) {
 
 // -------------------------------------------------------------------- status area
 
-/// The right end of the dock: tray icons, network/sound/battery and the clock, drawn as one
-/// picture that is redrawn when something in it changes.
+/// The clock-and-tray island right of the apps: overflow button, tray icons,
+/// network/sound/battery and the clock, drawn as one picture on its own piece of glass and
+/// redrawn when something in it changes.
 pub struct StatusArea {
+    island: ContainerVisual,
     sprite: SpriteVisual,
     surface: CompositionDrawingSurface,
     width: f32,
-    /// Each zone's [left, right] within the area: tray icons, then system icons, then clock.
+    /// Each zone's [left, right] within the area: the overflow button (if shown), tray icons,
+    /// then system icons, then the clock.
     zones: Vec<[f32; 2]>,
-    /// Tray icon keys and tooltips, in zone order.
+    /// The "^" button is shown (some icons are in the overflow).
+    overflow: bool,
+    /// Tray icon keys and tooltips shown next to the clock, in zone order.
     tray_keys: Vec<String>,
     tray_tips: Vec<String>,
     hover: Option<usize>,
     pressed: Option<usize>,
     /// Resting left edge, as last given to the compositor.
     tl: f32,
+    /// Seconds until Windows' tray-icon settings are read again.
+    promo_countdown: u32,
 }
 
 /// What a status-area zone is.
 #[derive(Clone, PartialEq)]
 enum Zone {
+    Overflow,
     Tray(String),
     System,
     Clock,
 }
 
 impl Dock {
+    /// A piece of dock glass: blurred backdrop, tint and hairline border, rounded; it follows
+    /// its own size. The apps' plate and the clock-and-tray island are both made of it.
+    fn glass(&self) -> Result<ContainerVisual> {
+        let m = self.metrics();
+        let c = self.gfx.compositor.clone();
+        let plate = c.CreateContainerVisual()?;
+        let r = self.cfg.corner_radius * m.s;
+        let rr = v2(r, r);
+        let clip = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, 0.0, m.plate_h, rr, rr, rr, rr)?;
+        for (prop, expr) in [("Right", "p.Size.X"), ("Bottom", "p.Size.Y")] {
+            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+            ex.SetReferenceParameter(&HSTRING::from("p"), &plate)?;
+            clip.StartAnimation(&HSTRING::from(prop), &ex)?;
+        }
+        plate.SetClip(&clip)?;
+        if self.cfg.background_blur {
+            if let Ok(backdrop) = c.CreateHostBackdropBrush() {
+                let blur = c.CreateSpriteVisual()?;
+                blur.SetBrush(&backdrop)?;
+                blur.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+                plate.Children()?.InsertAtTop(&blur)?;
+            }
+        }
+        let tint = c.CreateSpriteVisual()?;
+        tint.SetBrush(&c.CreateColorBrushWithColor(color(parse_color(&self.cfg.background_color, (28, 28, 30, 102))))?)?;
+        tint.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        plate.Children()?.InsertAtTop(&tint)?;
+        let border_col = parse_color(&self.cfg.border_color, (255, 255, 255, 46));
+        if border_col.3 > 0 {
+            let thick = m.s.max(1.0).round();
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            geo.SetCornerRadius(v2((r - thick / 2.0).max(0.0), (r - thick / 2.0).max(0.0)))?;
+            geo.SetOffset(v2(thick / 2.0, thick / 2.0))?;
+            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("p.Size - Vector2({thick}, {thick})")))?;
+            ex.SetReferenceParameter(&HSTRING::from("p"), &plate)?;
+            geo.StartAnimation(&HSTRING::from("Size"), &ex)?;
+            let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+            shape.SetStrokeBrush(&c.CreateColorBrushWithColor(color(border_col))?)?;
+            shape.SetStrokeThickness(thick)?;
+            let sv = c.CreateShapeVisual()?;
+            sv.Shapes()?.Append(&shape)?;
+            sv.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+            plate.Children()?.InsertAtTop(&sv)?;
+        }
+        Ok(plate)
+    }
+
     fn make_status(&mut self) -> Result<()> {
         let m = self.metrics();
         let c = self.gfx.compositor.clone();
         let g = self.g.clone().expect("scene built");
+        let offset = format!("Vector3(g.TL + g.H * (g.TM - g.TL), {}, 0)", m.win_h - m.plate_h);
+        // Its own piece of glass, so the apps keep the middle of the screen.
+        let island = self.glass()?;
+        island.SetSize(v2(1.0, m.plate_h))?;
+        bind(&c, &island, "Offset", &offset, &[("g", &g)])?;
         let surface = self.gfx.new_surface(1.0, m.plate_h)?;
         let sprite = c.CreateSpriteVisual()?;
         sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
         sprite.SetSize(v2(1.0, m.plate_h))?;
-        bind(&c, &sprite, "Offset", &format!("Vector3(g.TL + g.H * (g.TM - g.TL), {}, 0)", m.win_h - m.plate_h), &[("g", &g)])?;
+        bind(&c, &sprite, "Offset", &offset, &[("g", &g)])?;
         if let Some(label) = &self.label {
+            self.gfx.root.Children()?.InsertBelow(&island, label)?;
             self.gfx.root.Children()?.InsertBelow(&sprite, label)?;
         }
-        self.status = Some(StatusArea { sprite, surface, width: 0.0, zones: Vec::new(), tray_keys: Vec::new(), tray_tips: Vec::new(), hover: None, pressed: None, tl: f32::NAN });
+        self.status = Some(StatusArea {
+            island,
+            sprite,
+            surface,
+            width: 0.0,
+            zones: Vec::new(),
+            overflow: false,
+            tray_keys: Vec::new(),
+            tray_tips: Vec::new(),
+            hover: None,
+            pressed: None,
+            tl: f32::NAN,
+            promo_countdown: 5,
+        });
         self.sys = crate::status::read();
         self.redraw_status();
         unsafe {
@@ -1948,17 +1996,23 @@ impl Dock {
 
     /// Width the status area takes in the row (0 when it's off).
     fn status_width(&self) -> f32 {
-        self.status.as_ref().map_or(0.0, |s| s.width + self.metrics().gap)
+        self.status.as_ref().map_or(0.0, |s| s.width)
     }
 
     /// Redraws the status area; if its width changed, the dock re-lays itself out around it.
     pub fn redraw_status(&mut self) {
         let m = self.metrics();
-        let tray = crate::tray::visible();
+        // Like the taskbar: icons Windows shows next to the clock are here, the rest behind "^".
+        let all = crate::tray::visible();
+        let overflow = all.iter().any(|t| !t.promoted);
+        let tray: Vec<_> = all.into_iter().filter(|t| t.promoted).collect();
         let glyphs = self.sys.glyphs();
+        let overflow_open = crate::overflow::is_open();
         let Some(st) = self.status.as_mut() else { return };
         let look = crate::gfx::StatusLook {
-            tray: tray.iter().map(|t| t.2.as_deref()).collect(),
+            overflow,
+            overflow_open,
+            tray: tray.iter().map(|t| t.image.as_deref()).collect(),
             glyphs,
             time: &self.sys.time,
             date: &self.sys.date,
@@ -1967,8 +2021,10 @@ impl Dock {
         };
         let Ok((w, zones)) = self.gfx.draw_status(&st.surface, &look, m.plate_h, m.s) else { return };
         let _ = st.sprite.SetSize(v2(w, m.plate_h));
-        st.tray_keys = tray.iter().map(|t| t.0.clone()).collect();
-        st.tray_tips = tray.into_iter().map(|t| t.1).collect();
+        let _ = st.island.SetSize(v2(w, m.plate_h));
+        st.overflow = overflow;
+        st.tray_keys = tray.iter().map(|t| t.key.clone()).collect();
+        st.tray_tips = tray.into_iter().map(|t| t.tip).collect();
         st.zones = zones;
         if (w - st.width).abs() > 0.5 {
             st.width = w;
@@ -1983,8 +2039,12 @@ impl Dock {
 
     /// Once a second: has the time, network, sound or battery changed?
     pub fn on_status_timer(&mut self) {
-        if self.status.is_none() {
-            return;
+        let Some(st) = self.status.as_mut() else { return };
+        // Every few seconds: did you change which icons show next to the clock in Windows' Settings?
+        st.promo_countdown = st.promo_countdown.saturating_sub(1);
+        if st.promo_countdown == 0 {
+            st.promo_countdown = 5;
+            crate::tray::refresh_promotions();
         }
         let now = crate::status::read();
         if now != self.sys {
@@ -2010,10 +2070,16 @@ impl Dock {
 
     fn zone_kind(&self, i: usize) -> Option<Zone> {
         let st = self.status.as_ref()?;
+        let first = st.overflow as usize;
         let n = st.tray_keys.len();
-        Some(if i < n {
-            Zone::Tray(st.tray_keys[i].clone())
-        } else if i == n {
+        if i >= st.zones.len() {
+            return None;
+        }
+        Some(if i < first {
+            Zone::Overflow
+        } else if i < first + n {
+            Zone::Tray(st.tray_keys[i - first].clone())
+        } else if i == first + n {
             Zone::System
         } else {
             Zone::Clock
@@ -2023,7 +2089,8 @@ impl Dock {
     /// The tooltip for a zone.
     fn zone_tip(&self, i: usize) -> String {
         match self.zone_kind(i) {
-            Some(Zone::Tray(_)) => self.status.as_ref().and_then(|s| s.tray_tips.get(i).cloned()).unwrap_or_default(),
+            Some(Zone::Overflow) => if crate::overflow::is_open() { String::new() } else { "Show hidden icons".into() },
+            Some(Zone::Tray(_)) => self.status.as_ref().and_then(|s| s.tray_tips.get(i - s.overflow as usize).cloned()).unwrap_or_default(),
             Some(Zone::System) => self.sys.system_tip(),
             Some(Zone::Clock) => self.sys.long_date.clone(),
             None => String::new(),
@@ -2044,6 +2111,19 @@ impl Dock {
             let _ = GetWindowRect(self.hwnd, &mut wr);
         }
         POINT { x: wr.left + self.zone_center(i) as i32, y: wr.top + (m.win_h - m.plate_h / 2.0) as i32 }
+    }
+
+    /// A zone's rectangle on screen, and the top of the dock's glass on screen (panels open above it).
+    fn zone_screen_rect(&self, i: usize) -> (RECT, i32) {
+        let m = self.metrics();
+        let z = self.status.as_ref().and_then(|s| s.zones.get(i).copied()).unwrap_or([0.0, 0.0]);
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        let top = wr.top + (m.win_h - m.plate_h) as i32;
+        let left = wr.left + (self.layout.status_left + z[0]) as i32;
+        (RECT { left, top, right: left + (z[1] - z[0]) as i32, bottom: top + m.plate_h as i32 }, top)
     }
 
     /// Mouse moved: highlight the zone under it.
@@ -2092,10 +2172,16 @@ impl Dock {
     fn status_click(&mut self, x: f32, y: f32, right: bool) -> bool {
         let Some(i) = self.status_zone(x, y) else { return false };
         let at = self.zone_point(i);
+        let (zone, dock_top) = self.zone_screen_rect(i);
         match self.zone_kind(i) {
+            Some(Zone::Overflow) => {
+                self.on_mouse_leave();
+                crate::overflow::toggle(&self.gfx.engine(), zone, dock_top);
+                self.redraw_status();
+            }
             Some(Zone::Tray(key)) => crate::tray::click(&key, if right { crate::tray::Click::Right } else { crate::tray::Click::Left }, at),
-            Some(Zone::System) if !right => crate::status::open_quick_settings(),
-            Some(Zone::Clock) if !right => crate::status::open_notifications(),
+            Some(Zone::System) if !right => crate::flyout::open(crate::flyout::Panel::QuickSettings, zone, dock_top),
+            Some(Zone::Clock) if !right => crate::flyout::open(crate::flyout::Panel::Notifications, zone, dock_top),
             Some(Zone::System) => self.small_menu(&[
                 ("Sound settings", "ms-settings:sound"),
                 ("Volume mixer", "ms-settings:apps-volume"),
@@ -2162,15 +2248,19 @@ impl Dock {
             return;
         }
         let top = wr.top + (m.win_h - m.plate_h) as i32;
-        let spots = st
-            .tray_keys
-            .iter()
-            .zip(&st.zones)
-            .map(|(k, z)| {
-                let l = wr.left + (self.rest.status_left + z[0]) as i32;
-                (k.clone(), RECT { left: l, top, right: l + (z[1] - z[0]) as i32, bottom: top + m.plate_h as i32 })
-            })
-            .collect();
+        let spot = |z: &[f32; 2]| {
+            let l = wr.left + (self.rest.status_left + z[0]) as i32;
+            RECT { left: l, top, right: l + (z[1] - z[0]) as i32, bottom: top + m.plate_h as i32 }
+        };
+        let first = st.overflow as usize;
+        let mut spots: Vec<(String, RECT)> = st.tray_keys.iter().zip(&st.zones[first..]).map(|(k, z)| (k.clone(), spot(z))).collect();
+        // Icons in the overflow: apps asking get the "^" button (as with the taskbar).
+        if st.overflow {
+            let chevron = spot(&st.zones[0]);
+            for t in crate::tray::visible().into_iter().filter(|t| !t.promoted) {
+                spots.push((t.key, chevron));
+            }
+        }
         crate::tray::set_spots(spots);
     }
 }

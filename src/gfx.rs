@@ -460,6 +460,10 @@ impl Gfx {
 
 /// What the status area at the dock's right end shows (tray icons, system icons, clock).
 pub struct StatusLook<'a> {
+    /// Show the "^" button for the icons in the overflow (it comes first).
+    pub overflow: bool,
+    /// The overflow is open (the arrow points down).
+    pub overflow_open: bool,
     pub tray: Vec<Option<&'a (Vec<u8>, u32, u32)>>,
     /// Segoe Fluent Icons glyphs: network, sound, battery.
     pub glyphs: Vec<String>,
@@ -485,12 +489,16 @@ impl Gfx {
     /// Where each zone of the status area goes: its width and each zone's [left, right].
     pub fn status_layout(&self, look: &StatusLook, s: f32) -> (f32, Vec<[f32; 2]>) {
         let mut zones = Vec::new();
-        let mut x = 12.0 * s; // room for the divider
+        let mut x = 6.0 * s;
+        if look.overflow {
+            zones.push([x, x + 28.0 * s]);
+            x += 28.0 * s;
+        }
         for _ in &look.tray {
             zones.push([x, x + 32.0 * s]);
             x += 32.0 * s;
         }
-        if !look.tray.is_empty() {
+        if !look.tray.is_empty() || look.overflow {
             x += 4.0 * s;
         }
         let sys_w = 24.0 * s * look.glyphs.len() as f32 + 16.0 * s;
@@ -501,7 +509,7 @@ impl Gfx {
         let dw = self.text_size(look.date, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(60.0 * s);
         let clock_w = (tw.max(dw) + 24.0 * s).ceil();
         zones.push([x, x + clock_w]);
-        x += clock_w;
+        x += clock_w + 4.0 * s;
         (x.ceil(), zones)
     }
 
@@ -517,10 +525,8 @@ impl Gfx {
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
                 let (ox, oy) = (off.x as f32, off.y as f32);
+                let first = look.overflow as usize;
                 let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a }, None);
-                // Divider between the apps and the status area.
-                let line_h = (h * 0.5).round();
-                ctx.FillRectangle(&D2D_RECT_F { left: ox + 4.0 * s, top: oy + (h - line_h) / 2.0, right: ox + 4.0 * s + s.max(1.0).round(), bottom: oy + (h + line_h) / 2.0 }, &brush(0.18)?);
                 // Hover highlight (WinUI subtle fill), pill-shaped like the taskbar's.
                 let pill_h = (h - 14.0 * s).min(44.0 * s);
                 let pill_top = (h - pill_h) / 2.0;
@@ -546,7 +552,7 @@ impl Gfx {
                 for (i, img) in look.tray.iter().enumerate() {
                     let Some((px, iw, ih)) = img else { continue };
                     let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) else { continue };
-                    let z = zones[i];
+                    let z = zones[i + first];
                     let (x, y) = (ox + (z[0] + z[1] - icon) / 2.0, oy + (h - icon) / 2.0);
                     ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + icon, bottom: y + icon }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
                 }
@@ -558,9 +564,16 @@ impl Gfx {
                     f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                     Ok(f)
                 };
+                // The overflow button: an arrow, like the taskbar's.
+                if look.overflow {
+                    let chevron = centred(w!("Segoe Fluent Icons"), 12.0 * s)?;
+                    let z = zones[0];
+                    let g: Vec<u16> = (if look.overflow_open { "\u{E70D}" } else { "\u{E70E}" }).encode_utf16().collect();
+                    ctx.DrawText(&g, &chevron, &D2D_RECT_F { left: ox + z[0], top: oy, right: ox + z[1], bottom: oy + h }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
                 // Network, sound, battery.
                 let glyphs = centred(w!("Segoe Fluent Icons"), 15.0 * s)?;
-                let sz = zones[look.tray.len()];
+                let sz = zones[first + look.tray.len()];
                 for (k, g) in look.glyphs.iter().enumerate() {
                     let l = sz[0] + 8.0 * s + 24.0 * s * k as f32;
                     let wide: Vec<u16> = g.encode_utf16().collect();
@@ -568,7 +581,7 @@ impl Gfx {
                 }
                 // Clock: time over date, like the taskbar's.
                 let text = centred(w!("Segoe UI Variable Text"), 12.5 * s)?;
-                let cz = zones[look.tray.len() + 1];
+                let cz = zones[first + look.tray.len() + 1];
                 let line = 17.0 * s;
                 for (k, t) in [look.time, look.date].iter().enumerate() {
                     let top = h / 2.0 - line + k as f32 * line;
