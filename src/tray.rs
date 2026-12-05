@@ -68,6 +68,8 @@ thread_local! {
     static NOTIFY: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
     /// Where each icon is on screen (published by the dock), for apps that ask.
     static SPOTS: RefCell<HashMap<String, RECT>> = RefCell::new(HashMap::new());
+    /// Where you dragged icons Windows has no entry for yet (true = next to the clock).
+    static CHOSEN: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
 }
 
 /// Opens the tray window. `notify`/`msg` are posted whenever the icons change.
@@ -131,6 +133,8 @@ pub fn visible() -> Vec<Shown> {
 /// One entry of Windows' own list of tray icons (Settings > Personalization > Taskbar >
 /// "Other system tray icons"), which says whether each is shown next to the clock.
 struct Setting {
+    /// Its key's name under NotifyIconSettings.
+    sub: String,
     exe: String,
     uid: Option<u32>,
     guid: Option<String>,
@@ -188,6 +192,7 @@ fn read_settings() -> Vec<Setting> {
                 }
             }
             out.push(Setting {
+                sub: sub.to_string(),
                 exe,
                 uid: dword(&sub, w!("UID")),
                 guid: text(&sub, w!("IconGuid")),
@@ -199,15 +204,54 @@ fn read_settings() -> Vec<Setting> {
     out
 }
 
-/// Is this icon one Windows shows next to the clock? Icons Windows doesn't know yet aren't.
-fn is_promoted(settings: &[Setting], t: &TrayIcon) -> bool {
+/// Windows' entry for this icon, if it has one.
+fn find_setting<'a>(settings: &'a [Setting], t: &TrayIcon) -> Option<&'a Setting> {
     let same_exe = |s: &&Setting| s.exe.eq_ignore_ascii_case(&t.exe);
     let exact = settings.iter().filter(same_exe).find(|s| match (&t.guid, &s.guid) {
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         (None, _) => s.uid == Some(t.uid),
         _ => false,
     });
-    exact.or_else(|| settings.iter().find(same_exe)).is_some_and(|s| s.promoted)
+    exact.or_else(|| settings.iter().find(same_exe))
+}
+
+/// Is this icon one Windows shows next to the clock? Icons Windows doesn't know yet aren't,
+/// unless you dragged them there.
+fn is_promoted(settings: &[Setting], t: &TrayIcon) -> bool {
+    match find_setting(settings, t) {
+        Some(s) => s.promoted,
+        None => CHOSEN.with(|c| c.borrow().get(&t.key).copied()).unwrap_or(false),
+    }
+}
+
+/// You dragged an icon next to the clock (`shown`) or into the hidden icons. Saved where
+/// Windows keeps the same choice (Settings > Personalization > Taskbar), so both agree.
+pub fn set_promoted(key: &str, shown: bool) {
+    use windows::Win32::System::Registry::*;
+    let settings = read_settings();
+    let sub = ICONS.with(|i| {
+        let mut i = i.borrow_mut();
+        let t = i.iter_mut().find(|t| t.key == key)?;
+        t.promoted = shown;
+        Some(find_setting(&settings, t).map(|s| s.sub.clone()))
+    });
+    let Some(sub) = sub else { return };
+    match sub {
+        Some(sub) => unsafe {
+            let path = HSTRING::from(format!("Control Panel\\NotifyIconSettings\\{sub}"));
+            let v = shown as u32;
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &path, w!("IsPromoted"), REG_DWORD.0, Some(&v as *const _ as *const _), 4);
+        },
+        None => CHOSEN.with(|c| {
+            c.borrow_mut().insert(key.to_string(), shown);
+        }),
+    }
+    notify();
+}
+
+/// An icon's picture, e.g. to drag it around.
+pub fn image(key: &str) -> Option<Rc<(Vec<u8>, u32, u32)>> {
+    ICONS.with(|i| i.borrow().iter().find(|t| t.key == key).and_then(|t| t.image.clone()))
 }
 
 /// Checks Windows' list again (you may have changed it in Settings). True if anything moved.

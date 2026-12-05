@@ -62,11 +62,18 @@ struct Open {
     /// Top of the dock's glass: the panel sits just above it.
     dock_top: i32,
     started: Instant,
-    seen: bool,
+    /// When it first showed up.
+    seen_at: Option<Instant>,
     focused: bool,
-    /// Animation-speed checks so far; after a moment they slow down.
-    ticks: u32,
+    /// Checks have slowed down (it's settled).
+    slow: bool,
 }
+
+/// How long the notification centre's own slide-in from the right takes (seconds); it happens
+/// below the screen, out of sight.
+const SLIDE_IN: f32 = 0.24;
+/// Then it rises from the dock for this long.
+const RISE: f32 = 0.26;
 
 thread_local! {
     static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
@@ -87,7 +94,7 @@ pub fn open(panel: Panel, zone: RECT, dock_top: i32) {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
     crate::status::open(panel.uri());
-    OPEN.with(|o| *o.borrow_mut() = Some(Open { panel, zone, dock_top, started: Instant::now(), seen: false, focused: false, ticks: 0 }));
+    OPEN.with(|o| *o.borrow_mut() = Some(Open { panel, zone, dock_top, started: Instant::now(), seen_at: None, focused: false, slow: false }));
     set_timer(16);
     hook(true);
 }
@@ -167,16 +174,26 @@ fn place(h: HWND, o: &Open) {
         let w = r.right - r.left;
         let centre = (o.zone.left + o.zone.right) / 2;
         let x = (centre - w / 2).clamp(screen.left, (screen.right - w).max(screen.left));
+        let full = screen.bottom - screen.top;
         let (y, height) = match o.panel {
-            // The panel's own drawing stops ~14 px above its window's bottom; leave a 10 px gap
-            // above the dock. Its window starts at the top of the screen, so it only gets shorter.
+            // Quick Settings lays itself out for the screen minus a taskbar (48 px), whatever its
+            // window's size, so the window keeps that height and moves up instead: its drawing
+            // stops ~14 px above the window's bottom, and should end 10 px above the dock.
             Panel::QuickSettings => {
+                let height = full - (48.0 * s) as i32;
                 let bottom = o.dock_top - (10.0 * s) as i32 + (14.4 * s) as i32;
-                (screen.top, bottom - screen.top)
+                (bottom - height, height)
             }
-            // The notification centre sizes its contents to the whole screen whatever its window's
-            // size, so a shorter window would cut off the calendar: it only moves sideways.
-            Panel::Notifications => (screen.top, screen.bottom - screen.top),
+            // The notification centre fills the whole screen's height. It slides in from the
+            // screen's right edge by itself; that happens out of sight below the screen, then it
+            // rises from the dock into place.
+            Panel::Notifications => {
+                let since = o.seen_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
+                let rise = ((since - SLIDE_IN) / RISE).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - rise).powi(3);
+                let hidden = screen.bottom - screen.top;
+                (screen.top + ((1.0 - ease) * hidden as f32).round() as i32, full)
+            }
         };
         if r.left != x || r.top != y || r.bottom - r.top != height {
             let _ = SetWindowPos(h, None, x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -195,7 +212,7 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
         };
         match op.panel.window().filter(|&h| shown(h)) {
             Some(h) => {
-                op.seen = true;
+                op.seen_at.get_or_insert_with(Instant::now);
                 place(h, op);
                 if !op.focused {
                     // With the keyboard, the panel also closes itself on Esc or a click elsewhere.
@@ -204,11 +221,13 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
                         let _ = SetForegroundWindow(h);
                     }
                 }
-                op.ticks += 1;
-                slow = op.ticks == 40;
+                if !op.slow && op.seen_at.is_some_and(|t| t.elapsed().as_secs_f32() > SLIDE_IN + RISE + 0.3) {
+                    op.slow = true;
+                    slow = true;
+                }
             }
             // Closed (Esc, a choice in it, Windows' own light dismiss) or it never appeared.
-            None => done = op.seen || op.started.elapsed().as_secs() >= 3,
+            None => done = op.seen_at.is_some() || op.started.elapsed().as_secs() >= 3,
         }
     });
     if done {

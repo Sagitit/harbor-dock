@@ -17,6 +17,7 @@ mod gfx;
 mod preview;
 mod minanim;
 mod flyout;
+mod ghost;
 mod overflow;
 mod settings;
 mod status;

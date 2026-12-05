@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
-use windows::Win32::UI::Controls::MARGINS;
+use windows::UI::Color;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -44,6 +44,10 @@ struct Overflow {
     s: f32,
     cols: usize,
     tracking: bool,
+    /// Where the left button went down (window pixels).
+    down: Option<(f32, f32)>,
+    /// The icon being dragged out (to show it next to the clock).
+    dragging: Option<String>,
 }
 
 thread_local! {
@@ -158,16 +162,28 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
             None,
         )
         .ok()?;
-        // Acrylic, rounded corners and a hairline border: a WinUI flyout, drawn by Windows.
+        // Rounded corners and a soft shadow from Windows; the glass itself is the dock's
+        // (blurred desktop + tint + hairline border), so it stays acrylic even without focus.
         let (dark, _) = crate::settings::theme();
         let v = BOOL(dark as i32);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4);
-        let acrylic = DWMSBT_TRANSIENTWINDOW;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &acrylic as *const _ as *const _, 4);
+        let on = BOOL(1);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as *const _, 4);
         let round = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 });
         let gfx = Gfx::new(engine, hwnd).ok()?;
+        let c = &gfx.compositor;
+        if let Ok(backdrop) = c.CreateHostBackdropBrush() {
+            let blur = c.CreateSpriteVisual().ok()?;
+            let _ = blur.SetBrush(&backdrop);
+            let _ = blur.SetRelativeSizeAdjustment(v2(1.0, 1.0));
+            gfx.root.Children().ok()?.InsertAtTop(&blur).ok()?;
+        }
+        let tint = if dark { Color { A: 150, R: 32, G: 32, B: 32 } } else { Color { A: 150, R: 243, G: 243, B: 243 } };
+        let fill = c.CreateSpriteVisual().ok()?;
+        let _ = fill.SetBrush(&c.CreateColorBrushWithColor(tint).ok()?);
+        let _ = fill.SetRelativeSizeAdjustment(v2(1.0, 1.0));
+        gfx.root.Children().ok()?.InsertAtTop(&fill).ok()?;
         let surface = gfx.new_surface(1.0, 1.0).ok()?;
         let brush = gfx.compositor.CreateSurfaceBrushWithSurface(&surface).ok()?;
         let _ = brush.SetStretch(CompositionStretch::None);
@@ -192,6 +208,8 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
             s: 1.0,
             cols: 1,
             tracking: false,
+            down: None,
+            dragging: None,
         })
     }
 }
@@ -350,15 +368,39 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         match msg {
             WM_MOUSEMOVE => {
                 let (x, y) = xy(lp);
-                with(|o| o.on_move(x, y));
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                with(|o| {
+                    if o.dragging.is_some() {
+                        crate::ghost::move_to(pt);
+                        return;
+                    }
+                    // Pulled an icon far enough: it's a drag (drop it on the dock to show it there).
+                    if let (Some((dx, dy)), Some(i)) = (o.down, o.pressed) {
+                        if (x - dx).hypot(y - dy) > 5.0 * o.s {
+                            if let Some(t) = o.icons.get(i) {
+                                if let Some(img) = t.image.as_deref() {
+                                    crate::ghost::show(img, pt);
+                                }
+                                o.dragging = Some(t.key.clone());
+                                o.hover = None;
+                                o.draw();
+                                return;
+                            }
+                        }
+                    }
+                    o.on_move(x, y)
+                });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
                 with(|o| {
                     o.tracking = false;
-                    o.hover = None;
-                    o.pressed = None;
-                    o.draw();
+                    if o.down.is_none() {
+                        o.hover = None;
+                        o.pressed = None;
+                        o.draw();
+                    }
                 });
                 LRESULT(0)
             }
@@ -366,11 +408,40 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let (x, y) = xy(lp);
                 with(|o| {
                     o.pressed = o.hit(x, y);
+                    if msg == WM_LBUTTONDOWN && o.pressed.is_some() {
+                        o.down = Some((x, y));
+                        let _ = SetCapture(hwnd);
+                    }
                     o.draw();
                 });
                 LRESULT(0)
             }
+            WM_LBUTTONUP if with(|o| o.dragging.is_some()) == Some(true) => {
+                let _ = ReleaseCapture();
+                crate::ghost::hide();
+                let key = with(|o| {
+                    o.down = None;
+                    o.pressed = None;
+                    o.dragging.take()
+                })
+                .flatten();
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let outside = pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom;
+                if let (Some(key), true) = (key, outside) {
+                    crate::tray::set_promoted(&key, true);
+                } else {
+                    with(|o| o.draw());
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONUP | WM_RBUTTONUP => {
+                if msg == WM_LBUTTONUP {
+                    let _ = ReleaseCapture();
+                    with(|o| o.down = None);
+                }
                 let (x, y) = xy(lp);
                 // Close first, so the app's window or menu that opens next gets the front.
                 let target = with(|o| {

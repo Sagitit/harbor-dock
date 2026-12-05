@@ -1051,6 +1051,9 @@ impl Dock {
     // ---------------------------------------------------------------- mouse
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if self.tray_drag_move(x, y) {
+            return;
+        }
         let m = self.metrics();
         if let Some(mut d) = self.drag {
             if !d.active {
@@ -1349,6 +1352,9 @@ impl Dock {
     }
 
     pub fn on_left_up(&mut self, x: f32, y: f32) {
+        if self.tray_drag_drop(x, y) {
+            return;
+        }
         if self.drag.is_none() && self.status_release(x, y) {
             return;
         }
@@ -1366,6 +1372,10 @@ impl Dock {
 
     /// Capture lost mid-drag (e.g. Alt+Tab): put everything back.
     pub fn cancel_drag(&mut self) {
+        if let Some((_, _, true)) = self.status.as_mut().and_then(|s| s.tray_drag.take()) {
+            crate::ghost::hide();
+            self.redraw_status();
+        }
         if let Some(d) = self.drag.take() {
             if d.active {
                 self.end_drag_visuals(d.item);
@@ -1895,6 +1905,8 @@ pub struct StatusArea {
     tl: f32,
     /// Seconds until Windows' tray-icon settings are read again.
     promo_countdown: u32,
+    /// A tray icon held down: its key, where it was pressed, and whether it is being dragged.
+    tray_drag: Option<(String, (f32, f32), bool)>,
 }
 
 /// What a status-area zone is.
@@ -1985,6 +1997,7 @@ impl Dock {
             pressed: None,
             tl: f32::NAN,
             promo_countdown: 5,
+            tray_drag: None,
         });
         self.sys = crate::status::read();
         self.redraw_status();
@@ -2151,10 +2164,74 @@ impl Dock {
         if zone.is_none() {
             return false;
         }
+        let tray_key = match zone.and_then(|i| self.zone_kind(i)) {
+            Some(Zone::Tray(key)) => Some(key),
+            _ => None,
+        };
         if let Some(st) = self.status.as_mut() {
             st.pressed = zone;
+            // A tray icon can be dragged off the island into the hidden icons.
+            st.tray_drag = tray_key.map(|k| (k, (x, y), false));
+            if st.tray_drag.is_some() {
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
         }
         self.redraw_status();
+        true
+    }
+
+    /// Mouse moved with a tray icon held down. Returns true while it's being dragged.
+    fn tray_drag_move(&mut self, x: f32, y: f32) -> bool {
+        let s = self.metrics().s;
+        let Some(st) = self.status.as_mut() else { return false };
+        let Some((key, start, active)) = st.tray_drag.as_mut() else { return false };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        if !*active {
+            if (x - start.0).hypot(y - start.1) < 6.0 * s {
+                return false;
+            }
+            *active = true;
+            if let Some(img) = crate::tray::image(key) {
+                crate::ghost::show(&img, pt);
+            }
+            st.pressed = None;
+            st.hover = None;
+            self.redraw_status();
+            return true;
+        }
+        crate::ghost::move_to(pt);
+        true
+    }
+
+    /// Button released after dragging a tray icon: dropped off the island, it joins the hidden
+    /// icons. Returns false if no icon was being dragged.
+    fn tray_drag_drop(&mut self, x: f32, y: f32) -> bool {
+        let m = self.metrics();
+        let Some((key, _, active)) = self.status.as_mut().and_then(|s| s.tray_drag.take()) else { return false };
+        if !active {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            return false;
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        crate::ghost::hide();
+        let on_island = x >= self.layout.status_left && x <= self.layout.outer_right && y >= m.win_h - m.plate_h && y <= m.win_h;
+        if let Some(st) = self.status.as_mut() {
+            st.pressed = None;
+        }
+        self.redraw_status();
+        if !on_island {
+            crate::tray::set_promoted(&key, false);
+            self.on_mouse_leave();
+        }
         true
     }
 
