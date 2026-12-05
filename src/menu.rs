@@ -29,6 +29,7 @@ const PAD: f32 = 5.0;
 const ROW_H: f32 = 34.0;
 const SEP_H: f32 = 9.0;
 const HEAD_H: f32 = 38.0;
+const LABEL_H: f32 = 26.0;
 const INSET: f32 = 5.0;
 const GLYPH_W: f32 = 36.0;
 const TRAIL_W: f32 = 56.0;
@@ -61,6 +62,8 @@ pub enum Entry {
     Group { text: String, glyph: Option<char>, entries: Vec<Entry> },
     /// A title at the top, such as the app's name.
     Header(String),
+    /// A small title over a few items, such as "Recent".
+    Label(String),
     Separator,
 }
 
@@ -327,6 +330,7 @@ impl Menu {
             let h = match e {
                 Entry::Separator => SEP_H,
                 Entry::Header(_) => HEAD_H,
+                Entry::Label(_) => LABEL_H,
                 _ => ROW_H,
             };
             rows.push(Row { at: (i, None), top: y, h });
@@ -349,6 +353,7 @@ impl Menu {
                         }
                     }
                 }
+                Entry::Label(text) => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_SEMI_BOLD) - GLYPH_W + 12.0),
                 Entry::Separator => {}
             }
         }
@@ -485,6 +490,9 @@ impl Menu {
                         }
                         Entry::Header(t) => {
                             text(t, rect(INSET + 12.0, w - INSET - 12.0), 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?, ui)?;
+                        }
+                        Entry::Label(t) => {
+                            text(t, D2D_RECT_F { top: (row.top + 4.0) * s, ..rect(INSET + 12.0, w - INSET - 12.0) }, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?, ui)?;
                         }
                         Entry::Item { text: t, glyph, mark, enabled, indent, .. } => {
                             let alpha = if *enabled { 0.92 } else { 0.38 };

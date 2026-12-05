@@ -409,6 +409,37 @@ pub fn close(hwnd: HWND) {
 }
 
 /// True if the window in front covers the whole monitor (a game, video, presentation...).
+/// A short-lived helper window rather than an app's own: a menu, a hidden or see-through
+/// window apps bring to the front to open their tray menus, a tool popup. `strict` also counts
+/// any always-on-top popup without a title bar (menus drawn by apps such as Discord and Steam).
+pub fn is_transient(h: HWND, strict: bool) -> bool {
+    unsafe {
+        if h.is_invalid() || !IsWindowVisible(h).as_bool() {
+            return true;
+        }
+        if class_name(h) == "#32768" {
+            return true;
+        }
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0 {
+            return true;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+            return true;
+        }
+        if ex & WS_EX_LAYERED.0 != 0 {
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)).is_ok() && flags.0 & LWA_ALPHA.0 != 0 && alpha < 16 {
+                return true;
+            }
+        }
+        strict && style & WS_POPUP.0 != 0 && style & WS_CAPTION.0 != WS_CAPTION.0 && ex & WS_EX_TOPMOST.0 != 0
+    }
+}
+
 pub fn foreground_is_fullscreen(monitor: RECT) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -427,19 +458,9 @@ pub fn foreground_is_fullscreen(monitor: RECT) -> bool {
         let ex = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
         // Tray apps (Discord, Steam...) bring a hidden or see-through helper window to the front
         // to open their menus: that's not a full-screen game or video.
-        if !IsWindowVisible(fg).as_bool() || cls == "#32768" || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0 {
+        let _ = ex;
+        if is_transient(fg, false) {
             return false;
-        }
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
-            return false;
-        }
-        if ex & WS_EX_LAYERED.0 != 0 {
-            let mut alpha = 255u8;
-            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            if GetLayeredWindowAttributes(fg, None, Some(&mut alpha), Some(&mut flags)).is_ok() && flags.0 & LWA_ALPHA.0 != 0 && alpha < 16 {
-                return false;
-            }
         }
         let borderless = style & WS_CAPTION.0 != WS_CAPTION.0;
         borderless && r.left <= monitor.left && r.top <= monitor.top && r.right >= monitor.right && r.bottom >= monitor.bottom

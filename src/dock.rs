@@ -984,7 +984,7 @@ impl Dock {
             bottom: wr.bottom,
         };
         let fg = unsafe { GetForegroundWindow() };
-        if fg.is_invalid() || apps::is_desktop(fg) {
+        if fg.is_invalid() || apps::is_desktop(fg) || apps::is_transient(fg, true) {
             return false;
         }
         let pid_of = |h: HWND| {
@@ -1005,6 +1005,11 @@ impl Dock {
     /// Smart hide: slide away when a window moves into the dock's spot, come back when it leaves.
     pub fn update_smart_hide(&mut self) {
         if !self.cfg.auto_hide || !self.cfg.smart_hide || self.hovering || self.drag.is_some() {
+            return;
+        }
+        // A menu or helper window in front (an app's tray menu, say) changes nothing: wait
+        // until a real window takes the front.
+        if apps::is_transient(unsafe { GetForegroundWindow() }, true) {
             return;
         }
         if self.window_in_the_way() {
@@ -1596,6 +1601,8 @@ impl Dock {
         const DISPLAY_ALL: usize = 21;
         const ONLY_HERE: usize = 22;
         const DISPLAY_N: usize = 100;
+        const TASK0: usize = 1000;
+        let mut tasks: Vec<crate::jumplist::Task> = Vec::new();
         let displays = list_displays();
         self.hide_preview();
         self.on_mouse_leave();
@@ -1606,7 +1613,28 @@ impl Dock {
             if let Some(i) = item {
                 let it = &self.items[i];
                 let n = it.windows.len();
-                e.push(Entry::Header(it.name.clone()));
+                // "Steam (2)" is just a second copy of a shortcut: show "Steam".
+                let name = match it.name.rsplit_once(" (") {
+                    Some((base, tail)) if tail.ends_with(')') && tail[..tail.len() - 1].chars().all(|c| c.is_ascii_digit()) => base.to_string(),
+                    _ => it.name.clone(),
+                };
+                e.push(Entry::Header(name));
+                // The app's own jump list (Library, Store, recent items…), in the dock's style.
+                let exe = apps::resolve_target(&it.launch).exe_name.unwrap_or_default();
+                let lines = crate::jumplist::for_program(&exe);
+                if !lines.is_empty() {
+                    for line in lines {
+                        match line {
+                            crate::jumplist::Line::Group(g) => e.push(Entry::Label(g)),
+                            crate::jumplist::Line::Separator => e.push(Entry::Separator),
+                            crate::jumplist::Line::Task(t) => {
+                                e.push(Entry::item(TASK0 + tasks.len(), &t.title, None));
+                                tasks.push(t);
+                            }
+                        }
+                    }
+                    e.push(Entry::Separator);
+                }
                 e.push(Entry::item(OPEN, if n > 0 { "New window" } else { "Open" }, Some(if n > 0 { '\u{E78B}' } else { '\u{E8A7}' })));
                 if it.pin_index.is_some() {
                     e.push(Entry::item(UNPIN, "Unpin from dock", Some('\u{E77A}')));
@@ -1672,6 +1700,7 @@ impl Dock {
             picked.unwrap_or(0)
         };
         match (cmd, item) {
+            (k, Some(_)) if k >= TASK0 && k - TASK0 < tasks.len() => crate::jumplist::run(&tasks[k - TASK0]),
             (OPEN, Some(i)) => self.launch(i),
             (PIN, Some(i)) => {
                 let it = &self.items[i];

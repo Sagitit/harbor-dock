@@ -32,7 +32,7 @@ engine (the same GPU animation layer WinUI is built on).
 - **Drag** an icon left or right to reorder. Drag an open app (right of the divider) into the
   pinned section to keep it in the dock. Drag a pinned icon up and off the dock (it fades)
   and let go to remove it.
-- **Right-click** an app: New window, Keep in dock / Unpin, Close window(s). The dock's menus are glass panels that rise out of the dock, with switches for on/off settings; groups such as Icon shape unfold in place.
+- **Right-click** an app: its own jump list (for example Steam's recent games, Store, Library and Friends), then New window, Keep in dock / Unpin, Close window(s). The dock's menus are glass panels that rise out of the dock, with switches for on/off settings; groups such as Icon shape unfold in place.
 - **Right-click** an empty part of the dock: Customize, Customization guide, Auto-hide dock,
   Start with Windows, Show dock on, Quit.
 - **Auto-hide:** when on, the dock slides off-screen once the mouse leaves it. Push the mouse to
@@ -83,4 +83,4 @@ The new .exe is written to `C:\Users\<you>\.harbor-dock-build\release\harbor-doc
 ## Known limits (prototype)
 
 - Bottom edge only.
-- No right-click jump lists (recent files) yet.
+- Jump lists show the items apps add themselves; Windows' own recent-files lists aren't read yet.
