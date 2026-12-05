@@ -67,6 +67,13 @@ pub struct Config {
     /// Window titles over the previews: size in points, and bold.
     pub preview_title_size: f32,
     pub preview_title_bold: bool,
+    /// Liquid glass: blur (px), colour boost (1 = as is), how far its edges bend (px), rim
+    /// brightness and darkness (both 0-100 %).
+    pub liquid_blur: f32,
+    pub liquid_vivid: f32,
+    pub liquid_bend: f32,
+    pub liquid_rim: f32,
+    pub liquid_dark: f32,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
@@ -117,6 +124,11 @@ impl Default for Config {
             clock_seconds: false,
             preview_title_size: 14.0,
             preview_title_bold: true,
+            liquid_blur: 1.6,
+            liquid_vivid: 1.45,
+            liquid_bend: 12.0,
+            liquid_rim: 43.0,
+            liquid_dark: 12.0,
             display: "main".into(),
             only_this_display_apps: false,
             pinned: Vec::new(),
@@ -168,6 +180,11 @@ impl Config {
     fn sanitized(mut self) -> Config {
         self.icon_size = self.icon_size.clamp(16.0, 256.0);
         self.preview_title_size = self.preview_title_size.clamp(9.0, 20.0);
+        self.liquid_blur = self.liquid_blur.clamp(0.0, 12.0);
+        self.liquid_vivid = self.liquid_vivid.clamp(0.5, 2.5);
+        self.liquid_bend = self.liquid_bend.clamp(0.0, 40.0);
+        self.liquid_rim = self.liquid_rim.clamp(0.0, 100.0);
+        self.liquid_dark = self.liquid_dark.clamp(0.0, 80.0);
         self.magnification = self.magnification.clamp(1.0, 4.0);
         self.magnify_range = self.magnify_range.clamp(0.5, 10.0);
         self.spacing = self.spacing.clamp(0.0, 100.0);
@@ -238,7 +255,7 @@ impl Config {
         let border = parse_color(&self.border_color, (255, 255, 255, 46));
         let (tint, liquid) = match self.background_color.trim().to_lowercase().as_str() {
             "system" => (if crate::tiles::dark_mode() { DARK_GLASS } else { LIGHT_GLASS }, false),
-            "liquid" => ((16, 16, 20, 30), true),
+            "liquid" => ((16, 16, 20, (self.liquid_dark * 2.55).round() as u8), true),
             c => (parse_color(c, DARK_GLASS), false),
         };
         let (r, g, b, a) = tint;

@@ -34,10 +34,6 @@ use windows::core::*;
 /// Posted to the dock window when the screen behind it has changed.
 pub const WM_APP_LIQUID: u32 = WM_APP + 40;
 
-/// How soft the copy is (blur radius at 100% scaling): just enough to read as glass.
-const BLUR: f32 = 1.6;
-/// How much more vivid the colours behind the glass look.
-const VIVID: f32 = 1.45;
 
 pub struct Liquid {
     hwnd: HWND,
@@ -54,6 +50,11 @@ pub struct Liquid {
     /// The display's top-left corner on screen (capture pixels start there).
     origin: POINT,
     s: f32,
+    /// Blur radius (at 100% scaling) and colour boost, from the settings.
+    pub blur: f32,
+    pub vivid: f32,
+    /// The newest frame, kept so a settings change shows at once.
+    last: Option<windows::Graphics::Capture::Direct3D11CaptureFrame>,
     _device: CompositionGraphicsDevice,
 }
 
@@ -126,6 +127,9 @@ impl Liquid {
                 size,
                 origin: if test { POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top + 260 } } else { POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top } },
                 s,
+                blur: 1.6,
+                vivid: 1.45,
+                last: None,
                 _device: device,
             })
         }
@@ -139,10 +143,18 @@ impl Liquid {
             last = Some(f);
         }
         let Some(frame) = last else { return };
-        if skip {
-            return;
+        if !skip {
+            let _ = self.draw(&frame);
         }
-        let _ = self.draw(&frame);
+        self.last = Some(frame);
+    }
+
+    /// Draws the copy again from the newest frame (after a settings change).
+    pub fn redraw(&mut self) {
+        if let Some(f) = self.last.take() {
+            let _ = self.draw(&f);
+            self.last = Some(f);
+        }
     }
 
     fn draw(&mut self, frame: &windows::Graphics::Capture::Direct3D11CaptureFrame) -> Result<()> {
@@ -172,11 +184,11 @@ impl Liquid {
                 let screen = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&props))?;
                 let blur = ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
                 blur.SetInput(0, &screen, true);
-                set_f32(&blur, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, BLUR * self.s)?;
+                set_f32(&blur, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, self.blur * self.s)?;
                 set_u32(&blur, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_BORDER_MODE_HARD.0 as u32)?;
                 let vivid = ctx.CreateEffect(&CLSID_D2D1Saturation)?;
                 vivid.SetInput(0, &blur.GetOutput()?, true);
-                set_f32(&vivid, D2D1_SATURATION_PROP_SATURATION.0 as u32, VIVID)?;
+                set_f32(&vivid, D2D1_SATURATION_PROP_SATURATION.0 as u32, self.vivid)?;
                 // The part of the display behind the dock window.
                 let (x, y) = ((wr.left - self.origin.x) as f32, (wr.top - self.origin.y) as f32);
                 let area = D2D_RECT_F { left: x, top: y, right: x + size.0 as f32, bottom: y + size.1 as f32 };

@@ -338,6 +338,11 @@ impl Dock {
             if self.liquid.is_none() {
                 self.liquid = crate::liquid::Liquid::new(&c, self.hwnd, m.s).ok();
             }
+            if let Some(l) = self.liquid.as_mut() {
+                l.blur = self.cfg.liquid_blur;
+                l.vivid = self.cfg.liquid_vivid;
+                l.redraw();
+            }
         } else {
             self.liquid = None;
         }
@@ -521,6 +526,7 @@ impl Dock {
         let mut wins = self.scanner.scan();
         self.app_windows = wins.iter().map(|w| w.hwnd).collect();
         crate::snapshot::keep_only(&self.app_windows);
+        crate::minanim::forget_gone();
         if self.cfg.only_this_display_apps && self.cfg.display.trim().eq_ignore_ascii_case("all") {
             let me = self.hmon;
             wins.retain(|w| unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) } == me);
@@ -2150,7 +2156,7 @@ impl Dock {
         let Some(liquid) = self.liquid.as_ref() else { return Ok(()) };
         let c = &self.gfx.compositor;
         // How far beyond the edge the glass gathers light from, and how wide the bent band is.
-        let reach = (12.0 * s).round();
+        let reach = (self.cfg.liquid_bend * s).round();
         let band = (r * 0.95).max(8.0 * s).round();
         let patch = c.CreateVisualSurface()?;
         patch.SetSourceVisual(&liquid.visual)?;
@@ -2195,7 +2201,8 @@ impl Dock {
         let white = windows::UI::Color { A: 255, R: 255, G: 255, B: 255 };
         // The soft band inside the edge (wide and faint, then narrower and brighter), then the
         // crisp rim on top.
-        for (thick, peak) in [(6.0 * s, 14.0), (3.0 * s, 20.0), (s.max(1.0), 110.0)] {
+        let rim = self.cfg.liquid_rim / 100.0;
+        for (thick, peak) in [(6.0 * s, 33.0 * rim), (3.0 * s, 47.0 * rim), (s.max(1.0), 255.0 * rim)] {
             let layer = c.CreateSpriteVisual()?;
             let brush = c.CreateMaskBrush()?;
             brush.SetSource(&self.gfx.rounded_brush(r, Some((thick, white)))?)?;

@@ -459,6 +459,11 @@ impl Settings {
         match key {
             "icon_size" => c.icon_size,
             "preview_title_size" => c.preview_title_size,
+            "liquid_blur" => c.liquid_blur,
+            "liquid_vivid" => c.liquid_vivid,
+            "liquid_bend" => c.liquid_bend,
+            "liquid_rim" => c.liquid_rim,
+            "liquid_dark" => c.liquid_dark,
             "magnification" => c.magnification,
             "magnify_range" => c.magnify_range,
             "corner_radius" => c.corner_radius,
@@ -475,6 +480,11 @@ impl Settings {
         match key {
             "icon_size" => c.icon_size = v,
             "preview_title_size" => c.preview_title_size = v,
+            "liquid_blur" => c.liquid_blur = v,
+            "liquid_vivid" => c.liquid_vivid = v,
+            "liquid_bend" => c.liquid_bend = v,
+            "liquid_rim" => c.liquid_rim = v,
+            "liquid_dark" => c.liquid_dark = v,
             "magnification" => c.magnification = v,
             "magnify_range" => c.magnify_range = v,
             "corner_radius" => c.corner_radius = v,
@@ -543,7 +553,7 @@ impl Settings {
                 if self.get_choice("background") == "custom" {
                     backgrounds.push(("custom".into(), "Custom (from the settings file)".into()));
                 }
-                vec![
+                let mut sections = vec![
                     Section {
                         header: None,
                         rows: vec![
@@ -573,7 +583,22 @@ impl Settings {
                             row("show_labels", "\u{E8EC}", "Show app names", "Show the name above the icon under the mouse", Toggle),
                         ],
                     },
-                ]
+                ];
+                // Fine-tuning for liquid glass, while it's the chosen background.
+                if self.get_choice("background") == "liquid" {
+                    let pct = Slider { min: 0.0, max: 100.0, step: 1.0, unit: " %", decimals: 0 };
+                    sections.push(Section {
+                        header: Some("Liquid glass"),
+                        rows: vec![
+                            row("liquid_bend", "\u{E7AD}", "Edge bending", "How strongly the glass bends what's behind its edges", Slider { min: 0.0, max: 40.0, step: 1.0, unit: " px", decimals: 0 }),
+                            row("liquid_blur", "\u{E7B3}", "Blur", "0 = crystal clear", Slider { min: 0.0, max: 12.0, step: 0.2, unit: " px", decimals: 1 }),
+                            row("liquid_vivid", "\u{E790}", "Colour boost", "How vivid things behind the glass look (1 = as they are)", Slider { min: 0.5, max: 2.5, step: 0.05, unit: "×", decimals: 2 }),
+                            row("liquid_dark", "\u{E706}", "Darkness", "Darken the glass so the clock and icons stand out", Slider { min: 0.0, max: 80.0, step: 1.0, unit: " %", decimals: 0 }),
+                            row("liquid_rim", "\u{E7E6}", "Edge highlight", "How bright the light along the glass edge is", pct),
+                        ],
+                    });
+                }
+                sections
             }
             1 => {
                 let auto = self.cfg.auto_hide;
@@ -595,8 +620,8 @@ impl Settings {
                         rows: vec![
                             row("show_running_apps", "\u{E71D}", "Show open apps that aren't pinned", "They appear after a divider", Toggle),
                             row("window_previews", "\u{E890}", "Window previews", "Rest the mouse on an open app to see each of its windows", Toggle),
-                            row("preview_title_size", "{E8D2}", "Preview title size", "How big window names are over the previews", Slider { min: 9.0, max: 20.0, step: 1.0, unit: " pt", decimals: 0 }),
-                            row("preview_title_bold", "{E8DD}", "Bold preview titles", "Window names over the previews in bold", Toggle),
+                            row("preview_title_size", "\u{E8D2}", "Preview title size", "How big window names are over the previews", Slider { min: 9.0, max: 20.0, step: 1.0, unit: " pt", decimals: 0 }),
+                            row("preview_title_bold", "\u{E8DD}", "Bold preview titles", "Window names over the previews in bold", Toggle),
                             row("startup", "\u{E7E8}", "Start with Windows", "Open Harbor Dock when you sign in", Toggle),
                         ],
                     },
@@ -617,7 +642,7 @@ impl Settings {
                     header: None,
                     rows: vec![
                         row("status_area", "\u{E823}", "Show clock and tray icons", "Time, date, tray icons, network, sound and battery at the right end of the dock", Toggle),
-                        row("clock_seconds", "{E916}", "Show seconds", "The clock shows seconds too", Toggle),
+                        row("clock_seconds", "\u{E916}", "Show seconds", "The clock shows seconds too", Toggle),
                         row("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "It comes back when you quit Harbor Dock", Toggle),
                     ],
                 },

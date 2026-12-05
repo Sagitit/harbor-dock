@@ -411,6 +411,11 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
             if hwnd.is_invalid() || GetAncestor(hwnd, GA_ROOT) != hwnd {
                 return;
             }
+            // Maximized or un-maximized: zoom it (the magic lamp's stand-in for Windows' zoom).
+            if minanim::on_moved(ENGINE.with(|e| e.borrow().clone()), hwnd) {
+                // A fresh picture of its new look, for the zoom back.
+                SetTimer(controller(), TIMER_SNAP, 450, None);
+            }
             if !SMART_PENDING.swap(true, Ordering::Relaxed) {
                 SetTimer(controller(), TIMER_SMART, 100, None);
             }

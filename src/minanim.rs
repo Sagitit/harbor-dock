@@ -23,20 +23,35 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 /// Strips are about this many pixels tall: thinner = smoother curve.
-const STRIP_PX: f32 = 2.0;
-const MAX_STRIPS: usize = 520;
+const STRIP_PX: f32 = 3.0;
+const MAX_STRIPS: usize = 360;
 /// Length of the whole effect.
 const DURATION_MS: u32 = 480;
 /// Share of the effect spent bending before the slide starts.
 const BEND: f32 = 0.35;
 /// Share of the way down (window top to icon) before the sides start curving in.
 const NECK_FROM: f32 = 0.3;
+/// After a restore: how long the effect's last frame takes to fade into the real window.
+const HANDOFF_MS: u32 = 110;
 const TIMER_DONE: usize = 1;
 const TIMER_HIDE: usize = 2;
 /// Keyframes per strip path (the compositor draws straight lines between them).
-const STEPS: usize = 24;
+const STEPS: usize = 20;
 
 /// Ease-in-out timing (cubic bezier 0.45, 0, 0.55, 1): how far along the effect is at time t.
+/// Where a restore is at time t: out of the icon at once (ease-out), with the last straightening
+/// of the bend squeezed into the tail, so it doesn't sit there visibly bent.
+fn restore_path(t: f32) -> f32 {
+    const C: f32 = 0.12;
+    let x = 1.0 - ease_out(t);
+    if x <= C { x * BEND / C } else { BEND + (x - C) * (1.0 - BEND) / (1.0 - C) }
+}
+
+/// Ease-out timing for restoring: it leaves the icon at once and settles gently into place.
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
 fn ease(t: f32) -> f32 {
     let (x1, y1, x2, y2) = (0.45f32, 0.0f32, 0.55f32, 1.0f32);
     let bez = |a: f32, b: f32, u: f32| 3.0 * a * u * (1.0 - u) * (1.0 - u) + 3.0 * b * u * u * (1.0 - u) + u * u * u;
@@ -118,8 +133,11 @@ pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT) -> bool {
     if !ENABLED.load(Ordering::Relaxed) || !unsafe { IsIconic(target) }.as_bool() {
         return false;
     }
+    let t0 = Instant::now();
     let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get(target)) else { return false };
-    start(engine, target, &snap, win, icon, false)
+    let ok = start(engine, target, &snap, win, icon, false);
+    log(&format!("restore: effect ready in {:?}", t0.elapsed()));
+    ok
 }
 
 fn start(engine: &Rc<Engine>, target: HWND, snap: &snapshot::Snap, win: RECT, icon: RECT, minimizing: bool) -> bool {
@@ -209,11 +227,27 @@ pub fn on_timer(hwnd: HWND, id: usize) {
     }
     if id == TIMER_DONE {
         let pending = LAMP.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.as_mut().and_then(|lamp| lamp.pending.take())));
+        let restored = pending.is_some();
         if let Some(w) = pending {
             restore_now(w);
+            // The real window is in place under the effect's last frame: fade that out over it,
+            // so the hand-over is a soft cross-fade, not a jump.
+            LAMP.with(|l| {
+                if let Ok(l) = l.try_borrow() {
+                    if let Some(lamp) = l.as_ref() {
+                        let c = &lamp.gfx.compositor;
+                        if let Ok(fade) = c.CreateScalarKeyFrameAnimation() {
+                            let _ = fade.InsertKeyFrame(0.0, 1.0);
+                            let _ = fade.InsertKeyFrame(1.0, 0.0);
+                            let _ = fade.SetDuration(ms(HANDOFF_MS));
+                            let _ = lamp.gfx.root.StartAnimation(&HSTRING::from("Opacity"), &fade);
+                        }
+                    }
+                }
+            });
         }
         unsafe {
-            SetTimer(hwnd, TIMER_HIDE, 60, None);
+            SetTimer(hwnd, TIMER_HIDE, if restored { HANDOFF_MS + 40 } else { 20 }, None);
         }
         return;
     }
@@ -315,8 +349,7 @@ impl Lamp {
             let size = c.CreateVector3KeyFrameAnimation()?;
             for s in 0..=STEPS {
                 let t = s as f32 / STEPS as f32;
-                let e = ease(t);
-                let (o, z) = at(if minimizing { e } else { 1.0 - e });
+                let (o, z) = at(if minimizing { ease(t) } else { restore_path(t) });
                 offset.InsertKeyFrameWithEasingFunction(t, o, &linear)?;
                 size.InsertKeyFrameWithEasingFunction(t, z, &linear)?;
             }
@@ -341,7 +374,7 @@ impl Lamp {
             fade.InsertKeyFrame(1.0, 0.0)?;
         } else {
             fade.InsertKeyFrame(0.0, 0.0)?;
-            fade.InsertKeyFrame(0.15, 1.0)?;
+            fade.InsertKeyFrame(0.08, 1.0)?;
             fade.InsertKeyFrame(1.0, 1.0)?;
         }
         fade.SetDuration(ms(DURATION_MS))?;
@@ -378,5 +411,107 @@ pub fn log(line: &str) {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("harbor-lamp.log")) {
             let _ = writeln!(f, "{line}");
         }
+    }
+}
+
+// ---------------------------------------------------------------- maximize / un-maximize
+
+/// Length of the maximize and un-maximize zoom.
+const ZOOM_MS: u32 = 260;
+
+thread_local! {
+    /// Each window's last visible rectangle and whether it was maximized or minimized, so a
+    /// change between them can be animated from where it was.
+    static PLACES: RefCell<std::collections::HashMap<isize, (RECT, bool, bool)>> = RefCell::new(std::collections::HashMap::new());
+}
+
+fn frame_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+            GetWindowRect(hwnd, &mut r).ok()?;
+        }
+        Some(r)
+    }
+}
+
+/// A window moved or resized: if it has just been maximized or un-maximized, zoom its picture
+/// from where it was to where it is now (Windows' own zoom is off while the lamp is on).
+pub fn on_moved(engine: Option<Rc<Engine>>, hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let Some(now) = frame_rect(hwnd) else { return false };
+        let (zoomed, iconic) = (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool());
+        let before = PLACES.with(|p| p.borrow_mut().insert(hwnd.0 as isize, (now, zoomed, iconic)));
+        let Some((was, was_zoomed, was_iconic)) = before else { return false };
+        // Only a switch between maximized and normal (minimizing and restoring are the lamp's).
+        if iconic || was_iconic || zoomed == was_zoomed || !ENABLED.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(engine) = engine else { return false };
+        // Its look just before: the dock keeps a fresh one of the window in front.
+        let Some(snap) = snapshot::get(hwnd).filter(|s| s.taken.elapsed().as_secs() < 120) else { return true };
+        LAMP.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.is_none() {
+                *l = Lamp::new(&engine);
+            }
+            if let Some(lamp) = l.as_ref() {
+                let _ = lamp.zoom(&snap, was, now);
+            }
+        });
+        true
+    }
+}
+
+/// Forgets windows that are gone.
+pub fn forget_gone() {
+    PLACES.with(|p| p.borrow_mut().retain(|k, _| unsafe { IsWindow(HWND(*k as *mut _)) }.as_bool()));
+}
+
+impl Lamp {
+    /// The window's picture grows (or shrinks) from `from` to `to` and fades away, uncovering
+    /// the real window already in its new place.
+    fn zoom(&self, snap: &snapshot::Snap, from: RECT, to: RECT) -> Result<()> {
+        let c = &self.gfx.compositor;
+        let bx = from.left.min(to.left);
+        let by = from.top.min(to.top);
+        let bw = from.right.max(to.right) - bx;
+        let bh = from.bottom.max(to.bottom) - by;
+        let kids = self.gfx.root.Children()?;
+        kids.RemoveAll()?;
+        let _ = self.gfx.root.StopAnimation(&HSTRING::from("Opacity"));
+        self.gfx.root.SetOpacity(1.0)?;
+        let picture = self.gfx.image_surface(&snap.pixels, snap.w, snap.h)?;
+        let brush = c.CreateSurfaceBrushWithSurface(&picture)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        let sprite = c.CreateSpriteVisual()?;
+        sprite.SetBrush(&brush)?;
+        let place = |r: RECT| (v3((r.left - bx) as f32, (r.top - by) as f32, 0.0), v2((r.right - r.left) as f32, (r.bottom - r.top) as f32));
+        let ((o0, z0), (o1, z1)) = (place(from), place(to));
+        sprite.SetOffset(o0)?;
+        sprite.SetSize(z0)?;
+        kids.InsertAtTop(&sprite)?;
+        // Quick to move, gentle to settle.
+        let ease = c.CreateCubicBezierEasingFunction(v2(0.2, 0.85), v2(0.25, 1.0))?;
+        let offset = c.CreateVector3KeyFrameAnimation()?;
+        offset.InsertKeyFrameWithEasingFunction(1.0, o1, &ease)?;
+        let size = c.CreateVector2KeyFrameAnimation()?;
+        size.InsertKeyFrameWithEasingFunction(1.0, z1, &ease)?;
+        let fade = c.CreateScalarKeyFrameAnimation()?;
+        fade.InsertKeyFrame(0.0, 1.0)?;
+        fade.InsertKeyFrame(0.45, 0.9)?;
+        fade.InsertKeyFrame(1.0, 0.0)?;
+        for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Size", size.cast()?), ("Opacity", fade.cast()?)] {
+            anim.cast::<KeyFrameAnimation>()?.SetDuration(ms(ZOOM_MS))?;
+            sprite.StartAnimation(&HSTRING::from(prop), &anim)?;
+        }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetTimer(self.hwnd, TIMER_DONE, ZOOM_MS + 30, None);
+        }
+        Ok(())
     }
 }
