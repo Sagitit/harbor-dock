@@ -603,6 +603,9 @@ fn main() {
             // Show the tray icons in the dock: apps now tell the dock about them too.
             tray::start(ctl, WM_APP_TRAY);
         }
+        // Keep a fresh picture of the window in front from the start (not only once another
+        // window comes to the front): the magic lamp starts from it.
+        SetTimer(ctl, TIMER_SNAP, 700, None);
         sync_docks();
         if want_settings {
             let _ = PostMessageW(ctl, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));

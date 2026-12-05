@@ -38,6 +38,13 @@ const HANDOFF_MS: u32 = 110;
 const HOLD_MS: u32 = 140;
 const TIMER_DONE: usize = 1;
 const TIMER_HIDE: usize = 2;
+/// A restore under the backdrop: bring the window back now (the cover is on the screen).
+const TIMER_EARLY: usize = 3;
+/// A restore under the backdrop: take a new picture of the window for the effect.
+const TIMER_FRESH: usize = 4;
+/// How long after the window is back new pictures of it are still taken (the effect is
+/// mostly opened out by then).
+const FRESH_FOR_MS: u128 = 340;
 /// Keyframes per strip path (the compositor draws straight lines between them).
 const STEPS: usize = 20;
 
@@ -78,6 +85,14 @@ struct Lamp {
     /// The drop shadow drawn under the effect: switched off once the real window (with its
     /// own) is back under it, so the two never stack.
     shade: RefCell<Option<SpriteVisual>>,
+    /// The still picture of what's behind a window coming back (see `bring_back_early`).
+    backdrop: Option<(HWND, Gfx)>,
+    /// A window to bring back as soon as the backdrop covers its spot.
+    early: Option<HWND>,
+    /// The restore playing now: its window, the picture the strips show (redrawn in place
+    /// with new pictures of the window), the picture's size, the window's place, and when
+    /// the window came back.
+    live: Option<(HWND, CompositionDrawingSurface, u32, u32, RECT, Option<Instant>)>,
 }
 
 thread_local! {
@@ -146,15 +161,52 @@ pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT, any_age: bool) -> boo
 /// Brings a minimized window back from the dock: the effect pours it out of its icon first,
 /// and the real window takes over the moment the effect ends. Returns false (and does
 /// nothing) when there's no effect to play, so the caller restores it the plain way.
-pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT) -> bool {
+/// The window comes back under a cover straight away (see `bring_back_early`), so the picture
+/// that pours out is kept up to date; `dock` is the dock window and `glass` where its glass is.
+pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT, dock: HWND, glass: RECT) -> bool {
     if !ENABLED.load(Ordering::Relaxed) || !unsafe { IsIconic(target) }.as_bool() {
         return false;
     }
     let t0 = Instant::now();
     let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get(target)) else { return false };
+    // What's behind the window's spot (and its shadow), before anything changes there.
+    let area = cover_area(win);
+    let behind = snapshot::screen(area);
     let ok = start(engine, target, &snap, win, icon, false);
-    log(&format!("restore: effect ready in {:?}, picture {}x{} for window {}x{}", t0.elapsed(), snap.w, snap.h, win.right - win.left, win.bottom - win.top));
+    let early = ok
+        && behind.is_some_and(|b| {
+            LAMP.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.as_mut().map(|lamp| lamp.bring_back_early(engine, b, area, dock, glass))).unwrap_or(false))
+        });
+    log(&format!(
+        "restore: effect ready in {:?}, picture {}x{} for window {}x{}, window back early: {early}",
+        t0.elapsed(),
+        snap.w,
+        snap.h,
+        win.right - win.left,
+        win.bottom - win.top
+    ));
     ok
+}
+
+/// The window's spot with room for its shadow, kept on its display.
+fn cover_area(win: RECT) -> RECT {
+    let m = 72;
+    let r = RECT { left: win.left - m, top: win.top - m, right: win.right + m, bottom: win.bottom + m };
+    unsafe {
+        let mon = MonitorFromRect(&win, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return r;
+        }
+        let d = mi.rcMonitor;
+        RECT { left: r.left.max(d.left), top: r.top.max(d.top), right: r.right.min(d.right), bottom: r.bottom.min(d.bottom) }
+    }
+}
+
+/// A restore's window is hidden under the backdrop: a picture of the screen taken now would be
+/// of the backdrop, not the window.
+pub fn covering() -> bool {
+    LAMP.with(|l| l.try_borrow().ok().and_then(|l| l.as_ref().map(|lamp| lamp.live.as_ref().is_some_and(|v| v.5.is_some()) || lamp.early.is_some())).unwrap_or(false))
 }
 
 /// Posted to the effect window: build the strips for the minimize that was just covered.
@@ -188,7 +240,8 @@ fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT
         }
         let lamp = l.as_mut()?;
         // A restore still waiting from an effect that got cut short: do it now.
-        let earlier = lamp.pending.take();
+        let earlier = lamp.pending.take().or(lamp.early.take());
+        lamp.drop_backdrop();
         lamp.last = Some((target.0 as isize, minimizing, Instant::now()));
         let ok = if minimizing {
             // Some apps (browsers) vanish a few milliseconds after saying they're minimizing,
@@ -202,7 +255,13 @@ fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT
                 Err(_) => false,
             }
         } else {
-            lamp.run(snap, win, icon, false, None).is_ok()
+            match lamp.run(snap, win, icon, false, None) {
+                Ok(picture) => {
+                    lamp.live = Some((target, picture, snap.w, snap.h, win, None));
+                    true
+                }
+                Err(_) => false,
+            }
         };
         if ok && !minimizing {
             lamp.pending = Some(target);
@@ -279,13 +338,89 @@ pub fn prepare(engine: &Rc<Engine>) {
     });
 }
 
+/// The window waiting under the backdrop comes back (if it hasn't yet), and new pictures of
+/// it start counting from now.
+fn bring_back_now() {
+    let w = LAMP.with(|l| {
+        let mut l = l.try_borrow_mut().ok()?;
+        let lamp = l.as_mut()?;
+        let w = lamp.early.take()?;
+        if let Some(live) = lamp.live.as_mut() {
+            live.5 = Some(Instant::now());
+        }
+        Some(w)
+    });
+    if let Some(w) = w {
+        restore_now(w);
+    }
+}
+
 /// Timers on the effect window: when the effect ends, the real window takes over (for a
 /// restore), then a moment later, once it has drawn, the effect is put away.
 pub fn on_timer(hwnd: HWND, id: usize) {
     unsafe {
         let _ = KillTimer(hwnd, id);
     }
+    if id == TIMER_EARLY {
+        // The backdrop is on the screen: the window comes back under it now.
+        bring_back_now();
+        unsafe {
+            SetTimer(hwnd, TIMER_FRESH, 30, None);
+        }
+        return;
+    }
+    if id == TIMER_FRESH {
+        let again = LAMP.with(|l| {
+            let l = l.try_borrow().ok()?;
+            let lamp = l.as_ref()?;
+            let (target, picture, w, h, win, since) = lamp.live.as_ref()?;
+            let since = (*since)?;
+            // The window as it is now, drawn over the picture the strips (and the last sharp
+            // frame) show. A picture of another size (the window changed size) can't go there.
+            if let Some(snap) = snapshot::fresh(*target).filter(|s| s.w == *w && s.h == *h) {
+                let _ = lamp.gfx.draw_pixels(picture, &lamp.shaped(&snap, *win), *w, *h);
+            }
+            Some(since.elapsed().as_millis() < FRESH_FOR_MS)
+        });
+        if again == Some(true) {
+            unsafe {
+                SetTimer(hwnd, TIMER_FRESH, 70, None);
+            }
+        }
+        return;
+    }
     if id == TIMER_DONE {
+        // A window brought back early is already in place, drawn, under the backdrop and the
+        // effect's last frame (a picture of it as it is now). The backdrop and the effect's
+        // shadow go at once (the window has its own), and the last frame fades over the window.
+        // (Fading the backdrop too would let what's behind show through halfway.)
+        if covering() {
+            bring_back_now();
+            LAMP.with(|l| {
+                let Ok(l) = l.try_borrow() else { return };
+                let Some(lamp) = l.as_ref() else { return };
+                if let Some(s) = lamp.shade.borrow().as_ref() {
+                    let _ = s.StopAnimation(&HSTRING::from("Opacity"));
+                    let _ = s.SetOpacity(0.0);
+                }
+                if let Some((bd, _)) = &lamp.backdrop {
+                    unsafe {
+                        let _ = ShowWindow(*bd, SW_HIDE);
+                    }
+                }
+                if let Ok(fade) = lamp.gfx.compositor.CreateScalarKeyFrameAnimation() {
+                    let _ = fade.InsertKeyFrame(0.0, 1.0);
+                    let _ = fade.InsertKeyFrame(1.0, 0.0);
+                    let _ = fade.SetDuration(ms(HANDOFF_MS));
+                    let _ = lamp.gfx.root.StartAnimation(&HSTRING::from("Opacity"), &fade);
+                }
+            });
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_FRESH);
+                SetTimer(hwnd, TIMER_HIDE, HANDOFF_MS + 40, None);
+            }
+            return;
+        }
         let pending = LAMP.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.as_mut().and_then(|lamp| lamp.pending.take())));
         let restored = pending.is_some();
         if let Some(w) = pending {
@@ -323,9 +458,10 @@ pub fn on_timer(hwnd: HWND, id: usize) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     LAMP.with(|l| {
-        if let Ok(l) = l.try_borrow() {
-            if let Some(lamp) = l.as_ref() {
+        if let Ok(mut l) = l.try_borrow_mut() {
+            if let Some(lamp) = l.as_mut() {
                 let _ = lamp.gfx.root.Children().map(|k| k.RemoveAll());
+                lamp.drop_backdrop();
             }
         }
     });
@@ -356,8 +492,141 @@ impl Lamp {
             let off = BOOL(1);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
             let gfx = Gfx::new(engine, hwnd).ok()?;
-            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None) })
+            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), backdrop: None, early: None, live: None })
         }
+    }
+
+    /// The window that hides a window coming back from the dock: a still picture of what was
+    /// behind it, just under the dock. Made the first time it's needed.
+    fn backdrop(&mut self, engine: &Rc<Engine>) -> Option<&(HWND, Gfx)> {
+        if self.backdrop.is_none() {
+            unsafe {
+                let instance = GetModuleHandleW(None).ok()?;
+                // Layered and a hair short of opaque: apps that stop drawing while something
+                // covers them (browsers do) don't count it as covering, so they draw themselves
+                // fresh for their picture.
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                    w!("HarborDockLamp"),
+                    w!("Harbor Dock restore cover"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    10,
+                    10,
+                    None,
+                    None,
+                    HINSTANCE(instance.0),
+                    None,
+                )
+                .ok()?;
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 254, LWA_ALPHA);
+                let no_round = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as *const _, 4);
+                let off = BOOL(1);
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
+                let gfx = Gfx::new(engine, hwnd).ok()?;
+                self.backdrop = Some((hwnd, gfx));
+            }
+        }
+        self.backdrop.as_ref()
+    }
+
+    /// Puts the backdrop away, and stops refreshing the picture.
+    fn drop_backdrop(&mut self) {
+        self.live = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_EARLY);
+            let _ = KillTimer(self.hwnd, TIMER_FRESH);
+        }
+        if let Some((hwnd, gfx)) = &self.backdrop {
+            unsafe {
+                let _ = ShowWindow(*hwnd, SW_HIDE);
+            }
+            let _ = gfx.root.StopAnimation(&HSTRING::from("Opacity"));
+            let _ = gfx.root.SetOpacity(1.0);
+            let _ = gfx.root.Children().map(|k| k.RemoveAll());
+        }
+    }
+
+    /// A restore has just started pouring out of the icon: cover the spot where the window will
+    /// be with what's there now (`behind`, a picture of `area`), bring the real window back under
+    /// that cover straight away, and keep taking new pictures of it for the effect. So the window
+    /// that pours out is the window as it is now, and it has the keyboard from the click on.
+    /// The dock's glass (`glass`) stays a hole: the dock is above the cover and draws itself.
+    fn bring_back_early(&mut self, engine: &Rc<Engine>, behind: snapshot::Snap, area: RECT, dock: HWND, glass: RECT) -> bool {
+        if self.pending.is_none() {
+            return false;
+        }
+        let (w, h) = (behind.w as usize, behind.h as usize);
+        if w as i32 != area.right - area.left || h as i32 != area.bottom - area.top {
+            return false;
+        }
+        let mut px = behind.pixels;
+        let (x0, x1) = ((glass.left - area.left).clamp(0, w as i32) as usize, (glass.right - area.left).clamp(0, w as i32) as usize);
+        let (y0, y1) = ((glass.top - area.top).clamp(0, h as i32) as usize, (glass.bottom - area.top).clamp(0, h as i32) as usize);
+        for y in y0..y1 {
+            px[(y * w + x0) * 4..(y * w + x1) * 4].fill(0);
+        }
+        let Some((bd, gfx)) = self.backdrop(engine) else { return false };
+        let bd = *bd;
+        let shown = (|| -> Result<()> {
+            let picture = gfx.image_surface(&px, w as u32, h as u32)?;
+            let brush = gfx.compositor.CreateSurfaceBrushWithSurface(&picture)?;
+            let sprite = gfx.compositor.CreateSpriteVisual()?;
+            sprite.SetBrush(&brush)?;
+            sprite.SetSize(v2(w as f32, h as f32))?;
+            let kids = gfx.root.Children()?;
+            kids.RemoveAll()?;
+            let _ = gfx.root.StopAnimation(&HSTRING::from("Opacity"));
+            gfx.root.SetOpacity(1.0)?;
+            kids.InsertAtTop(&sprite)?;
+            Ok(())
+        })();
+        if shown.is_err() {
+            return false;
+        }
+        unsafe {
+            let _ = SetWindowPos(bd, HWND_TOPMOST, area.left, area.top, w as i32, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            // Under the dock, so the dock stays live (and over everything else).
+            let _ = SetWindowPos(bd, dock, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            // A moment for the cover to reach the screen before the window comes back under it.
+            SetTimer(self.hwnd, TIMER_EARLY, 34, None);
+        }
+        self.early = self.pending.take();
+        true
+    }
+
+    /// The window's picture as the effect shows it: with Windows 11's rounded corners cut in
+    /// (smooth-edged) when the window has them.
+    fn shaped(&self, snap: &snapshot::Snap, win: RECT) -> Vec<u8> {
+        let mut px = snap.pixels.clone();
+        if !Self::framed(win) {
+            return px;
+        }
+        let (w, h) = (snap.w as usize, snap.h as usize);
+        let r = (8.0 * self.scale()).round().min(w.min(h) as f32 / 2.0);
+        let n = r.ceil() as usize;
+        for dy in 0..n.min(h) {
+            for dx in 0..n.min(w) {
+                // How far this pixel's middle is inside the corner's circle.
+                let (fx, fy) = (r - (dx as f32 + 0.5), r - (dy as f32 + 0.5));
+                if fx <= 0.0 || fy <= 0.0 {
+                    continue;
+                }
+                let keep = (r - (fx * fx + fy * fy).sqrt() + 0.5).clamp(0.0, 1.0);
+                if keep >= 1.0 {
+                    continue;
+                }
+                for (x, y) in [(dx, dy), (w - 1 - dx, dy), (dx, h - 1 - dy), (w - 1 - dx, h - 1 - dy)] {
+                    let i = (y * w + x) * 4;
+                    for ch in &mut px[i..i + 4] {
+                        *ch = (*ch as f32 * keep).round() as u8;
+                    }
+                }
+            }
+        }
+        px
     }
 
     /// A window with Windows 11's frame (rounded corners and a drop shadow): not one that
@@ -407,33 +676,7 @@ impl Lamp {
     /// it (smooth-edged) when the window has them: every part of the effect, the still cover,
     /// the bending strips and the last sharp frame, then has the same corners.
     fn picture(&self, snap: &snapshot::Snap, win: RECT) -> Result<CompositionDrawingSurface> {
-        if !Self::framed(win) {
-            return self.gfx.image_surface(&snap.pixels, snap.w, snap.h);
-        }
-        let (w, h) = (snap.w as usize, snap.h as usize);
-        let r = (8.0 * self.scale()).round().min(w.min(h) as f32 / 2.0);
-        let n = r.ceil() as usize;
-        let mut px = snap.pixels.clone();
-        for dy in 0..n.min(h) {
-            for dx in 0..n.min(w) {
-                // How far this pixel's middle is inside the corner's circle.
-                let (fx, fy) = (r - (dx as f32 + 0.5), r - (dy as f32 + 0.5));
-                if fx <= 0.0 || fy <= 0.0 {
-                    continue;
-                }
-                let keep = (r - (fx * fx + fy * fy).sqrt() + 0.5).clamp(0.0, 1.0);
-                if keep >= 1.0 {
-                    continue;
-                }
-                for (x, y) in [(dx, dy), (w - 1 - dx, dy), (dx, h - 1 - dy), (w - 1 - dx, h - 1 - dy)] {
-                    let i = (y * w + x) * 4;
-                    for ch in &mut px[i..i + 4] {
-                        *ch = (*ch as f32 * keep).round() as u8;
-                    }
-                }
-            }
-        }
-        self.gfx.image_surface(&px, snap.w, snap.h)
+        self.gfx.image_surface(&self.shaped(snap, win), snap.w, snap.h)
     }
 
     /// The window's picture at the window's place.
@@ -473,7 +716,7 @@ impl Lamp {
         Ok(picture)
     }
 
-    fn run(&self, snap: &snapshot::Snap, win: RECT, icon: RECT, minimizing: bool, picture: Option<CompositionDrawingSurface>) -> Result<()> {
+    fn run(&self, snap: &snapshot::Snap, win: RECT, icon: RECT, minimizing: bool, picture: Option<CompositionDrawingSurface>) -> Result<CompositionDrawingSurface> {
         let c = &self.gfx.compositor;
         // The effect window covers the window and the icon.
         let (bx, by, bw, bh) = bounds(win, icon);
@@ -599,7 +842,7 @@ impl Lamp {
         unsafe {
             SetTimer(self.hwnd, TIMER_DONE, DURATION_MS + 30, None);
         }
-        Ok(())
+        Ok(picture)
     }
 }
 

@@ -220,6 +220,13 @@ impl Gfx {
     /// A plain picture (premultiplied BGRA pixels), e.g. a saved snapshot of a window.
     pub fn image_surface(&self, pixels: &[u8], w: u32, h: u32) -> Result<CompositionDrawingSurface> {
         let surface = self.new_surface(w as f32, h as f32)?;
+        self.draw_pixels(&surface, pixels, w, h)?;
+        Ok(surface)
+    }
+
+    /// Draws a picture (top-down, premultiplied BGRA) over a surface of the same size: whatever
+    /// shows that surface shows the new picture straight away, mid-animation too.
+    pub fn draw_pixels(&self, surface: &CompositionDrawingSurface, pixels: &[u8], w: u32, h: u32) -> Result<()> {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
@@ -234,11 +241,16 @@ impl Gfx {
             };
             if let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const _), w * 4, &props) {
                 let (x, y) = (off.x as f32, off.y as f32);
+                // Clear first: a redraw must not leave the old picture in the see-through corners.
+                let r = D2D_RECT_F { left: x, top: y, right: x + w as f32, bottom: y + h as f32 };
+                ctx.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+                ctx.Clear(None);
+                ctx.PopAxisAlignedClip();
                 ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + w as f32, bottom: y + h as f32 }), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
             }
             interop.EndDraw()?;
         }
-        Ok(surface)
+        Ok(())
     }
 
     /// A rounded rectangle of any size, with smooth corners: a small picture of one drawn by

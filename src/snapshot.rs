@@ -133,9 +133,23 @@ pub fn capture(hwnd: HWND) -> bool {
     let snap = unsafe { grab(hwnd, false, None) }.or_else(|| {
         // Some apps (Steam and other web-based ones) hand back a black picture: if the window
         // is in front, copy it off the screen instead.
-        if unsafe { GetForegroundWindow() } == hwnd { unsafe { grab(hwnd, true, None) } } else { None }
+        // Not while a window coming back from the dock is hidden under the effect's cover.
+        if unsafe { GetForegroundWindow() } == hwnd && !crate::minanim::covering() { unsafe { grab(hwnd, true, None) } } else { None }
     });
     store(hwnd, snap)
+}
+
+/// A new picture of a window from the window itself, never copied off the screen (something
+/// may be covering it): for a window coming back from the dock while the effect covers it.
+pub fn fresh(hwnd: HWND) -> Option<Rc<Snap>> {
+    let snap = unsafe { grab(hwnd, false, None) }?;
+    store(hwnd, Some(snap));
+    get(hwnd)
+}
+
+/// What's on the screen in `area`, as it is now (top-down BGRA, opaque).
+pub fn screen(area: RECT) -> Option<Snap> {
+    unsafe { grab(GetDesktopWindow(), true, Some(area)) }
 }
 
 fn store(hwnd: HWND, snap: Option<Snap>) -> bool {

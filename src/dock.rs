@@ -1643,11 +1643,26 @@ impl Dock {
         }
     }
 
+    /// Where the dock's glass is on the screen (at rest).
+    fn glass_rect(&self) -> RECT {
+        let m = self.metrics();
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        RECT {
+            left: wr.left + self.rest.left.floor() as i32,
+            top: wr.top + (m.win_h - m.plate_h).floor() as i32,
+            right: wr.left + self.rest.outer_right.ceil() as i32 + 1,
+            bottom: wr.top + m.win_h.ceil() as i32,
+        }
+    }
+
     /// Switches to a window; a minimized one pours back out of its icon (magic lamp).
     fn bring_back(&self, hwnd: HWND) {
         if unsafe { IsIconic(hwnd) }.as_bool() {
             if let Some(r) = self.icon_rect_for(hwnd) {
-                if crate::minanim::restore(&self.gfx.engine(), hwnd, r) {
+                if crate::minanim::restore(&self.gfx.engine(), hwnd, r, self.hwnd, self.glass_rect()) {
                     return;
                 }
             }
