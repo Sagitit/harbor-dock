@@ -13,7 +13,9 @@ engine (the same GPU animation layer WinUI is built on).
   the right-click menu ("Show window previews").
 - **Magic-lamp minimize:** a minimizing window bends into a funnel and pours into its dock icon;
   click the icon and it pours back out. Turn off in the right-click menu ("Magic-lamp minimize
-  effect") to get Windows' own shrink into the icon.
+  effect") to get Windows' own shrink into the icon. While it's on, Windows' own
+  minimize/maximize animation is switched off (only until the dock quits), so the two never
+  play on top of each other and maximizing is instant.
 - **Clock and tray:** the apps stay centred on screen; the clock and tray sit beside them on a
   glass island of their own. It shows the tray icons you chose to show in Windows' taskbar
   settings; the rest wait behind the ^ button, in a small popup like Windows' (click, right-click

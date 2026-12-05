@@ -236,8 +236,16 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 TIMER_TASKBAR => taskbar::rehide(),
                 TIMER_SNAP => unsafe {
                     let fg = GetForegroundWindow();
-                    if !IsIconic(fg).as_bool() {
+                    // Not for full-screen games and videos: reading their picture costs them frames.
+                    let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO { cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32, ..Default::default() };
+                    let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(windows::Win32::Graphics::Gdi::MonitorFromWindow(fg, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST), &mut mi);
+                    if !IsIconic(fg).as_bool() && !apps::foreground_is_fullscreen(mi.rcMonitor) {
                         snapshot::capture(fg);
+                    }
+                    // With the magic lamp on, keep the picture fresh: a minimize then starts
+                    // straight away instead of waiting on a slow read of the screen.
+                    if minanim::enabled() {
+                        SetTimer(hwnd, TIMER_SNAP, 2000, None);
                     }
                 },
                 TIMER_REBUILD => {
@@ -282,11 +290,8 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return LRESULT(0);
             }
             let target = unsafe { (*info).hwnd };
+            // (With the magic lamp on, Windows' own animation is off and this isn't asked.)
             let rect = dock::icon_spot(target);
-            if let (Some(r), Some(engine)) = (rect, ENGINE.with(|e| e.borrow().clone())) {
-                // Draw the magic-lamp effect into (or out of) the icon.
-                minanim::play(&engine, target, r);
-            }
             match rect {
                 Some(r) => {
                     let s = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
@@ -399,6 +404,10 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
         if event == EVENT_SYSTEM_MINIMIZESTART {
             // Last chance to save how it looks (fails harmlessly if it's already gone).
             snapshot::capture(hwnd);
+            // Then pour it into its dock icon (the magic lamp).
+            if let (Some(r), Some(engine)) = (dock::icon_spot(hwnd), ENGINE.with(|e| e.borrow().clone())) {
+                minanim::play(&engine, hwnd, r);
+            }
         }
         if event == EVENT_SYSTEM_FOREGROUND {
             // Once it has settled in front, save how it looks for minimized-window previews.
@@ -553,6 +562,7 @@ fn main() {
         tray::stop();
         // Always give the taskbar back on the way out.
         taskbar::apply(false);
+        minanim::release_windows_animation();
         // Then just end: tearing down the glass panels after the graphics engine has gone
         // makes Windows fault on the way out.
         let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);

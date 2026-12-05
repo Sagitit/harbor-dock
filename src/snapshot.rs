@@ -20,6 +20,8 @@ pub struct Snap {
     pub pixels: Vec<u8>,
     pub w: u32,
     pub h: u32,
+    /// When it was taken.
+    pub taken: std::time::Instant,
 }
 
 thread_local! {
@@ -38,12 +40,6 @@ pub fn keep_only(alive: &[HWND]) {
 /// Takes a snapshot of `hwnd` if it's showing on screen. Returns true if one was saved.
 pub fn capture(hwnd: HWND) -> bool {
     store(hwnd, unsafe { grab(hwnd, false, None) })
-}
-
-/// Copies what's on screen inside rea as the snapshot of hwnd (for a window that has just
-/// been marked minimized but is still showing where it was).
-pub fn capture_screen_area(hwnd: HWND, area: RECT) -> bool {
-    store(hwnd, unsafe { grab(hwnd, true, Some(area)) })
 }
 
 fn store(hwnd: HWND, snap: Option<Snap>) -> bool {
@@ -114,7 +110,11 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
             let old_small = SelectObject(small_dc, small);
             SetStretchBltMode(small_dc, HALFTONE);
             let _ = SetBrushOrgEx(small_dc, 0, 0, None);
-            let _ = StretchBlt(small_dc, 0, 0, tw, th, full_dc, cx, cy, cw, ch, SRCCOPY);
+            // An app that leaves display scaling to Windows draws its picture at its unscaled
+            // size: only the top-left part of the bitmap is filled.
+            let s = if from_screen { 1.0 } else { picture_scale(hwnd) };
+            let at = |v: i32| (v as f32 * s).round() as i32;
+            let _ = StretchBlt(small_dc, 0, 0, tw, th, full_dc, at(cx), at(cy), at(cw), at(ch), SRCCOPY);
             let _ = GdiFlush();
             if !bits.is_null() {
                 let len = (tw * th * 4) as usize;
@@ -128,7 +128,7 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
                     }
                 }
                 if lit > pixels.len() / 4 / 50 {
-                    result = Some(Snap { pixels, w: tw as u32, h: th as u32 });
+                    result = Some(Snap { pixels, w: tw as u32, h: th as u32, taken: std::time::Instant::now() });
                 }
             }
             SelectObject(small_dc, old_small);
@@ -140,5 +140,17 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
         let _ = DeleteDC(full_dc);
         ReleaseDC(HWND::default(), screen);
         result
+    }
+}
+
+/// How big the window draws its own picture compared to its size on screen: below 1 for an
+/// app that isn't aware of display scaling (Windows enlarges it on screen, not in its picture).
+fn picture_scale(hwnd: HWND) -> f32 {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let wdpi = GetDpiForWindow(hwnd);
+        let (mut mx, mut my) = (0u32, 0u32);
+        let ok = GetDpiForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut mx, &mut my).is_ok();
+        if ok && wdpi > 0 && mx > 0 && wdpi < mx { wdpi as f32 / mx as f32 } else { 1.0 }
     }
 }

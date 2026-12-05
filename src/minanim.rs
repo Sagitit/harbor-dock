@@ -1,10 +1,10 @@
 //! The "magic lamp" minimize effect (as in Compiz and macOS's genie): a minimizing window
 //! narrows into a funnel and pours into its app's dock icon; restoring plays it backwards.
 //!
-//! How: the dock takes a picture of the window the moment Windows asks where it minimizes to
-//! (it's still fully on screen then), cuts it into thin horizontal strips, and lets the
-//! compositor move them. Each strip's path is worked out up front from one progress value
-//! P (0 = window, 1 = inside the icon) and handed over as keyframes:
+//! How: the dock keeps a recent picture of the window, cuts it into thin horizontal strips the
+//! moment it minimizes, and lets the compositor move them. While the effect is on, Windows'
+//! own minimize animation is off (it would play on top, and can't be switched off per window).
+//! Each strip's path is worked out up front from one progress value P (0 = window, 1 = inside the icon) and handed over as keyframes:
 //!   - first the window bends: rows near the icon narrow towards the icon's width,
 //!   - then it slides down into the icon, each row narrowing more the closer it gets.
 
@@ -26,7 +26,7 @@ use windows::core::*;
 const STRIP_PX: f32 = 6.0;
 const MAX_STRIPS: usize = 140;
 /// Length of the whole effect.
-const DURATION_MS: u32 = 480;
+const DURATION_MS: u32 = 420;
 /// Share of the effect spent bending before the slide starts.
 const BEND: f32 = 0.35;
 const TIMER_DONE: usize = 1;
@@ -62,34 +62,50 @@ thread_local! {
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Turns the effect on or off (the "magic_lamp" setting). Off: Windows' own shrink into the icon.
+/// On: Windows' own animation is switched off, so it doesn't play on top of the effect (it
+/// can't be switched off for one window from outside its app).
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
+    if on {
+        if !HELD.load(Ordering::Relaxed) && windows_animation() {
+            set_windows_animation(false);
+            HELD.store(true, Ordering::Relaxed);
+        }
+    } else {
+        release_windows_animation();
+    }
 }
 
-/// `target` is about to minimize into the dock icon at `icon` (Windows is asking where to).
-/// Restores that Windows starts itself (Alt+Tab etc.) keep Windows' own zoom out of the icon:
-/// the window is already on screen by then, so the effect can't stand in for it.
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// `target` has just minimized (its app's dock icon is at `icon`): pour its last picture
+/// into the icon. Restores that Windows starts itself (Alt+Tab etc.) just appear: the window
+/// is already on screen by then, so the effect can't stand in for it.
 pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
     unsafe {
-        // Windows switches the window's state just before asking: a window that is already
-        // marked minimized is on its way down.
+        // Only for a window that really is minimizing.
         if !IsIconic(target).as_bool() {
             return;
         }
         let Some(win) = restored_rect(target) else { return };
+        // Already running for this window.
         let recent = LAMP.with(|l| {
             l.borrow().as_ref().and_then(|l| l.last).is_some_and(|(h, m, t)| h == target.0 as isize && m && t.elapsed().as_millis() < 400)
         });
         if recent {
             return;
         }
-        // It's still showing where it was: grab that part of the screen right now.
-        snapshot::capture_screen_area(target, win);
-        let Some(snap) = snapshot::get(target) else { return };
+        let t0 = Instant::now();
+        // The dock took a picture as it began minimizing, and keeps a fresh one of the
+        // window in front in case that failed.
+        let Some(snap) = snapshot::get(target).filter(|s| s.taken.elapsed().as_millis() < 3000) else { return };
         start(engine, target, &snap, win, icon, true);
+        log(&format!("minimize: effect ready in {:?}", t0.elapsed()));
     }
 }
 
@@ -144,6 +160,32 @@ fn restore_now(hwnd: HWND) {
             ai.iMinAnimate = was;
             let _ = SystemParametersInfoW(SPI_SETANIMATION, ai.cbSize, Some(&mut ai as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         }
+    }
+}
+
+/// Windows' own "animate windows when minimizing and maximizing" was on, and the dock has
+/// switched it off while the effect is on (for this session only: never saved, and put back
+/// when the effect is turned off or the dock quits).
+static HELD: AtomicBool = AtomicBool::new(false);
+
+fn windows_animation() -> bool {
+    unsafe {
+        let mut ai = ANIMATIONINFO { cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32, iMinAnimate: 0 };
+        SystemParametersInfoW(SPI_GETANIMATION, ai.cbSize, Some(&mut ai as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok() && ai.iMinAnimate != 0
+    }
+}
+
+fn set_windows_animation(on: bool) {
+    unsafe {
+        let mut ai = ANIMATIONINFO { cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32, iMinAnimate: on as i32 };
+        let _ = SystemParametersInfoW(SPI_SETANIMATION, ai.cbSize, Some(&mut ai as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+}
+
+/// Gives Windows its own animation back (when the effect is turned off, and on quitting).
+pub fn release_windows_animation() {
+    if HELD.swap(false, Ordering::Relaxed) {
+        set_windows_animation(true);
     }
 }
 
@@ -232,14 +274,22 @@ impl Lamp {
         // Each strip gets its own path, worked out here from one progress value P
         // (0 = window, 1 = inside the icon) and handed to the compositor as keyframes.
         let linear = c.CreateLinearEasingFunction()?;
+        // The picture goes to the graphics card once; each strip shows its own rows of it.
+        let picture = self.gfx.image_surface(&snap.pixels, snap.w, snap.h)?;
+        let whole = c.CreateSpriteVisual()?;
+        let whole_brush = c.CreateSurfaceBrushWithSurface(&picture)?;
+        whole_brush.SetStretch(CompositionStretch::Fill)?;
+        whole.SetBrush(&whole_brush)?;
+        whole.SetSize(v2(snap.w as f32, snap.h as f32))?;
         for i in 0..n {
             // This strip's rows of the snapshot.
             let r0 = (i * snap.h as usize) / n;
             let r1 = (((i + 1) * snap.h as usize) / n).max(r0 + 1).min(snap.h as usize);
-            let row_bytes = snap.w as usize * 4;
-            let pixels = &snap.pixels[r0 * row_bytes..r1 * row_bytes];
-            let surface = self.gfx.image_surface(pixels, snap.w, (r1 - r0) as u32)?;
-            let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+            let rows = c.CreateVisualSurface()?;
+            rows.SetSourceVisual(&whole)?;
+            rows.SetSourceOffset(v2(0.0, r0 as f32))?;
+            rows.SetSourceSize(v2(snap.w as f32, (r1 - r0) as f32))?;
+            let brush = c.CreateSurfaceBrushWithSurface(&rows)?;
             brush.SetStretch(CompositionStretch::Fill)?;
             let strip = c.CreateSpriteVisual()?;
             strip.SetBrush(&brush)?;
@@ -314,5 +364,15 @@ fn restored_rect(hwnd: HWND) -> Option<RECT> {
         let (dx, dy) = (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
         let r = wp.rcNormalPosition;
         Some(RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy })
+    }
+}
+
+/// With HARBOR_LAMP_LOG set, notes how long the effect took to start (in %TEMP%).
+pub fn log(line: &str) {
+    if std::env::var_os("HARBOR_LAMP_LOG").is_some() {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("harbor-lamp.log")) {
+            let _ = writeln!(f, "{line}");
+        }
     }
 }
