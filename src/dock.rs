@@ -2043,6 +2043,8 @@ pub struct StatusArea {
     tl: f32,
     /// Seconds until Windows' tray-icon settings are read again.
     promo_countdown: u32,
+    /// The clock shows the notifications dot.
+    dot: bool,
     /// A tray icon held down: its key, where it was pressed, and whether it is being dragged.
     tray_drag: Option<(String, (f32, f32), bool)>,
 }
@@ -2138,6 +2140,7 @@ impl Dock {
             pressed: None,
             tl: f32::NAN,
             promo_countdown: 5,
+            dot: false,
             tray_drag: None,
         });
         self.sys = crate::status::read();
@@ -2170,9 +2173,11 @@ impl Dock {
             glyphs,
             time: &self.sys.time,
             date: &self.sys.date,
+            dot: crate::notes::count() > 0,
             hover: st.hover,
             pressed: st.pressed,
         };
+        let look_dot = look.dot;
         let Ok((w, zones)) = self.gfx.draw_status(&st.surface, &look, m.plate_h, m.s) else { return };
         let _ = st.sprite.SetSize(v2(w, m.plate_h));
         let _ = st.island.SetSize(v2(w, m.plate_h));
@@ -2180,6 +2185,7 @@ impl Dock {
         st.tray_keys = tray.iter().map(|t| t.key.clone()).collect();
         st.tray_tips = tray.into_iter().map(|t| t.tip).collect();
         st.zones = zones;
+        st.dot = look_dot;
         if (w - st.width).abs() > 0.5 {
             st.width = w;
             let mouse = self.hovering.then_some(self.mouse.0);
@@ -2199,9 +2205,11 @@ impl Dock {
         if st.promo_countdown == 0 {
             st.promo_countdown = 5;
             crate::tray::refresh_promotions();
+            crate::notes::recount();
         }
+        let dot_changed = st.dot != (crate::notes::count() > 0);
         let now = crate::status::read();
-        if now != self.sys {
+        if now != self.sys || dot_changed {
             self.sys = now;
             self.redraw_status();
             self.update_label();

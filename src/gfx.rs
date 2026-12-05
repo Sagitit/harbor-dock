@@ -517,6 +517,8 @@ pub struct StatusLook<'a> {
     pub time: &'a str,
     pub date: &'a str,
     /// Zone under the mouse (tray icons first, then the system icons, then the clock).
+    /// There are notifications: a dot by the clock.
+    pub dot: bool,
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
 }
@@ -640,6 +642,17 @@ impl Gfx {
                     let top = h / 2.0 - line + k as f32 * line;
                     let wide: Vec<u16> = t.encode_utf16().collect();
                     ctx.DrawText(&wide, &text, &D2D_RECT_F { left: ox + cz[0], top: oy + top, right: ox + cz[1], bottom: oy + top + line }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
+                // You have notifications: a small dot just after the time.
+                if look.dot {
+                    let font = 12.5 * s;
+                    let tw = self.text_size(look.time, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(40.0 * s);
+                    let r = 3.0 * s;
+                    let x = ox + (cz[0] + cz[1]) / 2.0 + tw / 2.0 + 4.0 * s + r;
+                    let y = oy + h / 2.0 - line / 2.0;
+                    let (_, accent) = crate::settings::theme();
+                    let dot = ctx.CreateSolidColorBrush(&accent, None)?;
+                    ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r, radiusY: r }, &dot);
                 }
                 Ok(())
             })();

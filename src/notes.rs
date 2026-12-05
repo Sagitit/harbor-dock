@@ -5,6 +5,7 @@
 //! "UserNotificationListener"); it can turn that off in Settings > Privacy > Notifications.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, SYSTEMTIME, WPARAM};
@@ -29,6 +30,39 @@ pub struct Note {
 /// What a background read left for the calendar to pick up: None until it's done, Some(None)
 /// when Windows doesn't allow reading them.
 static RESULT: Mutex<Option<Option<Vec<Note>>>> = Mutex::new(None);
+
+/// How many notifications are in the notification centre, as last read (for the dot on the
+/// dock's clock).
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+static COUNTING: AtomicBool = AtomicBool::new(false);
+
+/// How many notifications there are, as last read.
+pub fn count() -> usize {
+    COUNT.load(Ordering::Relaxed)
+}
+
+/// Counts the notifications again in the background (the dock asks every few seconds).
+pub fn recount() {
+    if COUNTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let n = (|| -> Result<usize> {
+            let listener = UserNotificationListener::Current()?;
+            if listener.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
+                return Ok(0);
+            }
+            Ok(listener.GetNotificationsAsync(NotificationKinds::Toast)?.get()?.Size()? as usize)
+        })();
+        if let Ok(n) = n {
+            COUNT.store(n, Ordering::Relaxed);
+        }
+        COUNTING.store(false, Ordering::Release);
+    });
+}
 
 /// Reads the notifications in the background, then posts `msg` to `hwnd`; the result is in
 /// [`take`].
@@ -67,6 +101,7 @@ fn read() -> Result<Option<Vec<Note>>> {
     }
     // Newest first.
     notes.sort_by(|a, b| b.0.cmp(&a.0));
+    COUNT.store(notes.len(), Ordering::Relaxed);
     Ok(Some(notes.into_iter().map(|(_, n)| n).collect()))
 }
 
@@ -109,14 +144,20 @@ fn when(universal: i64) -> String {
 
 /// Takes one notification out of the notification centre.
 pub fn dismiss(id: u32) {
+    let _ = COUNT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
     if let Ok(l) = UserNotificationListener::Current() {
         let _ = l.RemoveNotification(id);
     }
 }
 
-/// Empties the notification centre.
-pub fn clear_all() {
+/// Empties the notification centre: takes each of these out (Windows' own "clear all" call
+/// can leave them behind), then asks it to clear anything else.
+pub fn clear_all(ids: &[u32]) {
+    COUNT.store(0, Ordering::Relaxed);
     if let Ok(l) = UserNotificationListener::Current() {
+        for &id in ids {
+            let _ = l.RemoveNotification(id);
+        }
         let _ = l.ClearNotifications();
     }
 }

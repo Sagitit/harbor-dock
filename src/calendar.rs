@@ -53,6 +53,36 @@ const WM_APP_NOTES: u32 = WM_APP + 41;
 const RISE_MS: u32 = 300;
 const SINK_MS: u32 = 180;
 const TIMER_HIDE: usize = 1;
+/// Frames of a notification leaving.
+const TIMER_FX: usize = 2;
+/// A dismissed card slides off and fades for OUT_MS (with "Clear all" each card starts
+/// STAGGER_MS after the one above it), then the rest close up over CLOSE_MS.
+const OUT_MS: f32 = 220.0;
+const STAGGER_MS: f32 = 50.0;
+const CLOSE_MS: f32 = 240.0;
+
+/// Notification cards on their way out.
+struct Fx {
+    start: std::time::Instant,
+    /// The notes leaving (still in `notes` until it ends).
+    ids: Vec<u32>,
+    /// Height of the notifications part before and after.
+    from_nh: f32,
+    to_nh: f32,
+}
+
+fn ease_out(p: f32) -> f32 {
+    1.0 - (1.0 - p.clamp(0.0, 1.0)).powi(3)
+}
+
+fn ease_in_out(p: f32) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    if p < 0.5 { 4.0 * p * p * p } else { 1.0 - (-2.0 * p + 2.0).powi(3) / 2.0 }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -104,6 +134,7 @@ struct Calendar {
     /// Height of the notifications part (DIPs), and where the dock's top is.
     nh: f32,
     dock_top: i32,
+    fx: Option<Fx>,
 }
 
 thread_local! {
@@ -330,6 +361,7 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             notes: Vec::new(),
             notes_allowed: true,
             nh: NOTE_HEAD + EMPTY_H + NOTE_PAD,
+            fx: None,
             dock_top: 0,
         })
     }
@@ -413,7 +445,12 @@ impl Calendar {
 
     /// Height of the notifications part, in DIPs.
     fn notes_height(&self) -> f32 {
-        let (n, more) = self.cards();
+        self.height_for(self.notes.len())
+    }
+
+    /// Height of the notifications part with `count` notifications, in DIPs.
+    fn height_for(&self, count: usize) -> f32 {
+        let (n, more) = (count.min(MAX_CARDS), count.saturating_sub(MAX_CARDS));
         if !self.notes_allowed || n == 0 {
             return NOTE_HEAD + EMPTY_H + NOTE_PAD;
         }
@@ -434,16 +471,13 @@ impl Calendar {
         let top = self.nh;
         let card = |i: usize| (SIDE - 6.0, NOTE_HEAD + i as f32 * (CARD_H + CARD_GAP), W - 2.0 * SIDE + 12.0);
         match hit {
+            Hit::Note(i) => self.card_rect(i as f32),
             Hit::Prev => r(W - SIDE - 72.0, top + MONTH_Y + 4.0, 32.0, 32.0),
             Hit::Next => r(W - SIDE - 36.0, top + MONTH_Y + 4.0, 32.0, 32.0),
             Hit::Notifications => r(SIDE - 4.0, top + FOOT_Y, 140.0, 36.0),
             Hit::Settings => r(W - SIDE - 36.0, top + FOOT_Y, 36.0, 36.0),
             Hit::Day(i) => self.cell(i),
             Hit::ClearAll => r(W - SIDE - 74.0, 8.0, 78.0, 30.0),
-            Hit::Note(i) => {
-                let (l, t, w) = card(i);
-                r(l, t, w, CARD_H)
-            }
             Hit::Dismiss(i) => {
                 let (l, t, w) = card(i);
                 r(l + w - 34.0, t + 4.0, 30.0, 26.0)
@@ -456,16 +490,107 @@ impl Calendar {
         }
     }
 
+    /// A card at `slot` (0 = top; fractions in between while cards move).
+    fn card_rect(&self, slot: f32) -> D2D_RECT_F {
+        let s = self.s;
+        let (l, t, w) = (SIDE - 6.0, NOTE_HEAD + slot * (CARD_H + CARD_GAP), W - 2.0 * SIDE + 12.0);
+        D2D_RECT_F { left: l * s, top: t * s, right: (l + w) * s, bottom: (t + CARD_H) * s }
+    }
+
+    /// Where the leaving animation is: how far each part has gone.
+    fn fx_times(&self, fx: &Fx) -> (f32, f32) {
+        let t = fx.start.elapsed().as_secs_f32() * 1000.0;
+        let shown = self.notes.iter().take(MAX_CARDS).filter(|n| fx.ids.contains(&n.id)).count().max(1);
+        let out_end = OUT_MS + STAGGER_MS * (shown - 1) as f32;
+        (t, out_end)
+    }
+
+    /// Each card to draw now: which note, where, and how opaque.
+    fn card_layout(&self) -> Vec<(usize, D2D_RECT_F, f32)> {
+        let Some(fx) = &self.fx else {
+            return (0..self.cards().0).map(|i| (i, self.card_rect(i as f32), 1.0)).collect();
+        };
+        let (t, out_end) = self.fx_times(fx);
+        let q = ease_in_out((t - out_end) / CLOSE_MS);
+        let mut v = Vec::new();
+        let (mut gone, mut kept) = (0usize, 0usize);
+        for (i, note) in self.notes.iter().enumerate() {
+            if fx.ids.contains(&note.id) {
+                if i < MAX_CARDS {
+                    // Slides off to the right and fades.
+                    let p = (t - gone as f32 * STAGGER_MS) / OUT_MS;
+                    let mut r = self.card_rect(i as f32);
+                    let dx = ease_out(p) * (W * 0.6) * self.s;
+                    r.left += dx;
+                    r.right += dx;
+                    v.push((i, r, 1.0 - p.clamp(0.0, 1.0)));
+                    gone += 1;
+                }
+            } else {
+                if kept < MAX_CARDS {
+                    // Moves up into the gap; one coming up from below fades in.
+                    let from = i.min(MAX_CARDS) as f32;
+                    let a = if i >= MAX_CARDS { q } else { 1.0 };
+                    v.push((i, self.card_rect(lerp(from, kept as f32, q)), a));
+                }
+                kept += 1;
+            }
+        }
+        v
+    }
+
+    /// Takes these notes out of the list with an animation.
+    fn leave(&mut self, ids: Vec<u32>) {
+        self.finish_fx();
+        let left = self.notes.iter().filter(|n| !ids.contains(&n.id)).count();
+        let to_nh = self.height_for(left);
+        self.fx = Some(Fx { start: std::time::Instant::now(), ids, from_nh: self.nh, to_nh });
+        self.hover = None;
+        unsafe {
+            SetTimer(self.hwnd, TIMER_FX, 15, None);
+        }
+        self.draw();
+    }
+
+    /// One frame of the leaving animation.
+    fn tick(&mut self) {
+        let Some(fx) = &self.fx else { return };
+        let (t, out_end) = self.fx_times(fx);
+        if t >= out_end + CLOSE_MS {
+            self.finish_fx();
+            return;
+        }
+        let nh = lerp(fx.from_nh, fx.to_nh, ease_in_out((t - out_end) / CLOSE_MS));
+        if (nh - self.nh).abs() > 0.25 {
+            self.nh = nh;
+            if self.open {
+                self.layout(self.dock_top);
+            }
+        }
+        self.draw();
+    }
+
+    /// Ends the leaving animation: the notes are gone and the panel is its new height.
+    fn finish_fx(&mut self) {
+        let Some(fx) = self.fx.take() else { return };
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_FX);
+        }
+        self.notes.retain(|n| !fx.ids.contains(&n.id));
+        self.refit();
+    }
+
     /// What's clickable right now.
     fn hits(&self) -> Vec<Hit> {
         let mut v = vec![Hit::Prev, Hit::Next, Hit::Notifications, Hit::Settings];
         let (n, more) = self.cards();
+        let n = if self.fx.is_some() { 0 } else { n };
         if self.notes_allowed && n > 0 {
             v.push(Hit::ClearAll);
             v.extend((0..n).map(Hit::Dismiss));
             v.extend((0..n).map(Hit::Note));
         }
-        if !self.notes_allowed || more > 0 {
+        if (!self.notes_allowed || more > 0) && self.fx.is_none() {
             v.push(Hit::More);
         }
         v.extend((0..42).map(Hit::Day));
@@ -480,6 +605,7 @@ impl Calendar {
     /// Picks up a finished read of your notifications, resizing the panel to fit.
     fn on_notes(&mut self) {
         let Some(result) = crate::notes::take() else { return };
+        self.finish_fx();
         match result {
             Some(list) => {
                 self.notes = list;
@@ -496,7 +622,7 @@ impl Calendar {
     /// After the list changed: new height (the bottom stays put above the dock), then redraw.
     fn refit(&mut self) {
         let nh = self.notes_height();
-        if (nh - self.nh).abs() > 0.5 {
+        if (nh - self.nh).abs() > 0.01 {
             self.nh = nh;
             self.hover = None;
             if self.open {
@@ -564,22 +690,42 @@ impl Calendar {
                 // Notifications, newest first.
                 text("Notifications", nrow(SIDE, 8.0, W - SIDE - 80.0, 30.0), 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?, ui)?;
                 let (n, more) = self.cards();
+                // While cards leave: how far the rest have closed up (0..1), and how many stay.
+                let fading = self.fx.is_some();
+                let (q, left) = match &self.fx {
+                    Some(fx) => {
+                        let (t, out_end) = self.fx_times(fx);
+                        (ease_in_out((t - out_end) / CLOSE_MS), self.notes.iter().filter(|n| !fx.ids.contains(&n.id)).count())
+                    }
+                    None => (1.0, self.notes.len()),
+                };
                 if !self.notes_allowed {
                     clipped("Turned off for apps in Windows: click to allow", self.button(Hit::More), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?)?;
                 } else if n == 0 {
                     text("No new notifications", nrow(SIDE, NOTE_HEAD, W - SIDE, EMPTY_H), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?, ui)?;
                 } else {
-                    text("Clear all", self.button(Hit::ClearAll), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.8)?.cast()?, ui)?;
-                    for (i, note) in self.notes.iter().take(n).enumerate() {
-                        let r = self.button(Hit::Note(i));
-                        let hot = matches!(self.hover, Some(Hit::Note(k)) | Some(Hit::Dismiss(k)) if k == i);
+                    // When the last ones go, "Clear all" fades out and "No new notifications" in.
+                    let emptying = fading && left == 0;
+                    text("Clear all", self.button(Hit::ClearAll), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.8 * if emptying { 1.0 - q } else { 1.0 })?.cast()?, ui)?;
+                    if emptying && q > 0.0 {
+                        text("No new notifications", nrow(SIDE, NOTE_HEAD, W - SIDE, EMPTY_H), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6 * q)?.cast()?, ui)?;
+                    }
+                    // Cards stay inside the notifications part as they move.
+                    ctx.PushAxisAlignedClip(&nrow(0.0, NOTE_HEAD - 4.0, W, (self.nh - NOTE_HEAD + 2.0).max(0.0)), D2D1_ANTIALIAS_MODE_ALIASED);
+                    for (i, r, fade) in self.card_layout() {
+                        let Some(note) = self.notes.get(i) else { continue };
+                        if fade <= 0.001 {
+                            continue;
+                        }
+                        let b = |a: f32| brush(a * fade);
+                        let hot = !fading && matches!(self.hover, Some(Hit::Note(k)) | Some(Hit::Dismiss(k)) if k == i);
                         let card = D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0 * s, radiusY: 6.0 * s };
-                        ctx.FillRoundedRectangle(&card, &brush(if hot { if dark { 0.11 } else { 0.08 } } else if dark { 0.06 } else { 0.04 })?);
+                        ctx.FillRoundedRectangle(&card, &b(if hot { if dark { 0.11 } else { 0.08 } } else if dark { 0.06 } else { 0.04 })?);
                         let (l, rr, t) = (r.left + 10.0 * s, r.right - 10.0 * s, r.top);
                         let line_at = |dy: f32, h: f32, right: f32| D2D_RECT_F { left: l, top: t + dy * s, right, bottom: t + (dy + h) * s };
                         // App and time (the time makes room for × on hover).
                         let app = if note.app.is_empty() { "Notification" } else { note.app.as_str() };
-                        clipped(app, line_at(6.0, 18.0, rr - 70.0 * s), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.65)?.cast()?)?;
+                        clipped(app, line_at(6.0, 18.0, rr - 70.0 * s), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &b(0.65)?.cast()?)?;
                         if hot {
                             let x = self.button(Hit::Dismiss(i));
                             if self.hover == Some(Hit::Dismiss(i)) {
@@ -587,17 +733,38 @@ impl Calendar {
                             }
                             text("\u{E711}", x, 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.85)?.cast()?, icons)?;
                         } else {
-                            clipped(&note.when, line_at(6.0, 18.0, rr), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, &brush(0.55)?.cast()?)?;
+                            clipped(&note.when, line_at(6.0, 18.0, rr), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, &b(0.55)?.cast()?)?;
                         }
-                        clipped(&note.title, line_at(24.0, 20.0, rr), 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?)?;
+                        clipped(&note.title, line_at(24.0, 20.0, rr), 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &b(0.95)?.cast()?)?;
                         if !note.body.is_empty() {
-                            clipped(&note.body, line_at(43.0, 18.0, rr), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.75)?.cast()?)?;
+                            clipped(&note.body, line_at(43.0, 18.0, rr), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &b(0.75)?.cast()?)?;
                         }
                     }
                     if more > 0 {
-                        let label = if more == 1 { "1 more in the notification centre".to_string() } else { format!("{more} more in the notification centre") };
-                        text(&label, self.button(Hit::More), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.7)?.cast()?, ui)?;
+                        // "N more" moves up with the cards, and fades out if none are left over.
+                        let mut r = self.button(Hit::More);
+                        let mut label_n = more;
+                        let mut a = 1.0;
+                        if fading {
+                            let after = left.saturating_sub(MAX_CARDS);
+                            let shown = left.min(MAX_CARDS) as f32;
+                            let to_top = (NOTE_HEAD + shown * (CARD_H + CARD_GAP) - CARD_GAP + 2.0) * s;
+                            let dy = lerp(r.top, to_top, q) - r.top;
+                            r.top += dy;
+                            r.bottom += dy;
+                            if q > 0.5 {
+                                label_n = after;
+                            }
+                            if after == 0 {
+                                a = 1.0 - q;
+                            }
+                        }
+                        if label_n > 0 && a > 0.001 {
+                            let label = if label_n == 1 { "1 more in the notification centre".to_string() } else { format!("{label_n} more in the notification centre") };
+                            text(&label, r, 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.7 * a)?.cast()?, ui)?;
+                        }
                     }
+                    ctx.PopAxisAlignedClip();
                 }
                 ctx.FillRectangle(&nrow(0.0, self.nh - 1.0, W, 1.0 / s), &brush(if dark { 0.09 } else { 0.08 })?);
                 // Today's date, in full.
@@ -688,14 +855,15 @@ impl Calendar {
             Hit::Notifications => return Some("ms-actioncenter:"),
             Hit::Settings => return Some("ms-settings:dateandtime"),
             Hit::ClearAll => {
-                crate::notes::clear_all();
-                self.notes.clear();
-                self.refit();
+                let ids: Vec<u32> = self.notes.iter().map(|n| n.id).collect();
+                crate::notes::clear_all(&ids);
+                self.leave(ids);
             }
             Hit::Dismiss(i) => {
                 if i < self.notes.len() {
-                    crate::notes::dismiss(self.notes.remove(i).id);
-                    self.refit();
+                    let id = self.notes[i].id;
+                    crate::notes::dismiss(id);
+                    self.leave(vec![id]);
                 }
             }
             Hit::Note(i) => {
@@ -749,6 +917,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
                 with(|c| c.step_month(if delta > 0 { -1 } else { 1 }));
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_FX => {
+                with(|c| c.tick());
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_HIDE => {
