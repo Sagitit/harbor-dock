@@ -75,6 +75,9 @@ struct Lamp {
     pending: Option<HWND>,
     /// A minimize that's covered by its plain picture, waiting for its strips.
     queued: Option<(Rc<snapshot::Snap>, RECT, RECT, CompositionDrawingSurface)>,
+    /// The drop shadow drawn under the effect: switched off once the real window (with its
+    /// own) is back under it, so the two never stack.
+    shade: RefCell<Option<SpriteVisual>>,
 }
 
 thread_local! {
@@ -286,6 +289,13 @@ pub fn on_timer(hwnd: HWND, id: usize) {
         let pending = LAMP.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.as_mut().and_then(|lamp| lamp.pending.take())));
         let restored = pending.is_some();
         if let Some(w) = pending {
+            // The window draws its own shadow again: put the effect's away at once.
+            LAMP.with(|l| {
+                if let Some(s) = l.try_borrow().ok().and_then(|l| l.as_ref().and_then(|lamp| lamp.shade.borrow().clone())) {
+                    let _ = s.StopAnimation(&HSTRING::from("Opacity"));
+                    let _ = s.SetOpacity(0.0);
+                }
+            });
             restore_now(w);
             // The real window is in place under the effect's last frame: fade that out over it,
             // so the hand-over is a soft cross-fade, not a jump.
@@ -346,14 +356,101 @@ impl Lamp {
             let off = BOOL(1);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
             let gfx = Gfx::new(engine, hwnd).ok()?;
-            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None })
+            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None) })
         }
+    }
+
+    /// A window with Windows 11's frame (rounded corners and a drop shadow): not one that
+    /// fills its display's work area (maximized), which has neither.
+    fn framed(win: RECT) -> bool {
+        unsafe {
+            let mon = MonitorFromRect(&win, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+                return true;
+            }
+            let wa = mi.rcWork;
+            !(win.left <= wa.left && win.top <= wa.top && win.right >= wa.right && win.bottom >= wa.bottom)
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0
+    }
+
+    /// The window's drop shadow, like the one Windows gives it (the picture alone has none, so
+    /// the shadow would pop in or vanish when the window itself takes over). A shape of its
+    /// own that draws nothing but its shadow.
+    fn shadow(&self, win: RECT, x: f32, y: f32, w: f32, h: f32) -> Result<Option<SpriteVisual>> {
+        *self.shade.borrow_mut() = None;
+        if !Self::framed(win) {
+            return Ok(None);
+        }
+        let c = &self.gfx.compositor;
+        let s = self.scale();
+        let sprite = c.CreateSpriteVisual()?;
+        sprite.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 0, R: 0, G: 0, B: 0 })?)?;
+        sprite.SetOffset(v3(x, y, 0.0))?;
+        sprite.SetSize(v2(w, h))?;
+        let shadow = c.CreateDropShadow()?;
+        shadow.SetMask(&self.gfx.rounded_brush((8.0 * s).round(), None)?)?;
+        shadow.SetBlurRadius(64.0 * s)?;
+        shadow.SetOffset(v3(0.0, 16.0 * s, 0.0))?;
+        shadow.SetColor(windows::UI::Color { A: 255, R: 0, G: 0, B: 0 })?;
+        shadow.SetOpacity(0.4)?;
+        sprite.SetShadow(&shadow)?;
+        *self.shade.borrow_mut() = Some(sprite.clone());
+        Ok(Some(sprite))
+    }
+
+    /// The window's picture for the graphics card, with Windows 11's rounded corners cut into
+    /// it (smooth-edged) when the window has them: every part of the effect, the still cover,
+    /// the bending strips and the last sharp frame, then has the same corners.
+    fn picture(&self, snap: &snapshot::Snap, win: RECT) -> Result<CompositionDrawingSurface> {
+        if !Self::framed(win) {
+            return self.gfx.image_surface(&snap.pixels, snap.w, snap.h);
+        }
+        let (w, h) = (snap.w as usize, snap.h as usize);
+        let r = (8.0 * self.scale()).round().min(w.min(h) as f32 / 2.0);
+        let n = r.ceil() as usize;
+        let mut px = snap.pixels.clone();
+        for dy in 0..n.min(h) {
+            for dx in 0..n.min(w) {
+                // How far this pixel's middle is inside the corner's circle.
+                let (fx, fy) = (r - (dx as f32 + 0.5), r - (dy as f32 + 0.5));
+                if fx <= 0.0 || fy <= 0.0 {
+                    continue;
+                }
+                let keep = (r - (fx * fx + fy * fy).sqrt() + 0.5).clamp(0.0, 1.0);
+                if keep >= 1.0 {
+                    continue;
+                }
+                for (x, y) in [(dx, dy), (w - 1 - dx, dy), (dx, h - 1 - dy), (w - 1 - dx, h - 1 - dy)] {
+                    let i = (y * w + x) * 4;
+                    for ch in &mut px[i..i + 4] {
+                        *ch = (*ch as f32 * keep).round() as u8;
+                    }
+                }
+            }
+        }
+        self.gfx.image_surface(&px, snap.w, snap.h)
+    }
+
+    /// The window's picture at the window's place.
+    fn framed_picture(&self, picture: &CompositionDrawingSurface, x: f32, y: f32, w: f32, h: f32) -> Result<SpriteVisual> {
+        let c = &self.gfx.compositor;
+        let brush = c.CreateSurfaceBrushWithSurface(picture)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        let sprite = c.CreateSpriteVisual()?;
+        sprite.SetBrush(&brush)?;
+        sprite.SetOffset(v3(x, y, 0.0))?;
+        sprite.SetSize(v2(w, h))?;
+        Ok(sprite)
     }
 
     /// Shows the window's picture, still, exactly where the window was (the first frame of a
     /// minimize, up before the window itself disappears). Returns the picture for the strips.
     fn cover(&self, snap: &snapshot::Snap, win: RECT, icon: RECT) -> Result<CompositionDrawingSurface> {
-        let c = &self.gfx.compositor;
         let (bx, by, bw, bh) = bounds(win, icon);
         let kids = self.gfx.root.Children()?;
         kids.RemoveAll()?;
@@ -364,14 +461,12 @@ impl Lamp {
             let _ = KillTimer(self.hwnd, TIMER_DONE);
             let _ = KillTimer(self.hwnd, TIMER_HIDE);
         }
-        let picture = self.gfx.image_surface(&snap.pixels, snap.w, snap.h)?;
-        let brush = c.CreateSurfaceBrushWithSurface(&picture)?;
-        brush.SetStretch(CompositionStretch::Fill)?;
-        let sprite = c.CreateSpriteVisual()?;
-        sprite.SetBrush(&brush)?;
-        sprite.SetOffset(v3((win.left - bx) as f32, (win.top - by) as f32, 0.0))?;
-        sprite.SetSize(v2((win.right - win.left) as f32, (win.bottom - win.top) as f32))?;
-        kids.InsertAtTop(&sprite)?;
+        let picture = self.picture(snap, win)?;
+        let (x, y, w, h) = ((win.left - bx) as f32, (win.top - by) as f32, (win.right - win.left) as f32, (win.bottom - win.top) as f32);
+        if let Some(shadow) = self.shadow(win, x, y, w, h)? {
+            kids.InsertAtTop(&shadow)?;
+        }
+        kids.InsertAtTop(&self.framed_picture(&picture, x, y, w, h)?)?;
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
@@ -390,6 +485,24 @@ impl Lamp {
 
         let kids = self.gfx.root.Children()?;
         kids.RemoveAll()?;
+        // The window's shadow: it fades as the window starts to bend into the icon, and back
+        // in as the window settles into place.
+        if let Some(shadow) = self.shadow(win, wx, wy, ww, wh)? {
+            let fade = c.CreateScalarKeyFrameAnimation()?;
+            if minimizing {
+                fade.InsertKeyFrame(0.0, 1.0)?;
+                fade.InsertKeyFrame(0.22, 0.0)?;
+                fade.InsertKeyFrame(1.0, 0.0)?;
+            } else {
+                shadow.SetOpacity(0.0)?;
+                fade.InsertKeyFrame(0.0, 0.0)?;
+                fade.InsertKeyFrame(0.78, 0.0)?;
+                fade.InsertKeyFrame(1.0, 1.0)?;
+            }
+            fade.SetDuration(ms(DURATION_MS))?;
+            shadow.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
+            kids.InsertAtTop(&shadow)?;
+        }
 
         let n = ((wh / STRIP_PX) as usize).clamp(24, MAX_STRIPS).min(snap.h as usize).max(1);
         let (hs, he) = (wh / n as f32, ih / n as f32);
@@ -399,7 +512,7 @@ impl Lamp {
         // The picture goes to the graphics card once; each strip shows its own rows of it.
         let picture = match picture {
             Some(p) => p,
-            None => self.gfx.image_surface(&snap.pixels, snap.w, snap.h)?,
+            None => self.picture(snap, win)?,
         };
         for i in 0..n {
             // This strip's rows of the snapshot: the shared picture, shifted up so they show.
@@ -457,12 +570,7 @@ impl Lamp {
             // move), which leaves the opened-out window slightly soft. On the very last frame a
             // single picture, exactly over the window and pixel for pixel, takes their place,
             // so the hand-over to the window itself is sharp to sharp.
-            let brush = c.CreateSurfaceBrushWithSurface(&picture)?;
-            brush.SetStretch(CompositionStretch::Fill)?;
-            let sharp = c.CreateSpriteVisual()?;
-            sharp.SetBrush(&brush)?;
-            sharp.SetOffset(v3(wx, wy, 0.0))?;
-            sharp.SetSize(v2(ww, wh))?;
+            let sharp = self.framed_picture(&picture, wx, wy, ww, wh)?;
             sharp.SetOpacity(0.0)?;
             let show = c.CreateScalarKeyFrameAnimation()?;
             show.InsertKeyFrame(0.0, 0.0)?;
@@ -497,9 +605,11 @@ impl Lamp {
 
 /// Where the effect window goes: over both the window and its icon.
 fn bounds(win: RECT, icon: RECT) -> (i32, i32, i32, i32) {
-    let bx = win.left.min(icon.left) - 4;
-    let by = win.top.min(icon.top) - 4;
-    (bx, by, win.right.max(icon.right) + 4 - bx, win.bottom.max(icon.bottom) + 4 - by)
+    // With room around the window for its shadow.
+    let m = 72;
+    let bx = win.left.min(icon.left) - m;
+    let by = win.top.min(icon.top) - m;
+    (bx, by, win.right.max(icon.right) + m - bx, win.bottom.max(icon.bottom) + m - by)
 }
 
 /// Where a minimized window will reappear.

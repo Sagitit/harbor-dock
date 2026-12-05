@@ -244,6 +244,21 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
                         lit += 1;
                     }
                 }
+                // Windows hands over the window's 1-pixel border drawn dark (on screen it's faint):
+                // take the pixels just inside it instead, so the picture has no black outline.
+                if !from_screen && tw > 4 && th > 4 {
+                    let (wu, hu) = (tw as usize, th as usize);
+                    for y in 0..hu {
+                        for (dst, src) in [(0usize, 1usize), (wu - 1, wu - 2)] {
+                            let (d, s) = ((y * wu + dst) * 4, (y * wu + src) * 4);
+                            pixels.copy_within(s..s + 4, d);
+                        }
+                    }
+                    for (dst, src) in [(0usize, 1usize), (hu - 1, hu - 2)] {
+                        let (d, s) = (dst * wu * 4, src * wu * 4);
+                        pixels.copy_within(s..s + wu * 4, d);
+                    }
+                }
                 if lit > pixels.len() / 4 / 4 {
                     result = Some(Snap { pixels, w: tw as u32, h: th as u32, taken: std::time::Instant::now(), inset });
                 }
