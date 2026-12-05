@@ -924,19 +924,21 @@ impl Dock {
     /// At rest only the dock background takes mouse clicks; everything around it is click-through.
     /// With auto-hide, the gap below the dock is included; when hidden, only a thin strip
     /// along the bottom edge remains, to catch the mouse.
+    /// The region is a plain rectangle: Windows cuts a window's region with hard, stepped edges,
+    /// so a rounded one would chop the glass's smooth corners. (Only the few clear pixels in each
+    /// corner take clicks they otherwise wouldn't.)
     fn set_rest_region(&self) {
         let m = self.metrics();
         let l = &self.rest;
         let bottom = (m.win_h + self.margin_px()) as i32;
-        let r = (self.cfg.corner_radius * m.s * 2.0) as i32;
         unsafe {
             let rgn = if self.tucked {
                 let strip = (3.0 * m.s).round().max(2.0) as i32 + self.margin_px() as i32;
                 CreateRectRgn(l.left.round() as i32, bottom - strip, l.outer_right.round() as i32, bottom)
             } else if self.cfg.auto_hide {
-                CreateRoundRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.outer_right.round() as i32 + 1, bottom + r, r, r)
+                CreateRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.outer_right.round() as i32 + 1, bottom)
             } else {
-                CreateRoundRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.outer_right.round() as i32 + 1, m.win_h as i32 + 1, r, r)
+                CreateRectRgn(l.left.round() as i32, (m.win_h - m.plate_h) as i32, l.outer_right.round() as i32 + 1, m.win_h as i32)
             };
             SetWindowRgn(self.hwnd, rgn, true);
         }
