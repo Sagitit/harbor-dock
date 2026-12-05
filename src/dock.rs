@@ -2084,7 +2084,8 @@ impl Dock {
             if let Ok(backdrop) = c.CreateHostBackdropBrush() {
                 let blur = c.CreateSpriteVisual()?;
                 // The blur goes through an alpha-mask effect (Windows' mask brush won't take it).
-                match crate::effects::masked(&c, &backdrop.cast()?, &mask) {
+                let made = if look.liquid { crate::effects::vivid_masked(&c, &backdrop.cast()?, &mask, 1.7) } else { crate::effects::masked(&c, &backdrop.cast()?, &mask) };
+                match made {
                     Ok(b) => blur.SetBrush(&b)?,
                     Err(_) => {
                         // Fallback: a plain rounded clip.
@@ -2124,37 +2125,34 @@ impl Dock {
         Ok(plate)
     }
 
-    /// Liquid glass's light: a soft shine across the top of the glass, and a bright rim that
-    /// catches the light along the top edge and fades down the sides.
-    fn liquid_shine(&self, plate: &ContainerVisual, mask: &CompositionBrush, r: f32, s: f32) -> Result<()> {
+    /// Liquid glass's light, like light bending through a thick slab of glass: the edge catches
+    /// it brightly at the top-left and bottom-right corners and dimly elsewhere, with a soft lit
+    /// band just inside the rim.
+    fn liquid_shine(&self, plate: &ContainerVisual, _mask: &CompositionBrush, r: f32, s: f32) -> Result<()> {
         let c = &self.gfx.compositor;
-        let gradient = |stops: &[(f32, u8)]| -> Result<CompositionLinearGradientBrush> {
+        // How much light each part of the edge gets: corner to corner, across the glass.
+        let light = |peak: f32| -> Result<CompositionLinearGradientBrush> {
             let g = c.CreateLinearGradientBrush()?;
             g.SetStartPoint(v2(0.0, 0.0))?;
-            g.SetEndPoint(v2(0.0, 1.0))?;
-            for &(at, a) in stops {
+            g.SetEndPoint(v2(1.0, 1.0))?;
+            for (at, a) in [(0.0, 1.0), (0.18, 0.35), (0.5, 0.12), (0.82, 0.3), (1.0, 0.8)] {
+                let a = (a * peak).round() as u8;
                 g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, windows::UI::Color { A: a, R: 255, G: 255, B: 255 })?)?;
             }
             Ok(g)
         };
-        // The shine, cut to the glass's rounded shape.
-        let shine = c.CreateSpriteVisual()?;
-        let shine_brush = c.CreateMaskBrush()?;
-        shine_brush.SetSource(&gradient(&[(0.0, 46), (0.45, 10), (1.0, 0)])?)?;
-        shine_brush.SetMask(mask)?;
-        shine.SetBrush(&shine_brush)?;
-        shine.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-        plate.Children()?.InsertAtTop(&shine)?;
-        // The rim: a bright outline, faded by a top-to-bottom gradient (a little light at the
-        // bottom too, as if it came through the glass).
-        let thick = (1.2 * s).max(1.0);
-        let rim = c.CreateSpriteVisual()?;
-        let rim_brush = c.CreateMaskBrush()?;
-        rim_brush.SetSource(&self.gfx.rounded_brush(r, Some((thick, windows::UI::Color { A: 255, R: 255, G: 255, B: 255 })))?)?;
-        rim_brush.SetMask(&gradient(&[(0.0, 190), (0.5, 40), (1.0, 90)])?)?;
-        rim.SetBrush(&rim_brush)?;
-        rim.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-        plate.Children()?.InsertAtTop(&rim)?;
+        let white = windows::UI::Color { A: 255, R: 255, G: 255, B: 255 };
+        // The soft band inside the edge (wide and faint, then narrower and brighter), then the
+        // crisp rim on top.
+        for (thick, peak) in [(7.0 * s, 26.0), (3.5 * s, 40.0), ((1.2 * s).max(1.0), 255.0)] {
+            let layer = c.CreateSpriteVisual()?;
+            let brush = c.CreateMaskBrush()?;
+            brush.SetSource(&self.gfx.rounded_brush(r, Some((thick, white)))?)?;
+            brush.SetMask(&light(peak)?)?;
+            layer.SetBrush(&brush)?;
+            layer.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+            plate.Children()?.InsertAtTop(&layer)?;
+        }
         Ok(())
     }
 

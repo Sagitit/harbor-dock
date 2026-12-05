@@ -238,7 +238,7 @@ impl Config {
         let border = parse_color(&self.border_color, (255, 255, 255, 46));
         let (tint, liquid) = match self.background_color.trim().to_lowercase().as_str() {
             "system" => (if crate::tiles::dark_mode() { DARK_GLASS } else { LIGHT_GLASS }, false),
-            "liquid" => ((24, 24, 28, 40), true),
+            "liquid" => ((16, 16, 20, 30), true),
             c => (parse_color(c, DARK_GLASS), false),
         };
         let (r, g, b, a) = tint;

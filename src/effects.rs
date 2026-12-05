@@ -64,3 +64,63 @@ pub fn masked(c: &Compositor, picture: &CompositionBrush, mask: &CompositionBrus
     brush.SetSourceParameter(&HSTRING::from("mask"), mask)?;
     Ok(brush)
 }
+
+/// Direct2D's saturation effect (CLSID_D2D1Saturation): property 0 is the saturation.
+const SATURATION: GUID = GUID::from_u128(0x5cb2d9cf_327d_459f_a0ce_40c0b2086bf7);
+
+/// One Direct2D effect with one source and float properties (by index).
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct Simple {
+    name: Mutex<HSTRING>,
+    id: GUID,
+    source: IGraphicsEffectSource,
+    props: Vec<f32>,
+}
+
+impl IGraphicsEffect_Impl for Simple_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(self.name.lock().map(|n| n.clone()).unwrap_or_default())
+    }
+    fn SetName(&self, name: &HSTRING) -> Result<()> {
+        if let Ok(mut n) = self.name.lock() {
+            *n = name.clone();
+        }
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectSource_Impl for Simple_Impl {}
+
+impl IGraphicsEffectD2D1Interop_Impl for Simple_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(self.id)
+    }
+    fn GetNamedPropertyMapping(&self, _name: &PCWSTR, _index: *mut u32, _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING) -> Result<()> {
+        Err(E_INVALIDARG.into())
+    }
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(self.props.len() as u32)
+    }
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        let v = *self.props.get(index as usize).ok_or_else(|| Error::from(E_INVALIDARG))?;
+        windows::Foundation::PropertyValue::CreateSingle(v)?.cast()
+    }
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 { Ok(self.source.clone()) } else { Err(E_INVALIDARG.into()) }
+    }
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
+
+/// Like `masked`, but the picture's colours are made more vivid first (`saturation` 1 = as is):
+/// liquid glass lets what's behind it glow through.
+pub fn vivid_masked(c: &Compositor, picture: &CompositionBrush, mask: &CompositionBrush, saturation: f32) -> Result<CompositionEffectBrush> {
+    let source = |name: &str| -> Result<IGraphicsEffectSource> { CompositionEffectSourceParameter::Create(&HSTRING::from(name))?.cast() };
+    let vivid: IGraphicsEffect = Simple { name: Mutex::new(HSTRING::from("vivid")), id: SATURATION, source: source("picture")?, props: vec![saturation] }.into();
+    let effect: IGraphicsEffect = AlphaMask { name: Mutex::new(HSTRING::from("mask")), sources: [vivid.cast()?, source("mask")?] }.into();
+    let brush = c.CreateEffectFactory(&effect)?.CreateBrush()?;
+    brush.SetSourceParameter(&HSTRING::from("picture"), picture)?;
+    brush.SetSourceParameter(&HSTRING::from("mask"), mask)?;
+    Ok(brush)
+}
