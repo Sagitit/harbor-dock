@@ -27,9 +27,9 @@ engine (the same GPU animation layer WinUI is built on).
   (when the monitor allows it) and volume sliders, and the battery. Scroll on the icons to change the volume;
   right-click them for settings. The time and date open the
   dock's own calendar, which rises out of the dock with your notifications on top: click one to
-  open its app, the x that appears on hover to dismiss it (it slides away), or Clear all. A small
-  dot next to the time means you have notifications (arrows, the mouse wheel
-  or arrow keys change the month; its bell button opens Windows' notification centre). Right-click the time for date/time
+  open its app, the x that appears on hover to dismiss it (it slides away), or Clear all (arrows, the mouse wheel
+  or arrow keys change the month; its bell button opens Windows' notification centre). A small
+  dot after the time means you have notifications. Right-click the time for date/time
   settings, Task Manager, Show desktop. Panels close when you click their icon again or click
   elsewhere.
   Turn off with "Show clock and tray" in the right-click menu.
