@@ -538,8 +538,8 @@ impl Gfx {
 }
 
 /// Width of one network/sound/battery glyph slot, and the system zone's padding, in DIPs.
-const SYS_SLOT: f32 = 32.0;
-const SYS_PAD: f32 = 0.0;
+const SYS_SLOT: f32 = 22.0;
+const SYS_PAD: f32 = 10.0;
 
 impl Gfx {
     /// Where each zone of the status area goes: its width and each zone's [left, right].
@@ -554,8 +554,8 @@ impl Gfx {
             zones.push([x, x + 32.0 * s]);
             x += 32.0 * s;
         }
-        // Every gap between neighbouring icons and the clock is about the same (~14 px at 100%):
-        // tray icons are 18 wide in 32-wide zones, glyphs are ~13 wide in 32-wide slots.
+        // Network, sound and battery sit close together as one group (~15-wide glyphs in 22-wide
+        // slots), with roomy padding so the group stands apart from the tray icons and the clock.
         let sys_w = SYS_SLOT * s * look.glyphs.len() as f32 + 2.0 * SYS_PAD * s;
         zones.push([x, x + sys_w]);
         x += sys_w;
