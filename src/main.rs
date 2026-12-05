@@ -28,6 +28,7 @@ mod ghost;
 mod overflow;
 mod quick;
 mod settings;
+mod setup;
 mod status;
 mod tray;
 mod traymenu;
@@ -53,6 +54,8 @@ use windows::core::*;
 const WM_APP_CONFIG_CHANGED: u32 = WM_APP + 1;
 /// Another copy was started with --settings: open the settings window.
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 20;
+/// Open the setup screen (first run, Settings' "Run setup again", or --setup from another copy).
+const WM_APP_OPEN_SETUP: u32 = WM_APP + 21;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// "Restart Harbor Dock" was picked: on the way out, start a fresh copy.
@@ -101,6 +104,13 @@ fn for_each_dock(mut f: impl FnMut(&mut Dock)) {
 
 fn controller() -> HWND {
     HWND(CONTROLLER_HWND.load(Ordering::Relaxed) as *mut _)
+}
+
+/// Opens the setup screen once the current message is handled (from Settings).
+pub fn open_setup() {
+    unsafe {
+        let _ = PostMessageW(controller(), WM_APP_OPEN_SETUP, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn lparam_point(lp: LPARAM) -> (f32, f32) {
@@ -248,6 +258,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     sync_docks();
                     taskbar::apply(cfg.hide_taskbar);
                     settings::config_changed();
+                    setup::config_changed();
                 }
                 TIMER_TASKBAR => taskbar::rehide(),
                 TIMER_SNAP => unsafe {
@@ -299,6 +310,12 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_APP_OPEN_SETTINGS => {
             if let Some(engine) = ENGINE.with(|e| e.borrow().clone()) {
                 settings::open(&engine);
+            }
+            LRESULT(0)
+        }
+        WM_APP_OPEN_SETUP => {
+            if let Some(engine) = ENGINE.with(|e| e.borrow().clone()) {
+                setup::open(&engine);
             }
             LRESULT(0)
         }
@@ -499,12 +516,19 @@ fn main() {
         // One copy of the app at a time.
         let _mutex = CreateMutexW(None, true, w!("HarborDock.SingleInstance"));
         let want_settings = std::env::args().any(|a| a.eq_ignore_ascii_case("--settings"));
+        let want_setup = std::env::args().any(|a| a.eq_ignore_ascii_case("--setup"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Already running: "HarborDock.exe --settings" opens that copy's settings window.
             if want_settings {
                 if let Ok(ctl) = FindWindowW(w!("HarborDockController"), None) {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
                     let _ = PostMessageW(ctl, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                }
+            }
+            if want_setup {
+                if let Ok(ctl) = FindWindowW(w!("HarborDockController"), None) {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = PostMessageW(ctl, WM_APP_OPEN_SETUP, WPARAM(0), LPARAM(0));
                 }
             }
             return;
@@ -582,6 +606,10 @@ fn main() {
         sync_docks();
         if want_settings {
             let _ = PostMessageW(ctl, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+        }
+        // The first time Harbor Dock starts: a short guide to set it up.
+        if want_setup || !setup::done() {
+            let _ = PostMessageW(ctl, WM_APP_OPEN_SETUP, WPARAM(0), LPARAM(0));
         }
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;

@@ -42,7 +42,7 @@ const PAGES: [(&str, &str); 6] = [
 ];
 
 /// Dock background presets: id, name, colour, blur.
-const BACKGROUNDS: [(&str, &str, &str, bool); 6] = [
+pub(crate) const BACKGROUNDS: [(&str, &str, &str, bool); 6] = [
     ("system", "Follow device (dark or light glass)", "system", true),
     ("liquid", "Liquid glass (hidden from screenshots)", "liquid", true),
     ("dark", "Dark glass", "#1C1C1E66", true),
@@ -112,32 +112,32 @@ struct Fonts {
 }
 
 /// WinUI 3's theme colours.
-struct Pal {
-    text: D2D1_COLOR_F,
-    text2: D2D1_COLOR_F,
-    card: D2D1_COLOR_F,
-    card_stroke: D2D1_COLOR_F,
-    layer: D2D1_COLOR_F,
-    layer_stroke: D2D1_COLOR_F,
-    subtle: D2D1_COLOR_F,
-    subtle_press: D2D1_COLOR_F,
-    ctl: D2D1_COLOR_F,
-    ctl_hover: D2D1_COLOR_F,
-    ctl_press: D2D1_COLOR_F,
-    ctl_stroke: D2D1_COLOR_F,
-    strong: D2D1_COLOR_F,
-    knob_off: D2D1_COLOR_F,
-    knob_on: D2D1_COLOR_F,
-    thumb: D2D1_COLOR_F,
-    thumb_stroke: D2D1_COLOR_F,
-    accent: D2D1_COLOR_F,
+pub(crate) struct Pal {
+    pub(crate) text: D2D1_COLOR_F,
+    pub(crate) text2: D2D1_COLOR_F,
+    pub(crate) card: D2D1_COLOR_F,
+    pub(crate) card_stroke: D2D1_COLOR_F,
+    pub(crate) layer: D2D1_COLOR_F,
+    pub(crate) layer_stroke: D2D1_COLOR_F,
+    pub(crate) subtle: D2D1_COLOR_F,
+    pub(crate) subtle_press: D2D1_COLOR_F,
+    pub(crate) ctl: D2D1_COLOR_F,
+    pub(crate) ctl_hover: D2D1_COLOR_F,
+    pub(crate) ctl_press: D2D1_COLOR_F,
+    pub(crate) ctl_stroke: D2D1_COLOR_F,
+    pub(crate) strong: D2D1_COLOR_F,
+    pub(crate) knob_off: D2D1_COLOR_F,
+    pub(crate) knob_on: D2D1_COLOR_F,
+    pub(crate) thumb: D2D1_COLOR_F,
+    pub(crate) thumb_stroke: D2D1_COLOR_F,
+    pub(crate) accent: D2D1_COLOR_F,
 }
 
-fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+pub(crate) fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
-fn palette(dark: bool, accent: D2D1_COLOR_F) -> Pal {
+pub(crate) fn palette(dark: bool, accent: D2D1_COLOR_F) -> Pal {
     if dark {
         Pal {
             text: rgba(1.0, 1.0, 1.0, 1.0),
@@ -195,11 +195,11 @@ pub fn theme() -> (bool, D2D1_COLOR_F) {
     (dark, accent)
 }
 
-fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
+pub(crate) fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }
 }
 
-fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+pub(crate) fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
@@ -207,7 +207,7 @@ fn shifted(r: &D2D_RECT_F, dy: f32) -> D2D_RECT_F {
     rect(r.left, r.top + dy, r.right, r.bottom + dy)
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
@@ -395,7 +395,7 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
     }
 }
 
-fn apply_window_theme(hwnd: HWND, dark: bool) {
+pub(crate) fn apply_window_theme(hwnd: HWND, dark: bool) {
     let v = BOOL(dark as i32);
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4);
@@ -687,6 +687,7 @@ impl Settings {
                 Section {
                     header: Some("More"),
                     rows: vec![
+                        row("setup", "{E8FC}", "Run setup again", "The short guide from the first start: look, taskbar and extras", Button("Open")),
                         row("open_file", "\u{E8E5}", "Settings file", "Every option, including your pinned apps, is in config.json", Button("Open")),
                         row("guide", "\u{E897}", "Customization guide", "What each setting in the file does", Button("Open")),
                         row("quit", "\u{E7E8}", "Quit Harbor Dock", "The Windows taskbar comes back", Button("Quit")),
@@ -1174,6 +1175,7 @@ fn run(hwnd: HWND, action: Action) {
             crate::config::write_help_file();
             crate::apps::launch("notepad.exe", &format!("\"{}\"", crate::config::config_dir().join("HOW-TO-CUSTOMIZE.txt").display()));
         }
+        Action::Button("setup") => crate::open_setup(),
         Action::Button("quit") => unsafe { PostQuitMessage(0) },
         Action::Button(_) => {}
     }
