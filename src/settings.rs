@@ -410,6 +410,7 @@ impl Settings {
             "status_area" => c.status_area,
             "hide_taskbar" => c.hide_taskbar,
             "magic_lamp" => c.magic_lamp,
+            "oled_care" => c.oled_care,
             "bounce_on_launch" => c.bounce_on_launch,
             "only_this_display_apps" => c.only_this_display_apps,
             _ => false,
@@ -428,6 +429,7 @@ impl Settings {
             "status_area" => c.status_area = v,
             "hide_taskbar" => c.hide_taskbar = v,
             "magic_lamp" => c.magic_lamp = v,
+            "oled_care" => c.oled_care = v,
             "bounce_on_launch" => c.bounce_on_launch = v,
             "only_this_display_apps" => c.only_this_display_apps = v,
             "startup" => {
@@ -581,6 +583,16 @@ impl Settings {
                             row("window_previews", "\u{E890}", "Window previews", "Rest the mouse on an open app to see each of its windows", Toggle),
                             row("startup", "\u{E7E8}", "Start with Windows", "Open Harbor Dock when you sign in", Toggle),
                         ],
+                    },
+                    Section {
+                        header: Some("Screen"),
+                        rows: vec![row(
+                            "oled_care",
+                            "\u{E7F4}",
+                            "OLED care",
+                            "The dock drifts a few pixels every couple of minutes and dims when you're away, so it can't burn into an OLED screen",
+                            Toggle,
+                        )],
                     },
                 ]
             }

@@ -26,8 +26,9 @@ engine (the same GPU animation layer WinUI is built on).
   captions (the pencil picks which ones show; right-click one for its settings page), brightness
   (when the monitor allows it) and volume sliders, and the battery. Scroll on the icons to change the volume;
   right-click them for settings. The time and date open the
-  dock's own calendar, which rises out of the dock (arrows, the mouse wheel or arrow keys change
-  the month; its bell button opens Windows' notifications). Right-click the time for date/time
+  dock's own calendar, which rises out of the dock with your notifications on top: click one to
+  open its app, the x that appears on hover to dismiss it, or Clear all (arrows, the mouse wheel
+  or arrow keys change the month; its bell button opens Windows' notification centre). Right-click the time for date/time
   settings, Task Manager, Show desktop. Panels close when you click their icon again or click
   elsewhere.
   Turn off with "Show clock and tray" in the right-click menu.
@@ -44,6 +45,9 @@ engine (the same GPU animation layer WinUI is built on).
 - **Smart hide** (on by default with auto-hide): the dock only hides when a window is in its way,
   such as a maximized app. When nothing covers it, it stays visible. Turn it off in the
   right-click menu ("Only hide when a window is in the way") to always hide.
+- **OLED care** (Settings > Behaviour > Screen, off by default): for OLED screens. The dock drifts
+  a few pixels every couple of minutes and dims after two minutes without the mouse or keyboard,
+  so nothing stays lit in one place.
 - **Icon shape:** every app icon sits on the same rounded-square tile by default, so the dock
   looks tidy. Right-click â†’ **Icon shape** to pick Rounded square, Circle, or Original.
 - **Hide Windows taskbar:** right-click â†’ **Hide Windows taskbar** to hide it while the dock runs.

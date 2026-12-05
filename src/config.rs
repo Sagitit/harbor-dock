@@ -57,6 +57,9 @@ pub struct Config {
     pub window_previews: bool,
     /// Magic-lamp effect: minimizing windows funnel into their dock icon and pour back out on restore.
     pub magic_lamp: bool,
+    /// OLED care: the dock drifts a few pixels now and then and dims while you're away, so its
+    /// still picture doesn't burn into an OLED screen.
+    pub oled_care: bool,
     /// Clock, date, tray icons and network/sound/battery at the dock's right end.
     pub status_area: bool,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
@@ -104,6 +107,7 @@ impl Default for Config {
             hide_taskbar: false,
             window_previews: true,
             magic_lamp: true,
+            oled_care: false,
             status_area: true,
             display: "main".into(),
             only_this_display_apps: false,
@@ -258,6 +262,9 @@ SETTINGS
                      pours into its dock icon, and restoring pours it back out (like Compiz's
                      magic lamp). Off: windows shrink straight into the icon instead.
                      (Also in the right-click menu: "Magic-lamp minimize effect".)
+  oled_care          true/false (default false): for OLED screens. The dock (with the clock and
+                     tray) drifts by a few pixels every couple of minutes, and dims after two
+                     minutes without the mouse or keyboard, so nothing stays lit in one place.
   status_area        true/false (default true): the clock and date, tray icons, and network,
                      sound and battery icons at the right end of the dock. Click the clock for
                      notifications and the calendar, the network/sound/battery icons for Quick

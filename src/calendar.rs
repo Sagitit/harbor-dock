@@ -1,5 +1,6 @@
-//! The dock's own calendar: a glass panel that rises out of the dock above the clock, with the
-//! month, today marked, and buttons for Windows' notifications and date & time settings.
+//! The dock's own calendar: a glass panel that rises out of the dock above the clock, with your
+//! notifications on top, then the month with today marked, and buttons for Windows'
+//! notification centre and date & time settings.
 //!
 //! Windows' own calendar lives inside its notification centre, which slides in from the right
 //! and can't be animated from outside smoothly, so the dock draws this one itself.
@@ -28,6 +29,7 @@ use windows::core::*;
 
 // Layout, in DIPs.
 const W: f32 = 312.0;
+/// The calendar part; the notifications above it add their own height.
 const H: f32 = 426.0;
 const SIDE: f32 = 16.0;
 const CELL: f32 = 40.0;
@@ -37,6 +39,16 @@ const DAYS_Y: f32 = 96.0;
 const GRID_Y: f32 = 124.0;
 const FOOT_Y: f32 = 380.0;
 const RADIUS: f32 = 8.0;
+// The notifications part.
+const NOTE_HEAD: f32 = 44.0;
+const CARD_H: f32 = 66.0;
+const CARD_GAP: f32 = 6.0;
+const MAX_CARDS: usize = 3;
+const MORE_H: f32 = 30.0;
+const EMPTY_H: f32 = 34.0;
+const NOTE_PAD: f32 = 12.0;
+/// Posted to the panel when the notifications have been read.
+const WM_APP_NOTES: u32 = WM_APP + 41;
 
 const RISE_MS: u32 = 300;
 const SINK_MS: u32 = 180;
@@ -50,6 +62,11 @@ enum Hit {
     Notifications,
     Settings,
     Day(usize),
+    ClearAll,
+    Note(usize),
+    Dismiss(usize),
+    /// "N more" (opens Windows' notification centre), or the note that reading is turned off.
+    More,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,6 +97,13 @@ struct Calendar {
     s: f32,
     /// Shown, and not on its way out.
     open: bool,
+    /// Your notifications, newest first (kept from last time while a fresh read runs), and
+    /// whether Windows lets the dock read them.
+    notes: Vec<crate::notes::Note>,
+    notes_allowed: bool,
+    /// Height of the notifications part (DIPs), and where the dock's top is.
+    nh: f32,
+    dock_top: i32,
 }
 
 thread_local! {
@@ -205,7 +229,10 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
         c.hover = None;
         c.zone = zone;
         c.open = true;
+        c.dock_top = dock_top;
+        c.nh = c.notes_height();
         c.layout(dock_top);
+        crate::notes::fetch(c.hwnd, WM_APP_NOTES);
         c.draw();
         unsafe {
             let _ = KillTimer(c.hwnd, TIMER_HIDE);
@@ -300,6 +327,10 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             zone: RECT::default(),
             s: 1.0,
             open: false,
+            notes: Vec::new(),
+            notes_allowed: true,
+            nh: NOTE_HEAD + EMPTY_H + NOTE_PAD,
+            dock_top: 0,
         })
     }
 }
@@ -315,7 +346,7 @@ impl Calendar {
             let probe = WindowFromPoint(POINT { x: (self.zone.left + self.zone.right) / 2, y: (self.zone.top + self.zone.bottom) / 2 });
             self.s = GetDpiForWindow(probe).max(96) as f32 / 96.0;
             let s = self.s;
-            let (w, h) = ((W * s).round() as i32, (H * s).round() as i32);
+            let (w, h) = ((W * s).round() as i32, ((self.nh + H) * s).round() as i32);
             let centre = (self.zone.left + self.zone.right) / 2;
             let x = (centre - w / 2).clamp(screen.left + (8.0 * s) as i32, screen.right - w - (8.0 * s) as i32);
             let y = dock_top - (10.0 * s) as i32 - h;
@@ -356,7 +387,7 @@ impl Calendar {
     /// Rises out of the dock (`true`) or sinks back into it.
     fn animate(&self, up: bool) {
         let c = &self.gfx.compositor;
-        let h = H * self.s;
+        let h = (self.nh + H) * self.s;
         let run = || -> Result<()> {
             let (from, to, ease, dur) = if up { (h, 0.0, &self.ease_out, RISE_MS) } else { (0.0, h, &self.ease_in, SINK_MS) };
             let a = c.CreateVector3KeyFrameAnimation()?;
@@ -374,29 +405,105 @@ impl Calendar {
         let _ = run();
     }
 
+    /// How many notification cards show, and how many more there are.
+    fn cards(&self) -> (usize, usize) {
+        let n = self.notes.len().min(MAX_CARDS);
+        (n, self.notes.len() - n)
+    }
+
+    /// Height of the notifications part, in DIPs.
+    fn notes_height(&self) -> f32 {
+        let (n, more) = self.cards();
+        if !self.notes_allowed || n == 0 {
+            return NOTE_HEAD + EMPTY_H + NOTE_PAD;
+        }
+        NOTE_HEAD + n as f32 * (CARD_H + CARD_GAP) - CARD_GAP + if more > 0 { MORE_H } else { 0.0 } + NOTE_PAD
+    }
+
     fn cell(&self, i: usize) -> D2D_RECT_F {
         let s = self.s;
         let (col, row) = ((i % 7) as f32, (i / 7) as f32);
         let l = (SIDE + col * CELL) * s;
-        let t = (GRID_Y + row * CELL) * s;
+        let t = (self.nh + GRID_Y + row * CELL) * s;
         D2D_RECT_F { left: l, top: t, right: l + CELL * s, bottom: t + CELL * s }
     }
 
     fn button(&self, hit: Hit) -> D2D_RECT_F {
         let s = self.s;
         let r = |l: f32, t: f32, w: f32, h: f32| D2D_RECT_F { left: l * s, top: t * s, right: (l + w) * s, bottom: (t + h) * s };
+        let top = self.nh;
+        let card = |i: usize| (SIDE - 6.0, NOTE_HEAD + i as f32 * (CARD_H + CARD_GAP), W - 2.0 * SIDE + 12.0);
         match hit {
-            Hit::Prev => r(W - SIDE - 72.0, MONTH_Y + 4.0, 32.0, 32.0),
-            Hit::Next => r(W - SIDE - 36.0, MONTH_Y + 4.0, 32.0, 32.0),
-            Hit::Notifications => r(SIDE - 4.0, FOOT_Y, 140.0, 36.0),
-            Hit::Settings => r(W - SIDE - 36.0, FOOT_Y, 36.0, 36.0),
+            Hit::Prev => r(W - SIDE - 72.0, top + MONTH_Y + 4.0, 32.0, 32.0),
+            Hit::Next => r(W - SIDE - 36.0, top + MONTH_Y + 4.0, 32.0, 32.0),
+            Hit::Notifications => r(SIDE - 4.0, top + FOOT_Y, 140.0, 36.0),
+            Hit::Settings => r(W - SIDE - 36.0, top + FOOT_Y, 36.0, 36.0),
             Hit::Day(i) => self.cell(i),
+            Hit::ClearAll => r(W - SIDE - 74.0, 8.0, 78.0, 30.0),
+            Hit::Note(i) => {
+                let (l, t, w) = card(i);
+                r(l, t, w, CARD_H)
+            }
+            Hit::Dismiss(i) => {
+                let (l, t, w) = card(i);
+                r(l + w - 34.0, t + 4.0, 30.0, 26.0)
+            }
+            Hit::More => {
+                let (n, _) = self.cards();
+                let t = if self.notes_allowed && n > 0 { NOTE_HEAD + n as f32 * (CARD_H + CARD_GAP) - CARD_GAP + 2.0 } else { NOTE_HEAD };
+                r(SIDE - 6.0, t, W - 2.0 * SIDE + 12.0, if n > 0 { MORE_H - 4.0 } else { EMPTY_H })
+            }
         }
+    }
+
+    /// What's clickable right now.
+    fn hits(&self) -> Vec<Hit> {
+        let mut v = vec![Hit::Prev, Hit::Next, Hit::Notifications, Hit::Settings];
+        let (n, more) = self.cards();
+        if self.notes_allowed && n > 0 {
+            v.push(Hit::ClearAll);
+            v.extend((0..n).map(Hit::Dismiss));
+            v.extend((0..n).map(Hit::Note));
+        }
+        if !self.notes_allowed || more > 0 {
+            v.push(Hit::More);
+        }
+        v.extend((0..42).map(Hit::Day));
+        v
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let inside = |r: D2D_RECT_F| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        [Hit::Prev, Hit::Next, Hit::Notifications, Hit::Settings].into_iter().chain((0..42).map(Hit::Day)).find(|&h| inside(self.button(h)))
+        self.hits().into_iter().find(|&h| inside(self.button(h)))
+    }
+
+    /// Picks up a finished read of your notifications, resizing the panel to fit.
+    fn on_notes(&mut self) {
+        let Some(result) = crate::notes::take() else { return };
+        match result {
+            Some(list) => {
+                self.notes = list;
+                self.notes_allowed = true;
+            }
+            None => {
+                self.notes.clear();
+                self.notes_allowed = false;
+            }
+        }
+        self.refit();
+    }
+
+    /// After the list changed: new height (the bottom stays put above the dock), then redraw.
+    fn refit(&mut self) {
+        let nh = self.notes_height();
+        if (nh - self.nh).abs() > 0.5 {
+            self.nh = nh;
+            self.hover = None;
+            if self.open {
+                self.layout(self.dock_top);
+            }
+        }
+        self.draw();
     }
 
     fn draw(&self) {
@@ -432,14 +539,67 @@ impl Calendar {
                 };
                 let ui = w!("Segoe UI Variable Text");
                 let icons = w!("Segoe Fluent Icons");
-                let row = |l: f32, top: f32, r: f32, h: f32| D2D_RECT_F { left: l * s, top: top * s, right: r * s, bottom: (top + h) * s };
+                let nrow = |l: f32, top: f32, r: f32, h: f32| D2D_RECT_F { left: l * s, top: top * s, right: r * s, bottom: (top + h) * s };
+                // The calendar part sits below the notifications.
+                let row = |l: f32, top: f32, r: f32, h: f32| nrow(l, self.nh + top, r, h);
                 // Hover highlight.
                 if let Some(hv) = self.hover {
-                    if !matches!(hv, Hit::Day(_)) {
+                    if !matches!(hv, Hit::Day(_) | Hit::Note(_) | Hit::Dismiss(_)) {
                         let r = self.button(hv);
                         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s }, &brush(if dark { 0.08 } else { 0.05 })?);
                     }
                 }
+                // Text cut off with "…" when it doesn't fit.
+                let clipped = |txt: &str, r: D2D_RECT_F, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, b: &ID2D1Brush| -> Result<()> {
+                    let fmt = self.dwrite.CreateTextFormat(ui, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))?;
+                    fmt.SetTextAlignment(align)?;
+                    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    let sign = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+                    fmt.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &sign)?;
+                    let wide: Vec<u16> = txt.encode_utf16().collect();
+                    ctx.DrawText(&wide, &fmt, &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    Ok(())
+                };
+                // Notifications, newest first.
+                text("Notifications", nrow(SIDE, 8.0, W - SIDE - 80.0, 30.0), 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?, ui)?;
+                let (n, more) = self.cards();
+                if !self.notes_allowed {
+                    clipped("Turned off for apps in Windows: click to allow", self.button(Hit::More), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?)?;
+                } else if n == 0 {
+                    text("No new notifications", nrow(SIDE, NOTE_HEAD, W - SIDE, EMPTY_H), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?, ui)?;
+                } else {
+                    text("Clear all", self.button(Hit::ClearAll), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.8)?.cast()?, ui)?;
+                    for (i, note) in self.notes.iter().take(n).enumerate() {
+                        let r = self.button(Hit::Note(i));
+                        let hot = matches!(self.hover, Some(Hit::Note(k)) | Some(Hit::Dismiss(k)) if k == i);
+                        let card = D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0 * s, radiusY: 6.0 * s };
+                        ctx.FillRoundedRectangle(&card, &brush(if hot { if dark { 0.11 } else { 0.08 } } else if dark { 0.06 } else { 0.04 })?);
+                        let (l, rr, t) = (r.left + 10.0 * s, r.right - 10.0 * s, r.top);
+                        let line_at = |dy: f32, h: f32, right: f32| D2D_RECT_F { left: l, top: t + dy * s, right, bottom: t + (dy + h) * s };
+                        // App and time (the time makes room for × on hover).
+                        let app = if note.app.is_empty() { "Notification" } else { note.app.as_str() };
+                        clipped(app, line_at(6.0, 18.0, rr - 70.0 * s), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.65)?.cast()?)?;
+                        if hot {
+                            let x = self.button(Hit::Dismiss(i));
+                            if self.hover == Some(Hit::Dismiss(i)) {
+                                ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: x, radiusX: 4.0 * s, radiusY: 4.0 * s }, &brush(if dark { 0.1 } else { 0.07 })?);
+                            }
+                            text("\u{E711}", x, 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.85)?.cast()?, icons)?;
+                        } else {
+                            clipped(&note.when, line_at(6.0, 18.0, rr), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, &brush(0.55)?.cast()?)?;
+                        }
+                        clipped(&note.title, line_at(24.0, 20.0, rr), 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?)?;
+                        if !note.body.is_empty() {
+                            clipped(&note.body, line_at(43.0, 18.0, rr), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.75)?.cast()?)?;
+                        }
+                    }
+                    if more > 0 {
+                        let label = if more == 1 { "1 more in the notification centre".to_string() } else { format!("{more} more in the notification centre") };
+                        text(&label, self.button(Hit::More), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.7)?.cast()?, ui)?;
+                    }
+                }
+                ctx.FillRectangle(&nrow(0.0, self.nh - 1.0, W, 1.0 / s), &brush(if dark { 0.09 } else { 0.08 })?);
                 // Today's date, in full.
                 text(&format(t, "dddd, d MMMM"), row(SIDE, TITLE_Y, W - SIDE, 36.0), 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?, ui)?;
                 let line = brush(if dark { 0.09 } else { 0.08 })?;
@@ -527,6 +687,26 @@ impl Calendar {
             }
             Hit::Notifications => return Some("ms-actioncenter:"),
             Hit::Settings => return Some("ms-settings:dateandtime"),
+            Hit::ClearAll => {
+                crate::notes::clear_all();
+                self.notes.clear();
+                self.refit();
+            }
+            Hit::Dismiss(i) => {
+                if i < self.notes.len() {
+                    crate::notes::dismiss(self.notes.remove(i).id);
+                    self.refit();
+                }
+            }
+            Hit::Note(i) => {
+                if i < self.notes.len() {
+                    let note = self.notes.remove(i);
+                    crate::notes::open(&note);
+                    // Nothing more to open: just close the panel.
+                    return Some("");
+                }
+            }
+            Hit::More => return Some(if self.notes_allowed { "ms-actioncenter:" } else { "ms-settings:privacy-notifications" }),
         }
         None
     }
@@ -556,8 +736,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let (x, y) = xy(lp);
                 if let Some(Some(uri)) = with(|c| c.on_click(x, y)) {
                     close();
-                    crate::status::open(uri);
+                    if !uri.is_empty() {
+                        crate::status::open(uri);
+                    }
                 }
+                LRESULT(0)
+            }
+            WM_APP_NOTES => {
+                with(|c| c.on_notes());
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {

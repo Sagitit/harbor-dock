@@ -20,6 +20,7 @@ mod menu;
 mod jumplist;
 mod tiles;
 mod calendar;
+mod notes;
 mod ghost;
 mod overflow;
 mod quick;
@@ -247,6 +248,15 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     if minanim::enabled() {
                         SetTimer(hwnd, TIMER_SNAP, 2000, None);
                     }
+                },
+                TIMER_OLED => unsafe {
+                    // How long since the last mouse or keyboard input.
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+                    use windows::Win32::System::SystemInformation::GetTickCount;
+                    let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+                    let idle = if GetLastInputInfo(&mut li).as_bool() { GetTickCount().wrapping_sub(li.dwTime) } else { 0 };
+                    for_each_dock(|d| d.oled_tick(idle));
+                    SetTimer(hwnd, TIMER_OLED, 500, None);
                 },
                 TIMER_REBUILD => {
                     sync_docks();
@@ -530,6 +540,7 @@ fn main() {
         // Become a shell-hook window so Windows asks us where minimized windows go.
         SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
         let _ = RegisterShellHookWindow(ctl);
+        SetTimer(ctl, TIMER_OLED, 500, None);
         if cfg.status_area {
             // Show the tray icons in the dock: apps now tell the dock about them too.
             tray::start(ctl, WM_APP_TRAY);

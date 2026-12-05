@@ -31,6 +31,8 @@ pub const TIMER_PREVIEW_HIDE: usize = 9;
 pub const TIMER_SNAP: usize = 10;
 /// Dock timer: check the clock, network, sound and battery (once a second).
 pub const TIMER_STATUS: usize = 11;
+/// Controller timer: OLED care (drift and dim), checked twice a second.
+pub const TIMER_OLED: usize = 12;
 
 /// Sent to the controller window: re-check which displays should have a dock.
 pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
@@ -181,6 +183,11 @@ pub struct Dock {
     drag: Option<Drag>,
     /// Auto-hide: the dock has slid off-screen and only a thin strip at the edge listens for the mouse.
     tucked: bool,
+    /// OLED care: how far along its slow drift the dock is (one step every couple of minutes),
+    /// when it last moved, and whether it's dimmed because you're away.
+    oled_step: usize,
+    oled_moved: std::time::Instant,
+    oled_dim: bool,
     /// App windows from the last scan, for smart hide's "is a window in the way?" check.
     app_windows: Vec<HWND>,
     /// The display this dock lives on.
@@ -244,6 +251,9 @@ impl Dock {
             hidden: false,
             drag: None,
             tucked: false,
+            oled_step: 0,
+            oled_moved: std::time::Instant::now(),
+            oled_dim: false,
             app_windows: Vec::new(),
             hmon,
             preview: None,
@@ -948,7 +958,8 @@ impl Dock {
         }
         let m = self.metrics();
         self.tucked = true;
-        let _ = self.gfx.root.SetOffset(v3(0.0, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
+        let rest = self.rest_offset();
+        let _ = self.gfx.root.SetOffset(v3(rest.X, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
         // Shrink the input area to the edge strip once the slide has finished.
         unsafe {
             SetTimer(self.hwnd, TIMER_REGION, self.cfg.animation_ms + 80, None);
@@ -963,8 +974,63 @@ impl Dock {
             return;
         }
         self.tucked = false;
-        let _ = self.gfx.root.SetOffset(v3(0.0, 0.0, 0.0));
+        let _ = self.gfx.root.SetOffset(self.rest_offset());
         self.set_rest_region();
+    }
+
+    // ---------------------------------------------------------------- OLED care
+
+    /// Where the dock rests: in place, or a few pixels off it while OLED care drifts it.
+    fn rest_offset(&self) -> windows::Foundation::Numerics::Vector3 {
+        if !self.cfg.oled_care {
+            return v3(0.0, 0.0, 0.0);
+        }
+        // A slow loop of small steps, never below where it normally sits (the dock is at the
+        // bottom edge), in pixels at 100% scaling.
+        const PATH: [(f32, f32); 8] = [(0.0, 0.0), (2.0, -1.0), (3.0, -2.0), (2.0, -3.0), (0.0, -3.0), (-2.0, -3.0), (-3.0, -2.0), (-2.0, -1.0)];
+        let (x, y) = PATH[self.oled_step % PATH.len()];
+        v3((x * self.scale).round(), (y * self.scale).round(), 0.0)
+    }
+
+    /// Twice a second: drift a step every couple of minutes, and dim while nobody has
+    /// touched the mouse or keyboard for a while (`idle_ms`).
+    pub fn oled_tick(&mut self, idle_ms: u32) {
+        const STEP_EVERY_S: u64 = 120;
+        const DIM_AFTER_MS: u32 = 120_000;
+        let on = self.cfg.oled_care;
+        let dim = on && idle_ms >= DIM_AFTER_MS && !self.hovering && self.drag.is_none();
+        if dim != self.oled_dim {
+            self.oled_dim = dim;
+            // Fade down slowly, come back quickly.
+            let _ = self.fade_root(if dim { 0.3 } else { 1.0 }, if dim { 1500 } else { 250 });
+        }
+        if !on {
+            if self.oled_step != 0 {
+                self.oled_step = 0;
+                self.move_to_rest();
+            }
+            return;
+        }
+        if self.oled_moved.elapsed().as_secs() >= STEP_EVERY_S {
+            self.oled_moved = std::time::Instant::now();
+            self.oled_step = self.oled_step.wrapping_add(1);
+            self.move_to_rest();
+        }
+    }
+
+    fn move_to_rest(&self) {
+        if !self.tucked {
+            let _ = self.gfx.root.SetOffset(self.rest_offset());
+        }
+    }
+
+    fn fade_root(&self, to: f32, duration_ms: u32) -> Result<()> {
+        let c = &self.gfx.compositor;
+        let anim = c.CreateScalarKeyFrameAnimation()?;
+        anim.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
+        anim.InsertKeyFrame(1.0, to)?;
+        anim.SetDuration(ms(duration_ms))?;
+        self.gfx.root.StartAnimation(&HSTRING::from("Opacity"), &anim)
     }
 
     /// Does the app you're using have a window where the dock sits? Only the active app
