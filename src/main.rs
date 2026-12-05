@@ -21,6 +21,7 @@ mod jumplist;
 mod tiles;
 mod calendar;
 mod effects;
+mod liquid;
 mod frames;
 mod notes;
 mod ghost;
@@ -114,6 +115,7 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             with_dock(hwnd, |d| d.on_mouse_move(x, y))
         }
         WM_MOUSELEAVE => with_dock(hwnd, |d| d.on_mouse_leave()),
+        crate::liquid::WM_APP_LIQUID => with_dock(hwnd, |d| d.on_liquid_frame()),
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lp);
             with_dock(hwnd, |d| d.on_left_down(x, y))

@@ -300,6 +300,8 @@ SETTINGS
   background_color   Colour as #RRGGBBAA. The last two digits are opacity (00 clear, FF solid).
                      Dark glass: #1C1C1E66   Light glass: #F2F2F799   Solid black: #000000FF
                      Or a word: "system" (dark or light glass, following Windows) or "liquid".
+                     Liquid glass copies the screen behind the dock live, so it bends what's
+                     behind it; while it's on, the dock doesn't show in screenshots/recordings.
   border_color       Outline colour (#RRGGBBAA). Use #00000000 for no outline.
   indicator_color    Colour of the dot under running apps.
   show_labels        true/false: show app names when hovering.

@@ -158,6 +158,8 @@ pub struct Dock {
     /// Shared live values: H = hover amount (0 rest .. 1 magnified), L/R = resting plate
     /// edges, ML/MR = magnified plate edges, SR/SC = divider x at rest / magnified.
     g: Option<CompositionPropertySet>,
+    /// Liquid glass's live copy of the screen behind the dock (only while that theme is on).
+    liquid: Option<crate::liquid::Liquid>,
     h: f32,
     pl: f32,
     pr: f32,
@@ -228,6 +230,7 @@ impl Dock {
             anims: None,
             label_anims: None,
             g: None,
+            liquid: None,
             h: 0.0,
             pl: 0.0,
             pr: 0.0,
@@ -330,6 +333,14 @@ impl Dock {
         let c = self.gfx.compositor.clone();
         let root = self.gfx.root.clone();
         root.Children()?.RemoveAll()?;
+        // Liquid glass captures the screen behind the dock; the other looks don't need to.
+        if self.cfg.glass().liquid {
+            if self.liquid.is_none() {
+                self.liquid = crate::liquid::Liquid::new(&c, self.hwnd, m.s).ok();
+            }
+        } else {
+            self.liquid = None;
+        }
         self.items.clear();
         self.label_for = None;
         self.hovering = false;
@@ -2080,7 +2091,9 @@ impl Dock {
         // cut by a smooth rounded shape drawn by Direct2D and stretched to fit (a nine-grid).
         let mask: CompositionBrush = self.gfx.rounded_brush(r, None)?.cast()?;
         let look = self.cfg.glass();
-        if look.blur {
+        if look.liquid && self.liquid.is_some() {
+            self.liquid_lens(&plate, &mask, r, m.s)?;
+        } else if look.blur {
             if let Ok(backdrop) = c.CreateHostBackdropBrush() {
                 let blur = c.CreateSpriteVisual()?;
                 // The blur goes through an alpha-mask effect (Windows' mask brush won't take it).
@@ -2128,6 +2141,44 @@ impl Dock {
     /// Liquid glass's light, like light bending through a thick slab of glass: the edge catches
     /// it brightly at the top-left and bottom-right corners and dimly elsewhere, with a soft lit
     /// band just inside the rim.
+    /// Liquid glass's body: the live copy of the screen behind this piece of glass, bent near
+    /// its edges like thick glass. The piece takes a slightly larger patch than it covers and
+    /// squeezes the outer band of it (a nine-grid stretch), so what's just outside the glass
+    /// shows, compressed, along its edges, while the middle stays as it is. The patch follows
+    /// the piece as it grows and slides, worked out by the compositor every frame.
+    fn liquid_lens(&self, plate: &ContainerVisual, mask: &CompositionBrush, r: f32, s: f32) -> Result<()> {
+        let Some(liquid) = self.liquid.as_ref() else { return Ok(()) };
+        let c = &self.gfx.compositor;
+        // How far beyond the edge the glass gathers light from, and how wide the bent band is.
+        let reach = (12.0 * s).round();
+        let band = (r * 0.95).max(8.0 * s).round();
+        let patch = c.CreateVisualSurface()?;
+        patch.SetSourceVisual(&liquid.visual)?;
+        for (prop, expr) in [
+            ("SourceOffset", format!("Vector2(w.Offset.X + p.Offset.X - {reach}, w.Offset.Y + p.Offset.Y - {reach})")),
+            ("SourceSize", format!("Vector2(p.Size.X + {}, p.Size.Y + {})", 2.0 * reach, 2.0 * reach)),
+        ] {
+            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+            ex.SetReferenceParameter(&HSTRING::from("p"), plate)?;
+            ex.SetReferenceParameter(&HSTRING::from("w"), &self.gfx.root)?;
+            patch.StartAnimation(&HSTRING::from(prop), &ex)?;
+        }
+        let picture = c.CreateSurfaceBrushWithSurface(&patch)?;
+        picture.SetStretch(CompositionStretch::Fill)?;
+        let lens = c.CreateNineGridBrush()?;
+        lens.SetSource(&picture)?;
+        lens.SetInsets(reach + band)?;
+        lens.SetInsetScales(band / (reach + band))?;
+        let body = c.CreateSpriteVisual()?;
+        let shaped = c.CreateMaskBrush()?;
+        shaped.SetSource(&lens)?;
+        shaped.SetMask(mask)?;
+        body.SetBrush(&shaped)?;
+        body.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        plate.Children()?.InsertAtTop(&body)?;
+        Ok(())
+    }
+
     fn liquid_shine(&self, plate: &ContainerVisual, _mask: &CompositionBrush, r: f32, s: f32) -> Result<()> {
         let c = &self.gfx.compositor;
         // How much light each part of the edge gets: corner to corner, across the glass.
@@ -2248,6 +2299,15 @@ impl Dock {
     }
 
     /// Once a second: has the time, network, sound or battery changed?
+    /// The screen behind the dock changed (liquid glass): refresh its copy, unless the dock
+    /// is tucked away.
+    pub fn on_liquid_frame(&mut self) {
+        let tucked = self.tucked;
+        if let Some(l) = self.liquid.as_mut() {
+            l.on_frame(tucked);
+        }
+    }
+
     pub fn on_status_timer(&mut self) {
         let Some(st) = self.status.as_mut() else { return };
         // Every few seconds: did you change which icons show next to the clock in Windows' Settings?
