@@ -1979,6 +1979,46 @@ pub fn set_startup(on: bool) {
     }
 }
 
+/// Puts Harbor Dock in the Start menu (that's where Windows search finds apps), and keeps the
+/// shortcut, and the start-with-Windows entry if it's on, pointing at this copy of the program.
+/// COM must be set up on this thread.
+pub fn register_app() {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe_s = exe.display().to_string();
+    if startup_enabled() {
+        set_startup(true);
+    }
+    let Some(appdata) = std::env::var_os("APPDATA") else { return };
+    let link_path = std::path::PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Harbor Dock.lnk");
+    let link_h = HSTRING::from(link_path.display().to_string());
+    unsafe {
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return };
+        let Ok(file) = link.cast::<IPersistFile>() else { return };
+        // Already there and pointing here: nothing to do.
+        if link_path.exists() && file.Load(&link_h, STGM_READ).is_ok() {
+            let mut buf = [0u16; 1024];
+            if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_ok() {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+                if String::from_utf16_lossy(&buf[..len]).eq_ignore_ascii_case(&exe_s) {
+                    return;
+                }
+            }
+        }
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return };
+        let _ = link.SetPath(&HSTRING::from(exe_s.as_str()));
+        if let Some(dir) = exe.parent() {
+            let _ = link.SetWorkingDirectory(&HSTRING::from(dir.display().to_string()));
+        }
+        let _ = link.SetDescription(w!("A macOS-style dock for Windows"));
+        let _ = link.SetIconLocation(&HSTRING::from(exe_s.as_str()), 0);
+        if let Ok(file) = link.cast::<IPersistFile>() {
+            let _ = file.Save(&link_h, true);
+        }
+    }
+}
+
 // -------------------------------------------------------------------- status area
 
 /// The clock-and-tray island right of the apps: overflow button, tray icons,
