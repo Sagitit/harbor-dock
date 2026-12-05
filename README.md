@@ -10,7 +10,7 @@ A single 1 MB program written in Rust, drawn on the same GPU animation engine as
 
 [![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](#getting-started)
 [![Rust](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#building-from-source)
-[![Latest](https://img.shields.io/github/v/release/Sagitit/harbor-dock?style=for-the-badge&label=Download&color=2ea44f)](https://github.com/Sagitit/harbor-dock/releases/latest)
+[![Download](https://img.shields.io/badge/Download-latest-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Sagitit/harbor-dock/releases/latest)
 
 <br>
 
