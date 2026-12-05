@@ -35,7 +35,10 @@ const TILE_Y: f32 = 16.0;
 const TILE_H: f32 = 48.0;
 const TILE_GAP: f32 = 12.0;
 const LABEL_H: f32 = 24.0;
-const SLIDERS_Y: f32 = TILE_Y + TILE_H + LABEL_H + 12.0;
+/// One row of tiles with their names.
+const PITCH: f32 = TILE_H + LABEL_H + 8.0;
+/// The "Add" title over the tiles you can add, while editing.
+const ADD_H: f32 = 28.0;
 const SLIDER_H: f32 = 48.0;
 const FOOT_H: f32 = 48.0;
 const RADIUS: f32 = 8.0;
@@ -56,7 +59,12 @@ enum Slider {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
+    /// One of your tiles (index into the ones shown).
     Tile(usize),
+    /// While editing: a tile you could add.
+    Spare(usize),
+    /// The pencil: edit the tiles (or finish editing).
+    Edit,
     Icon(Slider),
     Track(Slider),
     Battery,
@@ -73,9 +81,11 @@ struct Live {
     network: String,
     /// Monitor brightness 0..1, if the monitor lets us set it.
     brightness: Option<f32>,
+    /// HDR on/off; None when no screen can do it.
+    hdr: Option<bool>,
 }
 
-static LIVE: Mutex<Live> = Mutex::new(Live { wifi: None, bluetooth: None, network: String::new(), brightness: None });
+static LIVE: Mutex<Live> = Mutex::new(Live { wifi: None, bluetooth: None, network: String::new(), brightness: None, hdr: None });
 static PANEL: AtomicIsize = AtomicIsize::new(0);
 /// Brightness waiting to be sent to the monitor, and which monitor.
 static BRIGHT_WANT: Mutex<Option<(isize, f32)>> = Mutex::new(None);
@@ -158,10 +168,12 @@ fn refresh_async(hmon: isize) {
         }
         let (wifi, bluetooth) = read_radios();
         let network = read_network();
+        let hdr = crate::tiles::hdr();
         if let Ok(mut l) = LIVE.lock() {
             l.wifi = wifi;
             l.bluetooth = bluetooth;
             l.network = network;
+            l.hdr = hdr;
         }
         tell_panel();
         // The monitor is slowest to answer.
@@ -255,6 +267,10 @@ struct Quick {
     sliders: Vec<Slider>,
     /// Last sound level drawn (to notice changes made elsewhere).
     volume: Option<(f32, bool)>,
+    /// Your tiles, in order.
+    tiles: Vec<crate::tiles::Tile>,
+    /// Choosing which tiles to show.
+    editing: bool,
     open: bool,
 }
 
@@ -317,6 +333,8 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
         c.sliding = None;
         c.open = true;
         c.volume = crate::status::volume();
+        c.tiles = crate::tiles::chosen();
+        c.editing = false;
         c.layout();
         c.draw();
         unsafe {
@@ -410,18 +428,42 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
             s: 1.0,
             sliders: Vec::new(),
             volume: None,
+            tiles: Vec::new(),
+            editing: false,
             open: false,
         })
     }
 }
 
 impl Quick {
+    /// The tiles you could add (while editing).
+    fn spares(&self) -> Vec<crate::tiles::Tile> {
+        crate::tiles::ALL.iter().copied().filter(|t| !self.tiles.contains(t)).collect()
+    }
+
+    fn rows(n: usize) -> f32 {
+        n.div_ceil(3) as f32
+    }
+
+    /// Where the "Add" section starts (while editing).
+    fn spares_y(&self) -> f32 {
+        TILE_Y + Self::rows(self.tiles.len()) * PITCH
+    }
+
+    fn sliders_y(&self) -> f32 {
+        let mut y = self.spares_y();
+        if self.editing {
+            y += ADD_H + Self::rows(self.spares().len()) * PITCH;
+        }
+        y + 4.0
+    }
+
     fn height(&self) -> f32 {
-        SLIDERS_Y + SLIDER_H * self.sliders.len() as f32 + 8.0 + FOOT_H
+        self.foot_y() + FOOT_H
     }
 
     fn foot_y(&self) -> f32 {
-        SLIDERS_Y + SLIDER_H * self.sliders.len() as f32 + 8.0
+        self.sliders_y() + SLIDER_H * self.sliders.len() as f32 + 8.0
     }
 
     /// Centred above the icons it belongs to, bottom just above the dock.
@@ -443,6 +485,13 @@ impl Quick {
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
             self.dress(w as f32, h as f32);
         }
+    }
+
+    /// The panel changed size (editing tiles): grow or shrink upward, keeping its bottom.
+    fn relayout(&mut self) {
+        self.layout();
+        let _ = self.panel.SetOffset(v3(0.0, 0.0, 0.0));
+        self.draw();
     }
 
     fn dress(&mut self, w: f32, h: f32) {
@@ -506,9 +555,13 @@ impl Quick {
     fn rect(&self, hit: Hit) -> D2D_RECT_F {
         let s = self.s;
         let r = |l: f32, t: f32, w: f32, h: f32| D2D_RECT_F { left: l * s, top: t * s, right: (l + w) * s, bottom: (t + h) * s };
-        let row = |sl: Slider| SLIDERS_Y + SLIDER_H * self.sliders.iter().position(|&x| x == sl).unwrap_or(0) as f32;
+        let sy = self.sliders_y();
+        let row = |sl: Slider| sy + SLIDER_H * self.sliders.iter().position(|&x| x == sl).unwrap_or(0) as f32;
+        let cell = |i: usize, top: f32| r(SIDE + (i % 3) as f32 * (self.tile_w() + TILE_GAP), top + (i / 3) as f32 * PITCH, self.tile_w(), TILE_H);
         match hit {
-            Hit::Tile(i) => r(SIDE + i as f32 * (self.tile_w() + TILE_GAP), TILE_Y, self.tile_w(), TILE_H),
+            Hit::Tile(i) => cell(i, TILE_Y),
+            Hit::Spare(i) => cell(i, self.spares_y() + ADD_H),
+            Hit::Edit => r(W - SIDE - 76.0, self.foot_y() + 6.0, 36.0, 36.0),
             Hit::Icon(sl) => r(SIDE - 4.0, row(sl) + 6.0, 36.0, 36.0),
             Hit::Track(sl) => r(SIDE + 40.0, row(sl) + 6.0, W - SIDE * 2.0 - 40.0 - 44.0, 36.0),
             Hit::Battery => r(SIDE - 4.0, self.foot_y() + 6.0, 120.0, 36.0),
@@ -518,7 +571,12 @@ impl Quick {
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let inside = |r: D2D_RECT_F| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        let mut all = vec![Hit::Tile(0), Hit::Tile(1), Hit::Tile(2), Hit::Settings];
+        let mut all: Vec<Hit> = (0..self.tiles.len()).map(Hit::Tile).collect();
+        if self.editing {
+            all.extend((0..self.spares().len()).map(Hit::Spare));
+        }
+        all.push(Hit::Edit);
+        all.push(Hit::Settings);
         if crate::status::battery_now().is_some() {
             all.push(Hit::Battery);
         }
@@ -590,17 +648,32 @@ impl Quick {
                 let icons = w!("Segoe Fluent Icons");
                 let hover_fill = brush(if dark { 0.08 } else { 0.05 })?;
 
-                // Tiles: Wi-Fi, Bluetooth, mute.
-                let tiles: [(&str, String, Option<bool>); 3] = [
-                    ("\u{E701}", if l.wifi == Some(true) && !l.network.is_empty() { l.network.clone() } else { "Wi-Fi".into() }, l.wifi),
-                    ("\u{E702}", "Bluetooth".into(), l.bluetooth),
-                    (if muted { "\u{E74F}" } else { "\u{E767}" }, if muted { "Muted".into() } else { "Mute".into() }, self.volume.map(|(_, m)| m)),
-                ];
-                for (i, (glyph, label, state)) in tiles.iter().enumerate() {
-                    let r = self.rect(Hit::Tile(i));
+                // Your tiles, then (while editing) the ones you could add.
+                let mut cells: Vec<(Hit, crate::tiles::Tile)> = self.tiles.iter().enumerate().map(|(i, &t)| (Hit::Tile(i), t)).collect();
+                if self.editing {
+                    let spares = self.spares();
+                    cells.extend(spares.iter().enumerate().map(|(i, &t)| (Hit::Spare(i), t)));
+                    let ay = self.spares_y() * s;
+                    ctx.FillRectangle(&D2D_RECT_F { left: SIDE * s, top: ay + 4.0 * s, right: (W - SIDE) * s, bottom: ay + 4.0 * s + 1.0 }, &brush(0.1)?);
+                    let title = if spares.is_empty() { "All tiles are shown" } else { "Add" };
+                    text(title, D2D_RECT_F { left: SIDE * s, top: ay + 6.0 * s, right: (W - SIDE) * s, bottom: (self.spares_y() + ADD_H) * s }, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?, ui)?;
+                }
+                for (hit, tile) in cells {
+                    use crate::tiles::Tile;
+                    let (glyph, label, state): (Option<&str>, String, Option<bool>) = match tile {
+                        Tile::Wifi => (tile.glyph(), if l.wifi == Some(true) && !l.network.is_empty() { l.network.clone() } else { "Wi-Fi".into() }, l.wifi),
+                        Tile::Bluetooth => (tile.glyph(), tile.label().into(), l.bluetooth),
+                        Tile::Mute => (Some(if muted { "\u{E74F}" } else { "\u{E767}" }), if muted { "Muted".into() } else { "Mute".into() }, self.volume.map(|(_, m)| m)),
+                        Tile::Hdr => (None, tile.label().into(), l.hdr),
+                        Tile::DarkMode => (tile.glyph(), tile.label().into(), Some(crate::tiles::dark_mode())),
+                        _ => (tile.glyph(), tile.label().into(), Some(false)),
+                    };
+                    let spare = matches!(hit, Hit::Spare(_));
+                    let r = self.rect(hit);
                     let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s };
-                    let on = *state == Some(true);
-                    let hovered = self.hover == Some(Hit::Tile(i));
+                    let on = state == Some(true) && !self.editing;
+                    let state = if self.editing { Some(false) } else { state };
+                    let hovered = self.hover == Some(hit);
                     if on {
                         ctx.FillRoundedRectangle(&rr, &accent_b);
                         if hovered {
@@ -611,10 +684,28 @@ impl Quick {
                         let edge = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 }, ..rr };
                         ctx.DrawRoundedRectangle(&edge, &brush(0.08)?, 1.0, None);
                     }
-                    let gb: ID2D1Brush = if on { on_accent.cast()? } else { brush(if state.is_none() { 0.4 } else { 0.9 })?.cast()? };
-                    text(glyph, r, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &gb, icons)?;
+                    let gb: ID2D1Brush = if on { on_accent.cast()? } else { brush(if state.is_none() || spare { 0.45 } else { 0.9 })?.cast()? };
+                    match glyph {
+                        Some(g) => text(g, r, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &gb, icons)?,
+                        // HDR has no icon: the word itself, small and bold.
+                        None => {
+                            let fmt = self.dwrite.CreateTextFormat(ui, None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0 * s, w!("en-us"))?;
+                            fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                            let wide: Vec<u16> = "HDR".encode_utf16().collect();
+                            ctx.DrawText(&wide, &fmt, &r, &gb, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                        }
+                    }
+                    if self.editing {
+                        // A small badge: − to take the tile away, + to add it.
+                        let c = D2D_POINT_2F { x: r.right - 2.0 * s, y: r.top + 2.0 * s };
+                        let dot = D2D1_ELLIPSE { point: c, radiusX: 9.0 * s, radiusY: 9.0 * s };
+                        ctx.FillEllipse(&dot, &accent_b);
+                        let br = D2D_RECT_F { left: c.x - 9.0 * s, top: c.y - 9.0 * s, right: c.x + 9.0 * s, bottom: c.y + 9.0 * s };
+                        text(if spare { "\u{E710}" } else { "\u{E738}" }, br, 9.0, DWRITE_TEXT_ALIGNMENT_CENTER, &on_accent.cast()?, icons)?;
+                    }
                     let lr = D2D_RECT_F { left: r.left - 4.0 * s, top: r.bottom + 2.0 * s, right: r.right + 4.0 * s, bottom: r.bottom + LABEL_H * s };
-                    text(label, lr, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, ui)?;
+                    text(&label, lr, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(if spare { 0.6 } else { 0.9 })?.cast()?, ui)?;
                 }
 
                 // Sliders.
@@ -678,6 +769,15 @@ impl Quick {
                     text(&glyph, D2D_RECT_F { right: br.left + 32.0 * s, ..br }, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
                     text(&format!("{pct}%"), D2D_RECT_F { left: br.left + 34.0 * s, ..br }, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.9)?.cast()?, ui)?;
                 }
+                let er = self.rect(Hit::Edit);
+                if self.hover == Some(Hit::Edit) {
+                    ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: er, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
+                }
+                if self.editing {
+                    text("\u{E73E}", er, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &accent_b.cast()?, icons)?;
+                } else {
+                    text("\u{E70F}", er, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
+                }
                 let gr = self.rect(Hit::Settings);
                 if self.hover == Some(Hit::Settings) {
                     ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: gr, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
@@ -723,21 +823,63 @@ impl Quick {
 
     /// A click; returns a Windows page to open, if any.
     fn on_click(&mut self, x: f32, y: f32, right: bool) -> Option<&'static str> {
+        use crate::tiles::Tile;
         let l = live();
         match self.hit(x, y)? {
+            Hit::Edit => {
+                self.editing = !self.editing;
+                self.hover = None;
+                self.relayout();
+                return None;
+            }
+            // Editing: a click takes a tile away, or adds one.
+            Hit::Tile(i) if self.editing => {
+                self.tiles.remove(i);
+                crate::tiles::save(&self.tiles);
+                self.hover = None;
+                self.relayout();
+                return None;
+            }
+            Hit::Spare(i) => {
+                if let Some(t) = self.spares().get(i).copied() {
+                    self.tiles.push(t);
+                    crate::tiles::save(&self.tiles);
+                }
+                self.hover = None;
+                self.relayout();
+                return None;
+            }
             // Right-click a tile for its settings page.
-            Hit::Tile(0) if right => return Some("ms-settings:network-wifi"),
-            Hit::Tile(1) if right => return Some("ms-settings:bluetooth"),
-            Hit::Tile(2) if right => return Some("ms-settings:sound"),
-            Hit::Tile(0) => match l.wifi {
-                Some(on) => switch_radio(true, !on, self.monitor),
-                None => return Some("ms-settings:network-wifi"),
+            Hit::Tile(i) if right => return self.tiles.get(i).map(|t| t.page()),
+            Hit::Tile(i) => match self.tiles.get(i).copied()? {
+                Tile::Wifi => match l.wifi {
+                    Some(on) => switch_radio(true, !on, self.monitor),
+                    None => return Some(Tile::Wifi.page()),
+                },
+                Tile::Bluetooth => match l.bluetooth {
+                    Some(on) => switch_radio(false, !on, self.monitor),
+                    None => return Some(Tile::Bluetooth.page()),
+                },
+                Tile::Mute => {
+                    let muted = self.volume.is_some_and(|(_, m)| m);
+                    crate::status::set_mute(!muted);
+                    self.volume = crate::status::volume();
+                }
+                Tile::Hdr => match l.hdr {
+                    Some(on) => {
+                        if let Ok(mut lv) = LIVE.lock() {
+                            lv.hdr = Some(!on);
+                        }
+                        crate::tiles::set_hdr(!on);
+                        // The screen blinks while it switches; read back what really happened.
+                        refresh_async(self.monitor);
+                    }
+                    None => return Some(Tile::Hdr.page()),
+                },
+                Tile::DarkMode => crate::tiles::set_dark_mode(!crate::tiles::dark_mode()),
+                other => return Some(other.page()),
             },
-            Hit::Tile(1) => match l.bluetooth {
-                Some(on) => switch_radio(false, !on, self.monitor),
-                None => return Some("ms-settings:bluetooth"),
-            },
-            Hit::Tile(_) | Hit::Icon(Slider::Volume) => {
+            Hit::Icon(Slider::Volume) => {
                 let muted = self.volume.is_some_and(|(_, m)| m);
                 crate::status::set_mute(!muted);
                 self.volume = crate::status::volume();

@@ -1,4 +1,4 @@
-﻿# Harbor Dock (prototype)
+# Harbor Dock (prototype)
 
 A lightweight, macOS/GNOME-style dock for Windows 11, written in Rust on the Windows Composition
 engine (the same GPU animation layer WinUI is built on).
@@ -19,9 +19,10 @@ engine (the same GPU animation layer WinUI is built on).
   settings; the rest wait behind the ^ button, in a small popup like Windows' (click, right-click
   and tooltips go to the app). Drag an icon out of the popup onto the dock to keep it next to
   the clock, or drag one off the island to hide it again (Windows' taskbar settings follow).
-  The network, volume and battery icons open the dock's own Quick Settings: Wi-Fi, Bluetooth
-  and mute switches (right-click one for its settings page), brightness (when the monitor
-  allows it) and volume sliders, and the battery. Scroll on the icons to change the volume;
+  The network, volume and battery icons open the dock's own Quick Settings: buttons for Wi-Fi,
+  Bluetooth, mute, HDR, dark mode, night light, screen snip, project, cast, accessibility and live
+  captions (the pencil picks which ones show; right-click one for its settings page), brightness
+  (when the monitor allows it) and volume sliders, and the battery. Scroll on the icons to change the volume;
   right-click them for settings. The time and date open the
   dock's own calendar, which rises out of the dock (arrows, the mouse wheel or arrow keys change
   the month; its bell button opens Windows' notifications). Right-click the time for date/time

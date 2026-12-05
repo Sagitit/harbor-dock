@@ -18,6 +18,7 @@ mod preview;
 mod minanim;
 mod menu;
 mod jumplist;
+mod tiles;
 mod calendar;
 mod ghost;
 mod overflow;

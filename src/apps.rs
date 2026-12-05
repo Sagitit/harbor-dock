@@ -468,7 +468,29 @@ pub fn foreground_is_fullscreen(monitor: RECT) -> bool {
 }
 
 /// Loads an app's icon as top-down, premultiplied BGRA pixels.
+thread_local! {
+    /// Icons already read, by (path, size): asking the shell again is slow, and the dock
+    /// rebuilds itself after each settings change.
+    static ICONS: std::cell::RefCell<HashMap<(String, i32), Option<(Vec<u8>, u32, u32)>>> = std::cell::RefCell::new(HashMap::new());
+}
+
 pub fn load_icon(path: &str, size: i32) -> Option<(Vec<u8>, u32, u32)> {
+    let key = (path.to_lowercase(), size);
+    if let Some(hit) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let icon = load_icon_now(path, size);
+    ICONS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 96 {
+            c.clear();
+        }
+        c.insert(key, icon.clone());
+    });
+    icon
+}
+
+fn load_icon_now(path: &str, size: i32) -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
         let factory: IShellItemImageFactory = item.cast().ok()?;

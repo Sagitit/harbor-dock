@@ -313,6 +313,8 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             hInstance: HINSTANCE(instance.0),
             lpszClassName: w!("HarborDockSettings"),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            // The app's icon, built into the program (see build.rs), for the title bar and taskbar.
+            hIcon: LoadIconW(HINSTANCE(instance.0), PCWSTR(1 as *const u16)).unwrap_or_default(),
             ..Default::default()
         });
         let dpi = GetDpiForSystem() as f32 / 96.0;
@@ -782,7 +784,7 @@ impl Settings {
         let h = self.hit(x, y);
         if h != self.hover {
             self.hover = h;
-            self.draw();
+            self.repaint();
         }
     }
 
@@ -790,7 +792,7 @@ impl Settings {
         self.tracking = false;
         if self.dragging.is_none() && self.hover.is_some() {
             self.hover = None;
-            self.draw();
+            self.repaint();
         }
     }
 
@@ -900,7 +902,7 @@ impl Settings {
         ease(&mut self.indicator, pill, 0.5);
         ease(&mut self.scroll, self.scroll_to, 0.5);
         self.knobs.retain(|k| k.1 != 0.0 && k.1 != 1.0);
-        self.draw();
+        self.repaint();
         if !busy {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_ANIM);
@@ -920,6 +922,16 @@ impl Settings {
         }
         self.layout();
         let _ = self.paint();
+    }
+
+    /// Only the hover, a knob or the scroll position moved: paint again without measuring
+    /// every row's text again.
+    fn repaint(&mut self) {
+        if self.placed.is_empty() {
+            self.draw();
+        } else {
+            let _ = self.paint();
+        }
     }
 
     fn paint(&self) -> Result<()> {

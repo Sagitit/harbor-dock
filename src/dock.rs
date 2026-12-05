@@ -1959,23 +1959,58 @@ impl Dock {
         let plate = c.CreateContainerVisual()?;
         let r = self.cfg.corner_radius * m.s;
         let rr = v2(r, r);
-        let clip = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, 0.0, m.plate_h, rr, rr, rr, rr)?;
-        for (prop, expr) in [("Right", "p.Size.X"), ("Bottom", "p.Size.Y")] {
+        let _ = rr;
+        // Windows draws rounded clips with jagged corners, so the glass is cut by a smooth
+        // rounded-rectangle mask instead (drawn as a shape, which is anti-aliased).
+        let follow = |obj: &CompositionObject, prop: &str, expr: &str| -> Result<()> {
             let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
             ex.SetReferenceParameter(&HSTRING::from("p"), &plate)?;
-            clip.StartAnimation(&HSTRING::from(prop), &ex)?;
-        }
-        plate.SetClip(&clip)?;
+            obj.StartAnimation(&HSTRING::from(prop), &ex)
+        };
+        let mask_geo = c.CreateRoundedRectangleGeometry()?;
+
+        mask_geo.SetCornerRadius(v2(r, r))?;
+        follow(&mask_geo.cast()?, "Size", "p.Size")?;
+        let mask_shape = c.CreateSpriteShapeWithGeometry(&mask_geo)?;
+        mask_shape.SetFillBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 255, G: 255, B: 255 })?)?;
+        let mask_visual = c.CreateShapeVisual()?;
+        mask_visual.Shapes()?.Append(&mask_shape)?;
+        follow(&mask_visual.cast()?, "Size", "p.Size")?;
+        let mask_surface = c.CreateVisualSurface()?;
+        mask_surface.SetSourceVisual(&mask_visual)?;
+        // Big enough for any dock; outside the shape the mask is clear.
+        mask_surface.SetSourceSize(v2(8192.0, m.plate_h * 2.0))?;
+        let mask = c.CreateSurfaceBrushWithSurface(&mask_surface)?;
+        mask.SetStretch(CompositionStretch::None)?;
+        mask.SetHorizontalAlignmentRatio(0.0)?;
+        mask.SetVerticalAlignmentRatio(0.0)?;
+        let masked = |src: &CompositionBrush| -> Result<CompositionMaskBrush> {
+            let b = c.CreateMaskBrush()?;
+            b.SetSource(src)?;
+            b.SetMask(&mask)?;
+            Ok(b)
+        };
         if self.cfg.background_blur {
             if let Ok(backdrop) = c.CreateHostBackdropBrush() {
                 let blur = c.CreateSpriteVisual()?;
+                // The blur can't be masked (Windows won't allow it), so it's clipped just inside
+                // the smooth edge, where the border line covers its rougher corner.
                 blur.SetBrush(&backdrop)?;
                 blur.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+                let t = m.s.max(1.0).round();
+                let ri = v2((r - t).max(0.0), (r - t).max(0.0));
+                let clip = c.CreateRectangleClipWithSidesAndRadius(t, t, 0.0, 0.0, ri, ri, ri, ri)?;
+                for (prop, expr) in [("Right", format!("p.Size.X - {t}")), ("Bottom", format!("p.Size.Y - {t}"))] {
+                    let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+                    ex.SetReferenceParameter(&HSTRING::from("p"), &plate)?;
+                    clip.StartAnimation(&HSTRING::from(prop), &ex)?;
+                }
+                blur.SetClip(&clip)?;
                 plate.Children()?.InsertAtTop(&blur)?;
             }
         }
         let tint = c.CreateSpriteVisual()?;
-        tint.SetBrush(&c.CreateColorBrushWithColor(color(parse_color(&self.cfg.background_color, (28, 28, 30, 102))))?)?;
+        tint.SetBrush(&masked(&c.CreateColorBrushWithColor(color(parse_color(&self.cfg.background_color, (28, 28, 30, 102))))?.cast()?)?)?;
         tint.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         plate.Children()?.InsertAtTop(&tint)?;
         let border_col = parse_color(&self.cfg.border_color, (255, 255, 255, 46));
