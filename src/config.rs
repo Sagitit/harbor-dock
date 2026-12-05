@@ -211,7 +211,7 @@ pub fn write_help_file() {
     let help = r##"HARBOR DOCK - HOW TO CUSTOMIZE
 ================================
 
-Right-click the dock and choose "Customize..." to open config.json.
+Right-click the dock and choose "Settings..." for the settings window, or edit this file (config.json).
 Change a value, save the file, and the dock updates instantly.
 If you make a typo the dock keeps working with default settings until you fix it.
 

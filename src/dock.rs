@@ -1615,7 +1615,7 @@ impl Dock {
                 }
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             }
-            let _ = AppendMenuW(menu, MF_STRING, CUSTOMIZE, w!("Customize dock..."));
+            let _ = AppendMenuW(menu, MF_STRING, CUSTOMIZE, w!("Settings..."));
             let _ = AppendMenuW(menu, MF_STRING, HELP, w!("Customization guide"));
             let startup_flag = if startup_enabled() { MF_CHECKED } else { MF_UNCHECKED };
             let hide_flag = if self.cfg.auto_hide { MF_CHECKED } else { MF_UNCHECKED };
@@ -1700,7 +1700,7 @@ impl Dock {
                 self.save_and_apply();
             }
             (CLOSE, Some(i)) => self.items[i].windows.iter().for_each(|w| apps::close(*w)),
-            (CUSTOMIZE, _) => apps::launch("notepad.exe", &format!("\"{}\"", config::config_path().display())),
+            (CUSTOMIZE, _) => crate::settings::open(&self.gfx.engine()),
             (HELP, _) => apps::launch("notepad.exe", &format!("\"{}\"", config::config_dir().join("HOW-TO-CUSTOMIZE.txt").display())),
             (STARTUP, _) => set_startup(!startup_enabled()),
             (AUTOHIDE, _) => {
@@ -1881,11 +1881,11 @@ fn glide(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32,
     }
 }
 
-fn startup_enabled() -> bool {
+pub fn startup_enabled() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
 }
 
-fn set_startup(on: bool) {
+pub fn set_startup(on: bool) {
     unsafe {
         if on {
             let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();

@@ -16,6 +16,7 @@ mod dock;
 mod gfx;
 mod preview;
 mod minanim;
+mod settings;
 mod status;
 mod tray;
 mod snapshot;
@@ -38,6 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 const WM_APP_CONFIG_CHANGED: u32 = WM_APP + 1;
+/// Another copy was started with --settings: open the settings window.
+const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 20;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// A smart-hide check is already scheduled (so window moves don't keep postponing it).
@@ -212,9 +215,16 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             match id {
                 TIMER_REFRESH => for_each_dock(|d| d.refresh()),
                 TIMER_CONFIG => {
+                    let cfg = config::Config::load().0;
+                    if cfg.status_area {
+                        tray::start(hwnd, WM_APP_TRAY);
+                    } else {
+                        tray::stop();
+                    }
                     for_each_dock(|d| d.reload_config());
                     sync_docks();
-                    taskbar::apply(config::Config::load().0.hide_taskbar);
+                    taskbar::apply(cfg.hide_taskbar);
+                    settings::config_changed();
                 }
                 TIMER_TASKBAR => taskbar::rehide(),
                 TIMER_SNAP => unsafe {
@@ -241,6 +251,12 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         },
         WM_APP_TRAY => {
             for_each_dock(|d| d.redraw_status());
+            LRESULT(0)
+        }
+        WM_APP_OPEN_SETTINGS => {
+            if let Some(engine) = ENGINE.with(|e| e.borrow().clone()) {
+                settings::open(&engine);
+            }
             LRESULT(0)
         }
         WM_APP_SYNC_DOCKS => {
@@ -423,7 +439,15 @@ fn main() {
     unsafe {
         // One copy of the app at a time.
         let _mutex = CreateMutexW(None, true, w!("HarborDock.SingleInstance"));
+        let want_settings = std::env::args().any(|a| a.eq_ignore_ascii_case("--settings"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Already running: "HarborDock.exe --settings" opens that copy's settings window.
+            if want_settings {
+                if let Ok(ctl) = FindWindowW(w!("HarborDockController"), None) {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = PostMessageW(ctl, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                }
+            }
             return;
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -494,6 +518,9 @@ fn main() {
             tray::start(ctl, WM_APP_TRAY);
         }
         sync_docks();
+        if want_settings {
+            let _ = PostMessageW(ctl, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+        }
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let ranges = [

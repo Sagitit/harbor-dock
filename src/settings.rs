@@ -1,0 +1,1201 @@
+//! The settings window, in the style of Windows 11's own Settings app (WinUI 3): a Mica window
+//! with a navigation pane, pages of setting cards, toggle switches, sliders and drop-downs, in
+//! the system's light or dark theme and accent colour. It is drawn with the same composition
+//! engine as the dock. Every change is saved to config.json at once and the dock applies it live.
+
+use crate::config::Config;
+use crate::gfx::{Engine, Gfx, v2};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Graphics::SizeInt32;
+use windows::UI::Composition::*;
+use windows::UI::ViewManagement::{UIColorType, UISettings};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+const TIMER_ANIM: usize = 1;
+const TIMER_SAVE: usize = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const NAV_W: f32 = 280.0;
+
+const PAGES: [(&str, &str); 6] = [
+    ("\u{E771}", "Appearance"),
+    ("\u{E713}", "Behaviour"),
+    ("\u{E823}", "Clock & tray"),
+    ("\u{E945}", "Animations"),
+    ("\u{E7F4}", "Displays"),
+    ("\u{E946}", "About"),
+];
+
+/// Dock background presets: id, name, colour, blur.
+const BACKGROUNDS: [(&str, &str, &str, bool); 4] = [
+    ("dark", "Dark glass", "#1C1C1E66", true),
+    ("light", "Light glass", "#F2F2F799", true),
+    ("clear", "Clear glass", "#FFFFFF14", true),
+    ("black", "Solid black", "#000000FF", false),
+];
+
+#[derive(Clone)]
+enum Kind {
+    Toggle,
+    Slider { min: f32, max: f32, step: f32, unit: &'static str, decimals: usize },
+    Choice(Vec<(String, String)>),
+    Button(&'static str),
+    Note,
+}
+
+#[derive(Clone)]
+struct Row {
+    key: &'static str,
+    icon: &'static str,
+    title: String,
+    desc: String,
+    kind: Kind,
+    enabled: bool,
+}
+
+fn row(key: &'static str, icon: &'static str, title: &str, desc: &str, kind: Kind) -> Row {
+    Row { key, icon, title: title.into(), desc: desc.into(), kind, enabled: true }
+}
+
+struct Section {
+    header: Option<&'static str>,
+    rows: Vec<Row>,
+}
+
+/// A card on the page, where it was laid out (unscrolled pixels).
+struct Placed {
+    row: Row,
+    card: D2D_RECT_F,
+    ctl: D2D_RECT_F,
+    title_h: f32,
+    desc_h: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    Nav(usize),
+    Row(usize),
+}
+
+/// What a click asks for that must happen outside the window's own state (menus run their own loop).
+enum Action {
+    Choose { key: &'static str, options: Vec<(String, String)>, current: String, at: POINT },
+    Button(&'static str),
+}
+
+struct Fonts {
+    scale: f32,
+    body: IDWriteTextFormat,
+    caption: IDWriteTextFormat,
+    title: IDWriteTextFormat,
+    section: IDWriteTextFormat,
+    nav_icon: IDWriteTextFormat,
+    card_icon: IDWriteTextFormat,
+    chevron: IDWriteTextFormat,
+}
+
+/// WinUI 3's theme colours.
+struct Pal {
+    text: D2D1_COLOR_F,
+    text2: D2D1_COLOR_F,
+    card: D2D1_COLOR_F,
+    card_stroke: D2D1_COLOR_F,
+    layer: D2D1_COLOR_F,
+    layer_stroke: D2D1_COLOR_F,
+    subtle: D2D1_COLOR_F,
+    subtle_press: D2D1_COLOR_F,
+    ctl: D2D1_COLOR_F,
+    ctl_hover: D2D1_COLOR_F,
+    ctl_press: D2D1_COLOR_F,
+    ctl_stroke: D2D1_COLOR_F,
+    strong: D2D1_COLOR_F,
+    knob_off: D2D1_COLOR_F,
+    knob_on: D2D1_COLOR_F,
+    thumb: D2D1_COLOR_F,
+    thumb_stroke: D2D1_COLOR_F,
+    accent: D2D1_COLOR_F,
+}
+
+fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+fn palette(dark: bool, accent: D2D1_COLOR_F) -> Pal {
+    if dark {
+        Pal {
+            text: rgba(1.0, 1.0, 1.0, 1.0),
+            text2: rgba(1.0, 1.0, 1.0, 0.786),
+            card: rgba(1.0, 1.0, 1.0, 0.051),
+            card_stroke: rgba(0.0, 0.0, 0.0, 0.10),
+            layer: rgba(0.227, 0.227, 0.227, 0.30),
+            layer_stroke: rgba(0.0, 0.0, 0.0, 0.10),
+            subtle: rgba(1.0, 1.0, 1.0, 0.061),
+            subtle_press: rgba(1.0, 1.0, 1.0, 0.042),
+            ctl: rgba(1.0, 1.0, 1.0, 0.061),
+            ctl_hover: rgba(1.0, 1.0, 1.0, 0.084),
+            ctl_press: rgba(1.0, 1.0, 1.0, 0.033),
+            ctl_stroke: rgba(1.0, 1.0, 1.0, 0.07),
+            strong: rgba(1.0, 1.0, 1.0, 0.545),
+            knob_off: rgba(1.0, 1.0, 1.0, 0.786),
+            knob_on: rgba(0.0, 0.0, 0.0, 1.0),
+            thumb: rgba(0.271, 0.271, 0.271, 1.0),
+            thumb_stroke: rgba(1.0, 1.0, 1.0, 0.094),
+            accent,
+        }
+    } else {
+        Pal {
+            text: rgba(0.0, 0.0, 0.0, 0.894),
+            text2: rgba(0.0, 0.0, 0.0, 0.62),
+            card: rgba(1.0, 1.0, 1.0, 0.70),
+            card_stroke: rgba(0.0, 0.0, 0.0, 0.059),
+            layer: rgba(1.0, 1.0, 1.0, 0.5),
+            layer_stroke: rgba(0.0, 0.0, 0.0, 0.059),
+            subtle: rgba(0.0, 0.0, 0.0, 0.037),
+            subtle_press: rgba(0.0, 0.0, 0.0, 0.024),
+            ctl: rgba(1.0, 1.0, 1.0, 0.70),
+            ctl_hover: rgba(0.976, 0.976, 0.976, 0.5),
+            ctl_press: rgba(0.976, 0.976, 0.976, 0.3),
+            ctl_stroke: rgba(0.0, 0.0, 0.0, 0.08),
+            strong: rgba(0.0, 0.0, 0.0, 0.447),
+            knob_off: rgba(0.0, 0.0, 0.0, 0.62),
+            knob_on: rgba(1.0, 1.0, 1.0, 1.0),
+            thumb: rgba(1.0, 1.0, 1.0, 1.0),
+            thumb_stroke: rgba(0.0, 0.0, 0.0, 0.06),
+            accent,
+        }
+    }
+}
+
+/// Dark or light, and the accent colour WinUI uses for that theme.
+fn theme() -> (bool, D2D1_COLOR_F) {
+    let ui = UISettings::new().ok();
+    let dark = ui.as_ref().and_then(|u| u.GetColorValue(UIColorType::Background).ok()).is_none_or(|c| c.R < 128);
+    let kind = if dark { UIColorType::AccentLight2 } else { UIColorType::AccentDark1 };
+    let accent = ui
+        .and_then(|u| u.GetColorValue(kind).ok())
+        .map(|c| rgba(c.R as f32 / 255.0, c.G as f32 / 255.0, c.B as f32 / 255.0, 1.0))
+        .unwrap_or(if dark { rgba(0.6, 0.85, 1.0, 1.0) } else { rgba(0.0, 0.37, 0.72, 1.0) });
+    (dark, accent)
+}
+
+fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: l, top: t, right: r, bottom: b }
+}
+
+fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn shifted(r: &D2D_RECT_F, dy: f32) -> D2D_RECT_F {
+    rect(r.left, r.top + dy, r.right, r.bottom + dy)
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+struct Settings {
+    hwnd: HWND,
+    _gfx: Gfx,
+    surface: CompositionDrawingSurface,
+    _sprite: SpriteVisual,
+    dwrite: IDWriteFactory,
+    fonts: Option<Fonts>,
+    cfg: Config,
+    startup: bool,
+    displays: Vec<String>,
+    page: usize,
+    scroll: f32,
+    scroll_to: f32,
+    max_scroll: f32,
+    content_h: f32,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    dragging: Option<usize>,
+    placed: Vec<Placed>,
+    headers: Vec<(&'static str, f32)>,
+    /// Toggle knobs mid-slide: key and position 0 (off) .. 1 (on).
+    knobs: Vec<(&'static str, f32)>,
+    /// The selection pill in the navigation pane (y, pixels), gliding between items.
+    indicator: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+    dark: bool,
+    accent: D2D1_COLOR_F,
+    last_save: Instant,
+    save_pending: bool,
+    tracking: bool,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Settings>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the open settings window. Does nothing if it's closed or already busy
+/// (a message arriving while a menu is open, for instance).
+fn with<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
+    WIN.with(|w| {
+        let mut b = w.try_borrow_mut().ok()?;
+        b.as_mut().map(f)
+    })
+}
+
+/// Opens the settings window, or brings it to the front if it's already open.
+pub fn open(engine: &Rc<Engine>) {
+    if let Some(h) = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|s| s.hwnd))) {
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+        }
+        return;
+    }
+    let Some(s) = create(engine) else { return };
+    let hwnd = s.hwnd;
+    WIN.with(|w| *w.borrow_mut() = Some(s));
+    with(|s| {
+        s.resize();
+        s.indicator = s.nav_rect(s.page).top + 10.0 * s.s;
+        s.draw();
+    });
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// The config file changed (from here, the dock's menu, or an editor): show the new values.
+pub fn config_changed() {
+    with(|s| {
+        if s.dragging.is_some() || s.save_pending {
+            return;
+        }
+        s.cfg = Config::load().0;
+        s.startup = crate::dock::startup_enabled();
+        s.displays = display_names();
+        s.draw();
+        s.start_anim();
+    });
+}
+
+fn display_names() -> Vec<String> {
+    crate::dock::list_displays()
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let main = if d.primary { ", main" } else { "" };
+            format!("Display {} ({} x {}{main})", i + 1, d.rect.right - d.rect.left, d.rect.bottom - d.rect.top)
+        })
+        .collect()
+}
+
+fn create(engine: &Rc<Engine>) -> Option<Settings> {
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: HINSTANCE(instance.0),
+            lpszClassName: w!("HarborDockSettings"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        });
+        let dpi = GetDpiForSystem() as f32 / 96.0;
+        let mut wa = RECT::default();
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let (w, h) = (((1040.0 * dpi) as i32).min(wa.right - wa.left), ((720.0 * dpi) as i32).min(wa.bottom - wa.top));
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            w!("HarborDockSettings"),
+            w!("Harbor Dock Settings"),
+            WS_OVERLAPPEDWINDOW,
+            wa.left + (wa.right - wa.left - w) / 2,
+            wa.top + (wa.bottom - wa.top - h) / 2,
+            w,
+            h,
+            None,
+            None,
+            HINSTANCE(instance.0),
+            None,
+        )
+        .ok()?;
+        let (dark, accent) = theme();
+        apply_window_theme(hwnd, dark);
+        // Mica: the window's backdrop is the desktop wallpaper, softly blurred and tinted.
+        let mica = DWMSBT_MAINWINDOW;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &mica as *const _ as *const _, 4);
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 });
+        let gfx = Gfx::new(engine, hwnd).ok()?;
+        let surface = gfx.new_surface(1.0, 1.0).ok()?;
+        let brush = gfx.compositor.CreateSurfaceBrushWithSurface(&surface).ok()?;
+        let _ = brush.SetStretch(CompositionStretch::None);
+        let _ = brush.SetHorizontalAlignmentRatio(0.0);
+        let _ = brush.SetVerticalAlignmentRatio(0.0);
+        let sprite = gfx.compositor.CreateSpriteVisual().ok()?;
+        let _ = sprite.SetBrush(&brush);
+        let _ = sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0));
+        gfx.root.Children().ok()?.InsertAtTop(&sprite).ok()?;
+        let dwrite = gfx.dwrite();
+        Some(Settings {
+            hwnd,
+            _gfx: gfx,
+            surface,
+            _sprite: sprite,
+            dwrite,
+            fonts: None,
+            cfg: Config::load().0,
+            startup: crate::dock::startup_enabled(),
+            displays: display_names(),
+            page: 0,
+            scroll: 0.0,
+            scroll_to: 0.0,
+            max_scroll: 0.0,
+            content_h: 0.0,
+            hover: None,
+            pressed: None,
+            dragging: None,
+            placed: Vec::new(),
+            headers: Vec::new(),
+            knobs: Vec::new(),
+            indicator: 0.0,
+            w: 0.0,
+            h: 0.0,
+            s: dpi,
+            dark,
+            accent,
+            last_save: Instant::now(),
+            save_pending: false,
+            tracking: false,
+        })
+    }
+}
+
+fn apply_window_theme(hwnd: HWND, dark: bool) {
+    let v = BOOL(dark as i32);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4);
+    }
+}
+
+impl Settings {
+    // ------------------------------------------------------------------ values
+
+    fn get_bool(&self, key: &str) -> bool {
+        let c = &self.cfg;
+        match key {
+            "show_labels" => c.show_labels,
+            "auto_hide" => c.auto_hide,
+            "smart_hide" => c.smart_hide,
+            "hide_in_fullscreen" => c.hide_in_fullscreen,
+            "show_running_apps" => c.show_running_apps,
+            "window_previews" => c.window_previews,
+            "startup" => self.startup,
+            "status_area" => c.status_area,
+            "hide_taskbar" => c.hide_taskbar,
+            "magic_lamp" => c.magic_lamp,
+            "bounce_on_launch" => c.bounce_on_launch,
+            "only_this_display_apps" => c.only_this_display_apps,
+            _ => false,
+        }
+    }
+
+    fn set_bool(&mut self, key: &str, v: bool) {
+        let c = &mut self.cfg;
+        match key {
+            "show_labels" => c.show_labels = v,
+            "auto_hide" => c.auto_hide = v,
+            "smart_hide" => c.smart_hide = v,
+            "hide_in_fullscreen" => c.hide_in_fullscreen = v,
+            "show_running_apps" => c.show_running_apps = v,
+            "window_previews" => c.window_previews = v,
+            "status_area" => c.status_area = v,
+            "hide_taskbar" => c.hide_taskbar = v,
+            "magic_lamp" => c.magic_lamp = v,
+            "bounce_on_launch" => c.bounce_on_launch = v,
+            "only_this_display_apps" => c.only_this_display_apps = v,
+            "startup" => {
+                crate::dock::set_startup(v);
+                self.startup = v;
+                return;
+            }
+            _ => return,
+        }
+        self.save(false);
+    }
+
+    fn get_num(&self, key: &str) -> f32 {
+        let c = &self.cfg;
+        match key {
+            "icon_size" => c.icon_size,
+            "magnification" => c.magnification,
+            "magnify_range" => c.magnify_range,
+            "corner_radius" => c.corner_radius,
+            "spacing" => c.spacing,
+            "bottom_margin" => c.bottom_margin,
+            "animation_ms" => c.animation_ms as f32,
+            "auto_hide_delay_ms" => c.auto_hide_delay_ms as f32,
+            _ => 0.0,
+        }
+    }
+
+    fn set_num(&mut self, key: &str, v: f32) {
+        let c = &mut self.cfg;
+        match key {
+            "icon_size" => c.icon_size = v,
+            "magnification" => c.magnification = v,
+            "magnify_range" => c.magnify_range = v,
+            "corner_radius" => c.corner_radius = v,
+            "spacing" => c.spacing = v,
+            "bottom_margin" => c.bottom_margin = v,
+            "animation_ms" => c.animation_ms = v as u32,
+            "auto_hide_delay_ms" => c.auto_hide_delay_ms = v as u32,
+            _ => {}
+        }
+    }
+
+    fn get_choice(&self, key: &str) -> String {
+        let c = &self.cfg;
+        match key {
+            "icon_shape" => c.icon_shape.trim().to_lowercase(),
+            "background" => BACKGROUNDS
+                .iter()
+                .find(|b| b.2.eq_ignore_ascii_case(c.background_color.trim()))
+                .map_or("custom".into(), |b| b.0.to_string()),
+            "display" => {
+                let d = c.display.trim().to_lowercase();
+                if d == "all" || d.parse::<usize>().is_ok_and(|n| n >= 1 && n <= self.displays.len()) { d } else { "main".into() }
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn set_choice(&mut self, key: &str, v: &str) {
+        match key {
+            "icon_shape" => self.cfg.icon_shape = v.into(),
+            "background" => {
+                let Some(b) = BACKGROUNDS.iter().find(|b| b.0 == v) else { return };
+                self.cfg.background_color = b.2.into();
+                self.cfg.background_blur = b.3;
+            }
+            "display" => self.cfg.display = v.into(),
+            _ => return,
+        }
+        self.save(false);
+    }
+
+    /// Saves the settings; while a slider is dragged, at most every 120 ms.
+    fn save(&mut self, throttle: bool) {
+        if throttle && self.last_save.elapsed().as_millis() < 120 {
+            if !self.save_pending {
+                self.save_pending = true;
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_SAVE, 130, None);
+                }
+            }
+            return;
+        }
+        self.save_pending = false;
+        self.cfg.save();
+        self.last_save = Instant::now();
+    }
+
+    // ------------------------------------------------------------------ pages
+
+    fn sections(&self) -> Vec<Section> {
+        use Kind::*;
+        let px = |min: f32, max: f32| Slider { min, max, step: 1.0, unit: " px", decimals: 0 };
+        match self.page {
+            0 => {
+                let mut backgrounds: Vec<(String, String)> = BACKGROUNDS.iter().map(|b| (b.0.to_string(), b.1.to_string())).collect();
+                if self.get_choice("background") == "custom" {
+                    backgrounds.push(("custom".into(), "Custom (from the settings file)".into()));
+                }
+                vec![
+                    Section {
+                        header: None,
+                        rows: vec![
+                            row("icon_size", "\u{E71D}", "Icon size", "How big the app icons are", px(32.0, 96.0)),
+                            row("magnification", "\u{E71E}", "Magnification", "How much the icon under the mouse grows", Slider { min: 1.0, max: 3.0, step: 0.05, unit: "×", decimals: 2 }),
+                            row("magnify_range", "\u{E8A9}", "Magnification spread", "How many neighbouring icons grow with it", Slider { min: 1.0, max: 5.0, step: 0.25, unit: " icons", decimals: 2 }),
+                        ],
+                    },
+                    Section {
+                        header: Some("Look"),
+                        rows: vec![
+                            row(
+                                "icon_shape",
+                                "\u{E790}",
+                                "Icon shape",
+                                "Give every app icon the same outline",
+                                Choice(vec![
+                                    ("squircle".into(), "Rounded square".into()),
+                                    ("circle".into(), "Circle".into()),
+                                    ("original".into(), "Original icons".into()),
+                                ]),
+                            ),
+                            row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock", Choice(backgrounds)),
+                            row("corner_radius", "\u{E81E}", "Corner roundness", "", px(0.0, 40.0)),
+                            row("spacing", "\u{E7C4}", "Space between icons", "", px(0.0, 30.0)),
+                            row("bottom_margin", "\u{E740}", "Gap below the dock", "Distance from the bottom of the screen", px(0.0, 60.0)),
+                            row("show_labels", "\u{E8EC}", "Show app names", "Show the name above the icon under the mouse", Toggle),
+                        ],
+                    },
+                ]
+            }
+            1 => {
+                let auto = self.cfg.auto_hide;
+                vec![
+                    Section {
+                        header: Some("Hiding"),
+                        rows: vec![
+                            row("auto_hide", "\u{E7C4}", "Automatically hide the dock", "Push the mouse to the bottom edge of the screen to bring it back", Toggle),
+                            Row { enabled: auto, ..row("smart_hide", "\u{E7C4}", "Only hide when a window is in the way", "When nothing covers the dock, it stays visible", Toggle) },
+                            Row {
+                                enabled: auto,
+                                ..row("auto_hide_delay_ms", "\u{E916}", "Hide delay", "How long to wait after the mouse leaves", Slider { min: 0.0, max: 2000.0, step: 50.0, unit: " ms", decimals: 0 })
+                            },
+                            row("hide_in_fullscreen", "\u{E740}", "Hide during full-screen apps", "Games and videos get the whole screen", Toggle),
+                        ],
+                    },
+                    Section {
+                        header: Some("Apps"),
+                        rows: vec![
+                            row("show_running_apps", "\u{E71D}", "Show open apps that aren't pinned", "They appear after a divider", Toggle),
+                            row("window_previews", "\u{E890}", "Window previews", "Rest the mouse on an open app to see each of its windows", Toggle),
+                            row("startup", "\u{E7E8}", "Start with Windows", "Open Harbor Dock when you sign in", Toggle),
+                        ],
+                    },
+                ]
+            }
+            2 => vec![
+                Section {
+                    header: None,
+                    rows: vec![
+                        row("status_area", "\u{E823}", "Show clock and tray icons", "Time, date, tray icons, network, sound and battery at the right end of the dock", Toggle),
+                        row("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "It comes back when you quit Harbor Dock", Toggle),
+                    ],
+                },
+                Section {
+                    header: Some("Tips"),
+                    rows: vec![row(
+                        "tips",
+                        "\u{E946}",
+                        "Using the clock and tray",
+                        "Click the clock for notifications and the calendar. Click the network or volume icons for Quick Settings, or scroll over them to change the volume. Right-click either one for more.",
+                        Note,
+                    )],
+                },
+            ],
+            3 => vec![Section {
+                header: None,
+                rows: vec![
+                    row("magic_lamp", "\u{E945}", "Magic-lamp minimize", "Windows pour into their dock icon when minimized, and back out when restored", Toggle),
+                    row("bounce_on_launch", "\u{E768}", "Bounce when opening an app", "", Toggle),
+                    row("animation_ms", "\u{E916}", "Animation length", "Lower is snappier, 0 turns animations off", Slider { min: 0.0, max: 400.0, step: 10.0, unit: " ms", decimals: 0 }),
+                ],
+            }],
+            4 => {
+                let mut options = vec![("main".to_string(), "Main display".to_string()), ("all".to_string(), "All displays".to_string())];
+                for (i, name) in self.displays.iter().enumerate() {
+                    options.push(((i + 1).to_string(), name.clone()));
+                }
+                let all = self.get_choice("display") == "all" && self.displays.len() > 1;
+                vec![Section {
+                    header: None,
+                    rows: vec![
+                        row("display", "\u{E7F4}", "Show the dock on", "", Choice(options)),
+                        Row { enabled: all, ..row("only_this_display_apps", "\u{E7F4}", "Each dock shows only apps on its display", "With the dock on all displays", Toggle) },
+                    ],
+                }]
+            }
+            _ => vec![
+                Section {
+                    header: None,
+                    rows: vec![row("about", "\u{E946}", &format!("Harbor Dock {}", env!("CARGO_PKG_VERSION")), "A lightweight macOS-style dock for Windows", Note)],
+                },
+                Section {
+                    header: Some("More"),
+                    rows: vec![
+                        row("open_file", "\u{E8E5}", "Settings file", "Every option, including your pinned apps, is in config.json", Button("Open")),
+                        row("guide", "\u{E897}", "Customization guide", "What each setting in the file does", Button("Open")),
+                        row("quit", "\u{E7E8}", "Quit Harbor Dock", "The Windows taskbar comes back", Button("Quit")),
+                    ],
+                },
+            ],
+        }
+    }
+
+    // ------------------------------------------------------------------ layout
+
+    fn nav_rect(&self, i: usize) -> D2D_RECT_F {
+        let s = self.s;
+        let top = 8.0 * s + i as f32 * 40.0 * s;
+        rect(6.0 * s, top, NAV_W * s - 6.0 * s, top + 36.0 * s)
+    }
+
+    fn resize(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+            self.s = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+        }
+        self.w = (rc.right - rc.left).max(1) as f32;
+        self.h = (rc.bottom - rc.top).max(1) as f32;
+        let _ = self.surface.Resize(SizeInt32 { Width: self.w as i32, Height: self.h as i32 });
+    }
+
+    fn ensure_fonts(&mut self) -> Result<()> {
+        if self.fonts.as_ref().is_some_and(|f| f.scale == self.s) {
+            return Ok(());
+        }
+        let s = self.s;
+        let mk = |family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| unsafe {
+            self.dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))
+        };
+        let text = w!("Segoe UI Variable Text");
+        let icons = w!("Segoe Fluent Icons");
+        self.fonts = Some(Fonts {
+            scale: s,
+            body: mk(text, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
+            caption: mk(text, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
+            title: mk(w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0)?,
+            section: mk(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
+            nav_icon: mk(icons, DWRITE_FONT_WEIGHT_NORMAL, 16.0)?,
+            card_icon: mk(icons, DWRITE_FONT_WEIGHT_NORMAL, 20.0)?,
+            chevron: mk(icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
+        });
+        Ok(())
+    }
+
+    fn measure(&self, text: &str, f: &IDWriteTextFormat, width: f32) -> f32 {
+        unsafe {
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide(text), f, width.max(1.0), 10_000.0) else { return 0.0 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = layout.GetMetrics(&mut m);
+            m.height
+        }
+    }
+
+    fn layout(&mut self) {
+        let s = self.s;
+        let sections = self.sections();
+        let left = NAV_W * s + 40.0 * s;
+        let card_w = (self.w - left - 40.0 * s).clamp(240.0 * s, 1000.0 * s);
+        let mut y = 28.0 * s + 40.0 * s + 20.0 * s;
+        let mut placed = Vec::new();
+        let mut headers = Vec::new();
+        let Some(fonts) = self.fonts.as_ref() else { return };
+        for (k, sec) in sections.into_iter().enumerate() {
+            if let Some(hd) = sec.header {
+                if k > 0 {
+                    y += 18.0 * s;
+                }
+                headers.push((hd, y));
+                y += 28.0 * s;
+            }
+            for r in sec.rows {
+                let ctl_w = match r.kind {
+                    Kind::Toggle => 110.0,
+                    Kind::Slider { .. } => 300.0,
+                    Kind::Choice(_) => 240.0,
+                    Kind::Button(_) => 140.0,
+                    Kind::Note => 0.0,
+                } * s;
+                let text_w = card_w - 58.0 * s - 16.0 * s - ctl_w - if ctl_w > 0.0 { 24.0 * s } else { 0.0 };
+                let title_h = self.measure(&r.title, &fonts.body, text_w);
+                let desc_h = if r.desc.is_empty() { 0.0 } else { self.measure(&r.desc, &fonts.caption, text_w) };
+                let text_h = title_h + if desc_h > 0.0 { desc_h + s } else { 0.0 };
+                let card_h = (text_h + 28.0 * s).max(if desc_h > 0.0 { 68.0 } else { 56.0 } * s).round();
+                let card = rect(left, y, left + card_w, y + card_h);
+                let (cy, xr) = (y + card_h / 2.0, card.right - 16.0 * s);
+                let ctl = match r.kind {
+                    Kind::Toggle => rect(xr - 110.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
+                    Kind::Slider { .. } => rect(xr - 200.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
+                    Kind::Choice(_) => rect(xr - 240.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
+                    Kind::Button(_) => rect(xr - 120.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
+                    Kind::Note => rect(0.0, 0.0, 0.0, 0.0),
+                };
+                placed.push(Placed { row: r, card, ctl, title_h, desc_h });
+                y += card_h + 4.0 * s;
+            }
+        }
+        self.placed = placed;
+        self.headers = headers;
+        self.content_h = y + 36.0 * s;
+        self.max_scroll = (self.content_h - self.h).max(0.0);
+        self.scroll_to = self.scroll_to.clamp(0.0, self.max_scroll);
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        let s = self.s;
+        if x < NAV_W * s {
+            return (0..PAGES.len()).find(|&i| inside(&self.nav_rect(i), x, y)).map(Hit::Nav);
+        }
+        self.placed.iter().position(|p| {
+            if !p.row.enabled || matches!(p.row.kind, Kind::Note) {
+                return false;
+            }
+            let mut r = shifted(&p.ctl, -self.scroll);
+            if matches!(p.row.kind, Kind::Slider { .. }) {
+                r.left -= 8.0 * s;
+                r.right += 8.0 * s;
+            }
+            inside(&r, x, y)
+        })
+        .map(Hit::Row)
+    }
+
+    // ------------------------------------------------------------------ input
+
+    fn on_move(&mut self, x: f32, y: f32) {
+        if !self.tracking {
+            self.tracking = true;
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        }
+        if let Some(i) = self.dragging {
+            self.slide_to(i, x);
+            self.save(true);
+            self.draw();
+            return;
+        }
+        let h = self.hit(x, y);
+        if h != self.hover {
+            self.hover = h;
+            self.draw();
+        }
+    }
+
+    fn on_leave(&mut self) {
+        self.tracking = false;
+        if self.dragging.is_none() && self.hover.is_some() {
+            self.hover = None;
+            self.draw();
+        }
+    }
+
+    fn on_down(&mut self, x: f32, y: f32) {
+        self.pressed = self.hit(x, y);
+        if let Some(Hit::Row(i)) = self.pressed {
+            if matches!(self.placed[i].row.kind, Kind::Slider { .. }) {
+                self.dragging = Some(i);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.slide_to(i, x);
+            }
+        }
+        self.draw();
+    }
+
+    fn on_up(&mut self, x: f32, y: f32) -> Option<Action> {
+        let pressed = self.pressed.take();
+        if self.dragging.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.save(false);
+            self.hover = self.hit(x, y);
+            self.draw();
+            return None;
+        }
+        let mut action = None;
+        if pressed.is_some() && pressed == self.hit(x, y) {
+            match pressed {
+                Some(Hit::Nav(i)) if i != self.page => {
+                    self.page = i;
+                    self.scroll = 0.0;
+                    self.scroll_to = 0.0;
+                    self.hover = None;
+                    self.start_anim();
+                }
+                Some(Hit::Row(i)) => {
+                    let (key, kind, ctl) = (self.placed[i].row.key, self.placed[i].row.kind.clone(), self.placed[i].ctl);
+                    match kind {
+                        Kind::Toggle => {
+                            let was = self.get_bool(key);
+                            if !self.knobs.iter().any(|k| k.0 == key) {
+                                self.knobs.push((key, was as u8 as f32));
+                            }
+                            self.set_bool(key, !was);
+                            self.start_anim();
+                        }
+                        Kind::Choice(options) => {
+                            let r = shifted(&ctl, -self.scroll);
+                            let mut at = POINT { x: r.left as i32, y: r.bottom as i32 + (2.0 * self.s) as i32 };
+                            unsafe {
+                                let _ = ClientToScreen(self.hwnd, &mut at);
+                            }
+                            action = Some(Action::Choose { key, options, current: self.get_choice(key), at });
+                        }
+                        Kind::Button(_) => action = Some(Action::Button(key)),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.draw();
+        action
+    }
+
+    fn slide_to(&mut self, i: usize, x: f32) {
+        let p = &self.placed[i];
+        let Kind::Slider { min, max, step, .. } = p.row.kind else { return };
+        let (x0, x1) = (p.ctl.left + 10.0 * self.s, p.ctl.right - 10.0 * self.s);
+        let frac = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let v = ((min + frac * (max - min)) / step).round() * step;
+        let key = p.row.key;
+        self.set_num(key, v.clamp(min, max));
+    }
+
+    fn on_wheel(&mut self, delta: i16) {
+        self.scroll_to = (self.scroll_to - delta as f32 / 120.0 * 96.0 * self.s).clamp(0.0, self.max_scroll);
+        self.start_anim();
+    }
+
+    fn start_anim(&self) {
+        unsafe {
+            SetTimer(self.hwnd, TIMER_ANIM, 15, None);
+        }
+    }
+
+    /// One animation frame: knobs slide, the selection pill glides, scrolling eases.
+    fn tick(&mut self) {
+        let mut busy = false;
+        let mut ease = |v: &mut f32, target: f32, snap: f32| {
+            let d = target - *v;
+            if d.abs() < snap {
+                *v = target;
+            } else {
+                *v += d * 0.28;
+                busy = true;
+            }
+        };
+        let targets: Vec<f32> = self.knobs.iter().map(|k| self.get_bool(k.0) as u8 as f32).collect();
+        for (k, t) in self.knobs.iter_mut().zip(targets) {
+            ease(&mut k.1, t, 0.01);
+        }
+        let pill = self.nav_rect(self.page).top + 10.0 * self.s;
+        ease(&mut self.indicator, pill, 0.5);
+        ease(&mut self.scroll, self.scroll_to, 0.5);
+        self.knobs.retain(|k| k.1 != 0.0 && k.1 != 1.0);
+        self.draw();
+        if !busy {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            }
+        }
+    }
+
+    fn knob(&self, key: &str) -> f32 {
+        self.knobs.iter().find(|k| k.0 == key).map_or(self.get_bool(key) as u8 as f32, |k| k.1)
+    }
+
+    // ------------------------------------------------------------------ drawing
+
+    fn draw(&mut self) {
+        if self.ensure_fonts().is_err() {
+            return;
+        }
+        self.layout();
+        let _ = self.paint();
+    }
+
+    fn paint(&self) -> Result<()> {
+        let s = self.s;
+        let pal = palette(self.dark, self.accent);
+        let Some(f) = self.fonts.as_ref() else { return Ok(()) };
+        unsafe {
+            let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
+            let mut off = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32));
+            ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+            let result = (|| -> Result<()> {
+                let brush = |c: D2D1_COLOR_F, a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { a: c.a * a, ..c }, None);
+                let fill_rr = |r: D2D_RECT_F, rad: f32, c: D2D1_COLOR_F, a: f32| -> Result<()> {
+                    ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &brush(c, a)?);
+                    Ok(())
+                };
+                let stroke_rr = |r: D2D_RECT_F, rad: f32, c: D2D1_COLOR_F, a: f32| -> Result<()> {
+                    let h = 0.5 * s.max(1.0).round();
+                    let r = rect(r.left + h, r.top + h, r.right - h, r.bottom - h);
+                    ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &brush(c, a)?, s.max(1.0).round(), None);
+                    Ok(())
+                };
+                let circle = |x: f32, y: f32, r: f32, c: D2D1_COLOR_F, a: f32| -> Result<()> {
+                    ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r, radiusY: r }, &brush(c, a)?);
+                    Ok(())
+                };
+                let text = |t: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F, a: f32, align: DWRITE_TEXT_ALIGNMENT, centre_v: bool| -> Result<()> {
+                    fmt.SetTextAlignment(align)?;
+                    fmt.SetParagraphAlignment(if centre_v { DWRITE_PARAGRAPH_ALIGNMENT_CENTER } else { DWRITE_PARAGRAPH_ALIGNMENT_NEAR })?;
+                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                    ctx.DrawText(&wide(t), fmt, &r, &brush(c, a)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    Ok(())
+                };
+                let lead = DWRITE_TEXT_ALIGNMENT_LEADING;
+                let centre = DWRITE_TEXT_ALIGNMENT_CENTER;
+                let trail = DWRITE_TEXT_ALIGNMENT_TRAILING;
+
+                // Navigation pane, straight on the Mica.
+                for (i, (icon, name)) in PAGES.iter().enumerate() {
+                    let r = self.nav_rect(i);
+                    let hovered = self.hover == Some(Hit::Nav(i));
+                    if i == self.page || hovered {
+                        let c = if self.pressed == Some(Hit::Nav(i)) { pal.subtle_press } else { pal.subtle };
+                        fill_rr(r, 4.0 * s, c, 1.0)?;
+                    }
+                    text(icon, &f.nav_icon, rect(r.left + 12.0 * s, r.top, r.left + 36.0 * s, r.bottom), pal.text, 1.0, centre, true)?;
+                    text(name, &f.body, rect(r.left + 48.0 * s, r.top, r.right, r.bottom), pal.text, 1.0, lead, true)?;
+                }
+                let pill_x = self.nav_rect(0).left;
+                fill_rr(rect(pill_x, self.indicator, pill_x + 3.0 * s, self.indicator + 16.0 * s), 1.5 * s, pal.accent, 1.0)?;
+
+                // The content layer, with WinUI's rounded top-left corner.
+                let nav_w = NAV_W * s;
+                let layer = rect(nav_w, 0.0, self.w + 16.0 * s, self.h + 16.0 * s);
+                fill_rr(layer, 8.0 * s, pal.layer, 1.0)?;
+                stroke_rr(layer, 8.0 * s, pal.layer_stroke, 1.0)?;
+                ctx.PushAxisAlignedClip(&rect(nav_w + 1.0, 1.0, self.w, self.h), D2D1_ANTIALIAS_MODE_ALIASED);
+                let dy = -self.scroll;
+                let left = nav_w + 40.0 * s;
+                text(PAGES[self.page].1, &f.title, rect(left, 28.0 * s + dy, self.w, 68.0 * s + dy), pal.text, 1.0, lead, true)?;
+                for (hd, y) in &self.headers {
+                    text(hd, &f.section, rect(left, y + dy, self.w, y + 20.0 * s + dy), pal.text, 1.0, lead, false)?;
+                }
+                for (i, p) in self.placed.iter().enumerate() {
+                    let card = shifted(&p.card, dy);
+                    if card.bottom < 0.0 || card.top > self.h {
+                        continue;
+                    }
+                    let a = if p.row.enabled { 1.0 } else { 0.4 };
+                    fill_rr(card, 4.0 * s, pal.card, 1.0)?;
+                    stroke_rr(card, 4.0 * s, pal.card_stroke, 1.0)?;
+                    text(p.row.icon, &f.card_icon, rect(card.left + 14.0 * s, card.top, card.left + 44.0 * s, card.bottom), pal.text, a, centre, true)?;
+                    let ctl = shifted(&p.ctl, dy);
+                    let text_right = if matches!(p.row.kind, Kind::Note) { card.right - 16.0 * s } else { ctl.left - 24.0 * s };
+                    let text_right = match p.row.kind {
+                        Kind::Slider { .. } => text_right - 90.0 * s,
+                        _ => text_right,
+                    };
+                    let text_h = p.title_h + if p.desc_h > 0.0 { p.desc_h + s } else { 0.0 };
+                    let ty = card.top + ((card.bottom - card.top) - text_h) / 2.0;
+                    text(&p.row.title, &f.body, rect(card.left + 58.0 * s, ty, text_right, ty + p.title_h + 2.0), pal.text, a, lead, false)?;
+                    if p.desc_h > 0.0 {
+                        let dy2 = ty + p.title_h + s;
+                        text(&p.row.desc, &f.caption, rect(card.left + 58.0 * s, dy2, text_right, dy2 + p.desc_h + 2.0), pal.text2, a, lead, false)?;
+                    }
+                    let hovered = self.hover == Some(Hit::Row(i));
+                    let pressed = self.pressed == Some(Hit::Row(i));
+                    let cy = (ctl.top + ctl.bottom) / 2.0;
+                    match &p.row.kind {
+                        Kind::Toggle => {
+                            let on = self.get_bool(p.row.key);
+                            let t = self.knob(p.row.key);
+                            let sw = rect(ctl.right - 40.0 * s, cy - 10.0 * s, ctl.right, cy + 10.0 * s);
+                            text(if on { "On" } else { "Off" }, &f.body, rect(ctl.left, ctl.top, sw.left - 12.0 * s, ctl.bottom), pal.text, a, trail, true)?;
+                            if t > 0.5 {
+                                fill_rr(sw, 10.0 * s, pal.accent, a)?;
+                            } else {
+                                fill_rr(sw, 10.0 * s, if hovered { pal.subtle } else { rgba(0.0, 0.0, 0.0, 0.0) }, a)?;
+                                stroke_rr(sw, 10.0 * s, pal.strong, a)?;
+                            }
+                            let r = if pressed { 7.5 } else if hovered { 7.0 } else { 6.0 } * s;
+                            let kx = sw.left + 10.0 * s + t * 20.0 * s;
+                            circle(kx, cy, r, if t > 0.5 { pal.knob_on } else { pal.knob_off }, a)?;
+                        }
+                        Kind::Slider { min, max, unit, decimals, .. } => {
+                            let v = self.get_num(p.row.key);
+                            let label = format!("{v:.prec$}{unit}", prec = *decimals);
+                            text(&label, &f.body, rect(ctl.left - 100.0 * s, ctl.top, ctl.left - 12.0 * s, ctl.bottom), pal.text2, a, trail, true)?;
+                            let (x0, x1) = (ctl.left + 10.0 * s, ctl.right - 10.0 * s);
+                            let frac = ((v - min) / (max - min)).clamp(0.0, 1.0);
+                            let tx = x0 + frac * (x1 - x0);
+                            fill_rr(rect(x0, cy - 2.0 * s, x1, cy + 2.0 * s), 2.0 * s, pal.strong, a)?;
+                            fill_rr(rect(x0, cy - 2.0 * s, tx, cy + 2.0 * s), 2.0 * s, pal.accent, a)?;
+                            circle(tx, cy, 10.0 * s, pal.thumb_stroke, a)?;
+                            circle(tx, cy, 9.0 * s, pal.thumb, a)?;
+                            let dragging = self.dragging == Some(i);
+                            let inner = if dragging || pressed { 5.0 } else if hovered { 7.0 } else { 6.0 } * s;
+                            circle(tx, cy, inner, pal.accent, a)?;
+                        }
+                        Kind::Choice(options) => {
+                            let c = if pressed { pal.ctl_press } else if hovered { pal.ctl_hover } else { pal.ctl };
+                            fill_rr(ctl, 4.0 * s, c, a)?;
+                            stroke_rr(ctl, 4.0 * s, pal.ctl_stroke, a)?;
+                            let cur = self.get_choice(p.row.key);
+                            let label = options.iter().find(|o| o.0 == cur).map_or(cur.clone(), |o| o.1.clone());
+                            text(&label, &f.body, rect(ctl.left + 12.0 * s, ctl.top, ctl.right - 36.0 * s, ctl.bottom), pal.text, a, lead, true)?;
+                            text("\u{E70D}", &f.chevron, rect(ctl.right - 36.0 * s, ctl.top, ctl.right - 8.0 * s, ctl.bottom), pal.text2, a, centre, true)?;
+                        }
+                        Kind::Button(label) => {
+                            let c = if pressed { pal.ctl_press } else if hovered { pal.ctl_hover } else { pal.ctl };
+                            fill_rr(ctl, 4.0 * s, c, a)?;
+                            stroke_rr(ctl, 4.0 * s, pal.ctl_stroke, a)?;
+                            text(label, &f.body, ctl, pal.text, a, centre, true)?;
+                        }
+                        Kind::Note => {}
+                    }
+                }
+                // A slim scroll bar when the page is taller than the window.
+                if self.max_scroll > 0.0 {
+                    let track = self.h - 8.0 * s;
+                    let bar = (track * self.h / self.content_h).max(24.0 * s);
+                    let y = 4.0 * s + (track - bar) * (self.scroll / self.max_scroll);
+                    fill_rr(rect(self.w - 6.0 * s, y, self.w - 4.0 * s, y + bar), 1.0 * s, pal.strong, 0.8)?;
+                }
+                ctx.PopAxisAlignedClip();
+                Ok(())
+            })();
+            interop.EndDraw()?;
+            result
+        }
+    }
+}
+
+/// Shows a drop-down's choices as a menu under it; returns the one picked.
+fn choose(hwnd: HWND, options: &[(String, String)], current: &str, at: POINT) -> Option<String> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (k, (value, label)) in options.iter().enumerate() {
+            let flags = if value == current { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, k + 1, &HSTRING::from(label.as_str()));
+        }
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, hwnd, None);
+        let _ = DestroyMenu(menu);
+        (cmd.0 as usize).checked_sub(1).and_then(|k| options.get(k)).map(|o| o.0.clone())
+    }
+}
+
+fn run(hwnd: HWND, action: Action) {
+    match action {
+        Action::Choose { key, options, current, at } => {
+            if let Some(v) = choose(hwnd, &options, &current, at) {
+                with(|s| {
+                    s.set_choice(key, &v);
+                    s.draw();
+                });
+            }
+        }
+        Action::Button("open_file") => crate::apps::launch("notepad.exe", &format!("\"{}\"", crate::config::config_path().display())),
+        Action::Button("guide") => {
+            crate::config::write_help_file();
+            crate::apps::launch("notepad.exe", &format!("\"{}\"", crate::config::config_dir().join("HOW-TO-CUSTOMIZE.txt").display()));
+        }
+        Action::Button("quit") => unsafe { PostQuitMessage(0) },
+        Action::Button(_) => {}
+    }
+}
+
+fn xy(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_SIZE => {
+                with(|s| {
+                    s.resize();
+                    s.draw();
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = xy(lp);
+                with(|s| s.on_move(x, y));
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                with(|s| s.on_leave());
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = xy(lp);
+                with(|s| s.on_down(x, y));
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = xy(lp);
+                if let Some(action) = with(|s| s.on_up(x, y)).flatten() {
+                    run(hwnd, action);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
+                with(|s| s.on_wheel(delta));
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                match wp.0 {
+                    TIMER_ANIM => {
+                        with(|s| s.tick());
+                    }
+                    TIMER_SAVE => {
+                        let _ = KillTimer(hwnd, TIMER_SAVE);
+                        with(|s| {
+                            if s.save_pending {
+                                s.save(false);
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                // Light/dark theme or accent colour changed.
+                with(|s| {
+                    let (dark, accent) = theme();
+                    s.dark = dark;
+                    s.accent = accent;
+                    apply_window_theme(hwnd, dark);
+                    s.draw();
+                });
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_DPICHANGED => {
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+                let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                mmi.ptMinTrackSize = POINT { x: (760.0 * s) as i32, y: (480.0 * s) as i32 };
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_DESTROY => {
+                let old = WIN.with(|w| w.try_borrow_mut().ok().and_then(|mut w| w.take()));
+                drop(old);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}

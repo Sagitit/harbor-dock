@@ -44,8 +44,12 @@ engine (the same GPU animation layer WinUI is built on).
 
 ## Customizing
 
-Right-click the dock and choose **Customize dock…**. Change a value in the settings file and save it;
-the dock updates immediately. **Customization guide** explains every setting.
+Right-click the dock and choose **Settings…** (or run `HarborDock.exe --settings`). The settings
+window follows Windows 11's own Settings app (Mica, light/dark theme, your accent colour), with pages
+for appearance, hiding, the clock and tray, animations and displays. Every change applies instantly.
+
+Everything is also in a plain settings file you can edit (About → Settings file), and the
+**Customization guide** explains every setting in it.
 
 Settings are stored in `%APPDATA%\HarborDock\config.json`.
 

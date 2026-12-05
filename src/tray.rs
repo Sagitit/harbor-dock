@@ -59,6 +59,9 @@ thread_local! {
 /// Opens the tray window. `notify`/`msg` are posted whenever the icons change.
 pub fn start(notify: HWND, msg: u32) {
     NOTIFY.with(|n| n.set((notify.0 as isize, msg)));
+    if HOST.with(|h| h.get()) != 0 {
+        return;
+    }
     unsafe {
         let Ok(instance) = GetModuleHandleW(None) else { return };
         RegisterClassW(&WNDCLASSW {

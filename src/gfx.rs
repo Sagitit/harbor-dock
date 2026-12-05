@@ -130,6 +130,11 @@ impl Gfx {
         self.engine.clone()
     }
 
+    /// The text engine, for windows that draw their own text (the settings window).
+    pub fn dwrite(&self) -> IDWriteFactory {
+        self.engine.dwrite.clone()
+    }
+
     /// Draws the contents of the window-preview panel (the acrylic panel itself is made of
     /// composition visuals): a highlight behind the hovered window, each window's title, and a
     /// WinUI-style close button on the hovered one. The live pictures are laid on top by Windows.
