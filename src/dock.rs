@@ -2258,7 +2258,10 @@ impl Dock {
             }
             Some(Zone::Tray(key)) => crate::tray::click(&key, if right { crate::tray::Click::Right } else { crate::tray::Click::Left }, at),
             Some(Zone::System) if !right => crate::flyout::open(crate::flyout::Panel::QuickSettings, zone, dock_top),
-            Some(Zone::Clock) if !right => crate::flyout::open(crate::flyout::Panel::Notifications, zone, dock_top),
+            Some(Zone::Clock) if !right => {
+                self.on_mouse_leave();
+                crate::calendar::toggle(&self.gfx.engine(), zone, dock_top);
+            }
             Some(Zone::System) => self.small_menu(&[
                 ("Sound settings", "ms-settings:sound"),
                 ("Volume mixer", "ms-settings:apps-volume"),

@@ -16,6 +16,7 @@ mod dock;
 mod gfx;
 mod preview;
 mod minanim;
+mod calendar;
 mod flyout;
 mod ghost;
 mod overflow;
