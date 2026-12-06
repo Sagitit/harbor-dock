@@ -1869,6 +1869,22 @@ impl Dock {
         })
     }
 
+    /// Harbor Dock's tray icon was clicked: the dock comes up (if hidden) with its own menu
+    /// over the mouse, then hides again once the menu closes.
+    pub fn tray_menu(&mut self) {
+        self.untuck();
+        self.show_menu(None);
+        if !self.hovering {
+            self.schedule_tuck();
+        }
+    }
+
+    /// Whether `pt` (screen pixels) is on this dock's display.
+    pub fn on_display(&self, pt: POINT) -> bool {
+        let r = self.monitor;
+        pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+    }
+
     fn show_menu(&mut self, item: Option<usize>) {
         const OPEN: usize = 1;
         const PIN: usize = 2;

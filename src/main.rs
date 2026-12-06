@@ -115,6 +115,8 @@ fn controller() -> HWND {
 pub const WM_APP_PREMIN_PRESSED: u32 = WM_APP + 23;
 /// Sent to the controller window: a click on Harbor Dock's own tray icon.
 const WM_APP_OWN_TRAY: u32 = WM_APP + 24;
+/// Posted to the controller window: open the dock's menu for a click on that icon.
+const WM_APP_TRAY_MENU: u32 = WM_APP + 25;
 /// Controller timer: put Harbor Dock's own tray icon next to the clock, the first time.
 const TIMER_OWN_TRAY: usize = 40;
 /// How many times we've waited for Windows to list our own tray icon.
@@ -366,16 +368,29 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_APP_OWN_TRAY => {
-            match trayicon::on_message(hwnd, wp, lp) {
-                Some(trayicon::Action::Settings) => unsafe {
-                    let _ = PostMessageW(hwnd, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
-                },
-                Some(trayicon::Action::Setup) => unsafe {
-                    let _ = PostMessageW(hwnd, WM_APP_OPEN_SETUP, WPARAM(0), LPARAM(0));
-                },
-                Some(trayicon::Action::Quit) => unsafe { PostQuitMessage(0) },
-                None => {}
+            if trayicon::clicked(lp) {
+                // Posted: when the icon sits in the dock's own clock-and-tray area, this arrives
+                // while the dock is still handling the click and can't open a menu yet.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_TRAY_MENU, WPARAM(0), LPARAM(0));
+                }
             }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_MENU => {
+            // The dock's own menu, on the dock of the display the mouse is on.
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            DOCKS.with(|d| {
+                if let Ok(mut docks) = d.try_borrow_mut() {
+                    let i = docks.iter().position(|d| d.on_display(pt)).unwrap_or(0);
+                    if let Some(dock) = docks.get_mut(i) {
+                        dock.tray_menu();
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_APP_OPEN_SETUP => {

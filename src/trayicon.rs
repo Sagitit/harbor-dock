@@ -1,5 +1,5 @@
-//! Harbor Dock's own icon in the notification area ("system tray"): click it to open Settings;
-//! right-click it for a short menu (Settings, the set-up guide, Quit).
+//! Harbor Dock's own icon in the notification area ("system tray"): click or right-click it
+//! for the dock's own menu, the one a right-click on the dock shows.
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -9,17 +9,6 @@ use windows::core::*;
 
 /// The icon's number among Harbor Dock's tray icons (it has only this one).
 pub const UID: u32 = 1;
-
-const MENU_SETTINGS: usize = 1;
-const MENU_SETUP: usize = 2;
-const MENU_QUIT: usize = 3;
-
-/// What a click on the icon asks for.
-pub enum Action {
-    Settings,
-    Setup,
-    Quit,
-}
 
 fn data(owner: HWND, msg: u32) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
@@ -38,7 +27,7 @@ fn data(owner: HWND, msg: u32) -> NOTIFYICONDATAW {
             nid.hIcon = HICON(h.0);
         }
     }
-    let tip: Vec<u16> = "Harbor Dock: click for settings".encode_utf16().collect();
+    let tip: Vec<u16> = "Harbor Dock".encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     nid
@@ -63,38 +52,8 @@ pub fn remove(owner: HWND) {
     }
 }
 
-/// A click on the icon (its message's `wp` and `lp`): what to do, if anything.
-pub fn on_message(owner: HWND, wp: WPARAM, lp: LPARAM) -> Option<Action> {
+/// Whether the icon's message (its `lp`) is a click, a right-click, or Enter / Space on it.
+pub fn clicked(lp: LPARAM) -> bool {
     let event = (lp.0 as u32) & 0xFFFF;
-    match event {
-        // A click, or Enter / Space on it.
-        e if e == NIN_SELECT || e == NIN_SELECT | NINF_KEY => Some(Action::Settings),
-        WM_CONTEXTMENU => {
-            let (x, y) = ((wp.0 & 0xFFFF) as i16 as i32, ((wp.0 >> 16) & 0xFFFF) as i16 as i32);
-            menu(owner, x, y)
-        }
-        _ => None,
-    }
-}
-
-fn menu(owner: HWND, x: i32, y: i32) -> Option<Action> {
-    unsafe {
-        let m = CreatePopupMenu().ok()?;
-        let _ = AppendMenuW(m, MF_STRING, MENU_SETTINGS, w!("Settings"));
-        let _ = AppendMenuW(m, MF_STRING, MENU_SETUP, w!("Set-up guide"));
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(m, MF_STRING, MENU_QUIT, w!("Quit Harbor Dock"));
-        let _ = SetMenuDefaultItem(m, MENU_SETTINGS as u32, 0);
-        // So the menu closes when you click elsewhere.
-        let _ = SetForegroundWindow(owner);
-        let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, 0, owner, None);
-        let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(m);
-        match picked.0 as usize {
-            MENU_SETTINGS => Some(Action::Settings),
-            MENU_SETUP => Some(Action::Setup),
-            MENU_QUIT => Some(Action::Quit),
-            _ => None,
-        }
-    }
+    event == NIN_SELECT || event == NIN_SELECT | NINF_KEY || event == WM_CONTEXTMENU
 }
