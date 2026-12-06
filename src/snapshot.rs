@@ -2,6 +2,8 @@
 //!
 //! Windows has no live image of a minimized window, so we keep a small copy of each window's
 //! last look: taken shortly after it comes to the front, and again just as it is minimized.
+//! Foreground captures keep the in-memory image fresh. Disk holds one recovery image per
+//! window, refreshed when it is minimized.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -123,17 +125,31 @@ fn write_snapshot(job: SaveJob) -> std::io::Result<()> {
     if owner_pid(HWND(key as *mut _)) != pid {
         return Ok(());
     }
-    // On disk at preview size (every other pixel of a large one), unless it's a minimized
-    // window's: that one is what the window grows back out of, so it stays sharp.
+    store_checkpoint(&folder(), key, pid, &snap, full).map(|_| ())
+}
+
+/// Returns true when a recovery image was written.
+fn store_checkpoint(dir: &Path, key: isize, pid: u32, snap: &Snap, full: bool) -> std::io::Result<bool> {
+    let dest = dir.join(format!("{key:x}.bin"));
+    if let Ok(mut file) = std::fs::File::open(&dest) {
+        if let Some(size) = read_cache_header(&mut file, pid) {
+            // Foreground refreshes already have a recovery image. A full-size minimize only
+            // needs to replace it if the pixels or dimensions changed.
+            if !full || (size == (snap.w, snap.h) && same_pixels(&mut file, &snap.pixels)) {
+                return Ok(false);
+            }
+        }
+    }
+
+    // Seed a new cache at preview size. A minimize saves the sharp image used to restore it.
     let smaller;
     let frame = if snap.w > 960 && !full {
-        smaller = halved(&snap);
+        smaller = halved(snap);
         &smaller
     } else {
-        &snap
+        snap
     };
-    let dir = folder();
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{key:x}.{}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let written = (|| {
@@ -144,11 +160,19 @@ fn write_snapshot(job: SaveJob) -> std::io::Result<()> {
         file.write_all(&frame.pixels)
     })();
     drop(file);
-    let result = written.and_then(|()| std::fs::rename(&tmp, dir.join(format!("{key:x}.bin"))));
+    let result = written.and_then(|()| std::fs::rename(&tmp, dest));
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
     }
-    result
+    result.map(|()| true)
+}
+
+fn same_pixels(file: &mut std::fs::File, pixels: &[u8]) -> bool {
+    let mut buffer = [0; 16 * 1024];
+    pixels.chunks(buffer.len()).all(|chunk| {
+        let saved = &mut buffer[..chunk.len()];
+        file.read_exact(saved).is_ok() && saved == chunk
+    })
 }
 
 fn cache_pixel_bytes(w: u32, h: u32) -> Option<usize> {
@@ -158,8 +182,7 @@ fn cache_pixel_bytes(w: u32, h: u32) -> Option<usize> {
     Some(w as usize * h as usize * 4)
 }
 
-fn load(hwnd: HWND, expected_owner: u32) -> Option<Snap> {
-    let mut file = std::fs::File::open(folder().join(format!("{:x}.bin", hwnd.0 as isize))).ok()?;
+fn read_cache_header(file: &mut std::fs::File, expected_owner: u32) -> Option<(u32, u32)> {
     let mut header = [0u8; 16];
     file.read_exact(&mut header).ok()?;
     // Older caches may contain a desktop-region fallback. Use only window-only captures.
@@ -173,6 +196,13 @@ fn load(hwnd: HWND, expected_owner: u32) -> Option<Snap> {
     if pid == 0 || pid != expected_owner || file.metadata().ok()?.len() != (header.len() + len) as u64 {
         return None;
     }
+    Some((w, h))
+}
+
+fn load(hwnd: HWND, expected_owner: u32) -> Option<Snap> {
+    let mut file = std::fs::File::open(folder().join(format!("{:x}.bin", hwnd.0 as isize))).ok()?;
+    let (w, h) = read_cache_header(&mut file, expected_owner)?;
+    let len = cache_pixel_bytes(w, h)?;
     let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)).unwrap_or_else(std::time::Instant::now);
     let mut pixels = vec![0u8; len];
     file.read_exact(&mut pixels).ok()?;
@@ -452,6 +482,58 @@ fn guess_inset(hwnd: HWND) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(w: u32, h: u32, value: u8) -> Snap {
+        Snap {
+            pixels: vec![value; (w * h * 4) as usize],
+            w,
+            h,
+            taken: std::time::Instant::now(),
+            inset: (0, 0, 0, 0),
+            dark: false,
+            no_border: true,
+        }
+    }
+
+    #[test]
+    fn periodic_captures_write_once_and_minimize_updates_the_recovery_image() {
+        let dir = std::env::temp_dir().join(format!("harbor-snapshot-checkpoint-{}", std::process::id()));
+        let path = dir.join("1234.bin");
+        let first = frame(1000, 20, 1);
+        let newer = frame(1000, 20, 2);
+        assert!(store_checkpoint(&dir, 0x1234, 71, &first, false).unwrap());
+        let initial = std::fs::read(&path).unwrap();
+        for _ in 0..20 {
+            assert!(!store_checkpoint(&dir, 0x1234, 71, &first, false).unwrap());
+            assert!(!store_checkpoint(&dir, 0x1234, 71, &newer, false).unwrap());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), initial);
+
+        assert!(store_checkpoint(&dir, 0x1234, 71, &newer, true).unwrap());
+        let sharp = std::fs::read(&path).unwrap();
+        assert_eq!(sharp.len(), 16 + newer.pixels.len());
+        assert_eq!(&sharp[16..], &newer.pixels);
+        assert!(!store_checkpoint(&dir, 0x1234, 71, &newer, true).unwrap());
+        assert!(!store_checkpoint(&dir, 0x1234, 71, &first, false).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), sharp);
+
+        let mut latest = newer;
+        *latest.pixels.last_mut().unwrap() = 3;
+        assert!(store_checkpoint(&dir, 0x1234, 71, &latest, true).unwrap());
+        let sharp = std::fs::read(&path).unwrap();
+        assert_eq!(&sharp[16..], &latest.pixels);
+
+        // A fresh process can reuse the checkpoint, including the full-size frame.
+        assert!(!store_checkpoint(&dir, 0x1234, 71, &first, false).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), sharp);
+        std::fs::remove_file(&path).unwrap();
+        assert!(store_checkpoint(&dir, 0x1234, 71, &first, false).unwrap());
+        // A window with a different owner needs its own checkpoint.
+        assert!(store_checkpoint(&dir, 0x1234, 72, &latest, false).unwrap());
+        assert_eq!(&std::fs::read(&path).unwrap()[4..8], &72u32.to_le_bytes());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn capture_queue_deduplicates_targets_and_bounds_worker_count() {
