@@ -6,9 +6,14 @@
 //! refresh too late to cover it: a frame of what's behind it flashes. A mouse watcher hears the
 //! button being let go before the window itself does.
 //!
-//! It runs on a thread of its own and does next to nothing for each mouse event, so it can never
-//! hold the mouse up: only a left press over the waiting window is looked at, and what's under
-//! it is asked (the minimize button?) on yet another thread.
+//! It also tells Windows' own minimize animation to keep out of the way for a moment (see
+//! `minanim::quiet_windows_animation`) when a minimize is coming: a minimize button pressed, or
+//! Win+D, Win+M or Win+Down. That animation stays on otherwise, for everything else it does
+//! (maximizing, opening, closing).
+//!
+//! It runs on a thread of its own and does next to nothing for each mouse or key event, so it can
+//! never hold them up: a left press is only passed on, and what's under it is asked (which
+//! button?) on yet another thread.
 
 use crate::minanim::{LAMP_HWND, STANDBY_TARGET, WM_APP_LAMP_PRESHOWN};
 use std::sync::Mutex;
@@ -37,18 +42,16 @@ pub fn start() {
     if let Ok(mut a) = ASK.lock() {
         *a = Some(tx);
     }
-    // Asks the window under a press whether it's its minimize button.
+    // Asks what's under a press: a minimize button? Then a minimize is coming: Windows' own
+    // animation keeps out of it, and the cover waiting over the window gets ready to show.
     std::thread::spawn(move || {
         while let Ok((target, pt)) = rx.recv() {
             unsafe {
-                let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-                if root.0 as isize != target {
+                if hit_test(pt) != Some(HTMINBUTTON) {
                     continue;
                 }
-                let lp = ((pt.y as u32 & 0xFFFF) << 16) | (pt.x as u32 & 0xFFFF);
-                let mut hit = 0usize;
-                let ok = SendMessageTimeoutW(root, WM_NCHITTEST, WPARAM(0), LPARAM(lp as isize), SMTO_ABORTIFHUNG, 60, Some(&mut hit));
-                if ok.0 != 0 && hit as u32 == HTMINBUTTON {
+                crate::minanim::quiet_windows_animation();
+                if GetAncestor(WindowFromPoint(pt), GA_ROOT).0 as isize == target {
                     if let Ok(mut d) = DOWN.lock() {
                         *d = Some((target, pt, Instant::now()));
                     }
@@ -56,17 +59,58 @@ pub fn start() {
             }
         }
     });
-    // The watcher itself, with the message loop its hook needs.
+    // The watcher itself, with the message loop its hooks need.
     std::thread::spawn(|| unsafe {
         let module = GetModuleHandleW(None).unwrap_or_default();
         let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), HINSTANCE(module.0), 0) else { return };
+        let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), HINSTANCE(module.0), 0).ok();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         let _ = UnhookWindowsHookEx(hook);
+        if let Some(k) = keys {
+            let _ = UnhookWindowsHookEx(k);
+        }
     });
+}
+
+/// What the window at `pt` says is there (HTMINBUTTON for its minimize button...). The window
+/// right under it is asked first: some apps draw their title bar as a window of its own inside
+/// theirs (File Explorer), and only that one knows where its buttons are.
+unsafe fn hit_test(pt: POINT) -> Option<u32> {
+    unsafe {
+        let ask = |w: HWND| -> Option<u32> {
+            let lp = ((pt.y as u32 & 0xFFFF) << 16) | (pt.x as u32 & 0xFFFF);
+            let mut hit = 0usize;
+            let ok = SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), LPARAM(lp as isize), SMTO_ABORTIFHUNG, 60, Some(&mut hit));
+            (ok.0 != 0).then_some(hit as u32)
+        };
+        let under = WindowFromPoint(pt);
+        let root = GetAncestor(under, GA_ROOT);
+        let own = ask(under);
+        if under == root || matches!(own, Some(HTMINBUTTON | HTMAXBUTTON | HTCLOSE | HTCAPTION)) {
+            return own;
+        }
+        ask(root)
+    }
+}
+
+/// Win+D (show the desktop), Win+M (minimize all) and Win+Down (minimize) are about to minimize
+/// windows: Windows' own animation keeps out of it.
+unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DOWN, VK_LWIN, VK_RWIN};
+        if code >= 0 && (wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN) {
+            let vk = (*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode;
+            let win = GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
+            if win && (vk == b'D' as u32 || vk == b'M' as u32 || vk == VK_DOWN.0 as u32) {
+                crate::minanim::quiet_windows_animation();
+            }
+        }
+        CallNextHookEx(None, code, wp, lp)
+    }
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -80,11 +124,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if let Ok(mut d) = DOWN.try_lock() {
                         *d = None;
                     }
-                    if target != 0 {
-                        if let Ok(a) = ASK.try_lock() {
-                            if let Some(tx) = a.as_ref() {
-                                let _ = tx.send((target, pt));
-                            }
+                    if let Ok(a) = ASK.try_lock() {
+                        if let Some(tx) = a.as_ref() {
+                            let _ = tx.send((target, pt));
                         }
                     }
                 } else {

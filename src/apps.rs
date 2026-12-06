@@ -397,6 +397,8 @@ pub fn activate(hwnd: HWND) {
 }
 
 pub fn minimize(engine: &std::rc::Rc<crate::gfx::Engine>, hwnd: HWND) {
+    // Windows' own shrink keeps out of it (the lamp plays instead).
+    crate::minanim::quiet_windows_animation();
     // The minimize effect's cover goes up first, so there's no frame without the window.
     // (None: the effect minimizes it itself, once its cover is on the screen.)
     let Some(shown) = crate::minanim::before_minimize(engine, hwnd) else { return };

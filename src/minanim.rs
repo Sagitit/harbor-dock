@@ -2,8 +2,9 @@
 //! narrows into a funnel and pours into its app's dock icon; restoring plays it backwards.
 //!
 //! How: the dock keeps a recent picture of the window, cuts it into thin horizontal strips the
-//! moment it minimizes, and lets the compositor move them. While the effect is on, Windows'
-//! own minimize animation is off (it would play on top, and can't be switched off per window).
+//! moment it minimizes, and lets the compositor move them. Windows' own minimize animation is
+//! switched off for a moment around each minimize the dock sees coming (it would play on top,
+//! and can't be switched off per window); see `quiet_windows_animation`.
 //! Each strip's path is worked out up front from one progress value P (0 = window, 1 = inside the icon) and handed over as keyframes:
 //!   - first the window bends: rows near the icon narrow towards the icon's width,
 //!   - then it slides down into the icon, each row narrowing more the closer it gets.
@@ -147,17 +148,18 @@ thread_local! {
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Turns the effect on or off (the "magic_lamp" setting). Off: Windows' own shrink into the icon.
-/// On: Windows' own animation is switched off, so it doesn't play on top of the effect (it
-/// can't be switched off for one window from outside its app).
+/// On: Windows' own animation stays on, but is switched off for a moment around each minimize
+/// (see `quiet_windows_animation`), so it doesn't play on top of the effect (it can't be
+/// switched off for one window from outside its app).
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     if on {
         // Watches for minimize-button clicks, to show the cover before the window goes.
         crate::premin::start();
-        // A marker left by an earlier run that switched it off and then didn't get to put it
-        // back (killed, crashed): it was the user's setting, so still ours to give back.
+        // A marker left by an earlier run that had it switched off for a moment and then didn't
+        // get to put it back (killed, crashed): it was on in the user's settings, so back on.
         if !HELD.load(Ordering::Relaxed) && (windows_animation() || held_marker().exists()) {
-            set_windows_animation(false);
+            set_windows_animation(true);
             HELD.store(true, Ordering::Relaxed);
             if let Some(dir) = held_marker().parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -174,6 +176,33 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Each `quiet_windows_animation`, numbered: only the last one's timer switches it back on.
+static QUIET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A minimize is coming (the dock is about to minimize a window, or a minimize button or
+/// Win+D, Win+M or Win+Down was pressed: see `premin`): Windows' own animation is switched off
+/// for a moment, or it would play its shrink on top of the lamp. It's on the rest of the time,
+/// for everything else it animates: maximizing, opening and closing windows.
+/// Only when it's on in the user's settings. Any thread.
+pub fn quiet_windows_animation() {
+    if !HELD.load(Ordering::Relaxed) || !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let n = QUIET.fetch_add(1, Ordering::AcqRel) + 1;
+    set_windows_animation(false);
+    log("windows animation: off for a moment");
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(QUIET_MS));
+        if QUIET.load(Ordering::Acquire) == n && HELD.load(Ordering::Relaxed) {
+            set_windows_animation(true);
+        }
+    });
+}
+
+/// How long Windows' own animation keeps out of a minimize: the minimize itself (the button let
+/// go, a few windows going at Win+D) and its start, with room to spare.
+const QUIET_MS: u64 = 1500;
+
 /// `target` has just minimized (its app's dock icon is at `icon`): pour its last picture
 /// into the icon. Restores that Windows starts itself (Alt+Tab etc.) just appear: the window
 /// is already on screen by then, so the effect can't stand in for it.
@@ -189,6 +218,7 @@ pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT, any_age: bool) -> boo
             return true;
         }
         let Some(win) = restored_rect(target) else { return true };
+        log(&format!("minimize starts, windows animation on: {}", windows_animation()));
         // Already running for this window.
         let recent = LAMP.with(|l| {
             l.borrow().as_ref().and_then(|l| l.last).is_some_and(|(h, m, t)| h == target.0 as isize && m && t.elapsed().as_millis() < 400)
@@ -288,6 +318,7 @@ pub static LAMP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomic
 /// The minimize-button watcher showed the waiting cover: if the window hasn't gone shortly
 /// (the click didn't minimize it after all), the cover goes invisible again.
 pub fn on_preshown(lamp: HWND) {
+    log("minimize button let go: cover shown");
     unsafe {
         SetTimer(lamp, TIMER_UNSHOW, UNSHOW_MS, None);
     }
@@ -556,9 +587,10 @@ fn restore_now(hwnd: HWND) {
     }
 }
 
-/// Windows' own "animate windows when minimizing and maximizing" was on, and the dock has
-/// switched it off while the effect is on (for this session only: never saved, and put back
-/// when the effect is turned off or the dock quits).
+/// Windows' own "animate windows when minimizing and maximizing" is on in the user's settings,
+/// and the dock switches it off for a moment around each minimize it sees coming (see
+/// `quiet_windows_animation`; never saved, and always put back on when the effect is turned off
+/// or the dock quits).
 static HELD: AtomicBool = AtomicBool::new(false);
 
 fn windows_animation() -> bool {
@@ -583,8 +615,9 @@ pub fn release_windows_animation() {
     }
 }
 
-/// Written while the dock has Windows' own animation switched off, so a later run can put it
-/// back even if this one never got to.
+/// Written while the dock manages Windows' own animation (it was on in the user's settings), so a
+/// later run can put it back on even if this one had it switched off for a moment and never got
+/// to put it back.
 fn held_marker() -> std::path::PathBuf {
     std::env::temp_dir().join("HarborDock").join("windows-animation-held")
 }
@@ -757,6 +790,12 @@ pub fn on_timer(hwnd: HWND, id: usize) {
 
 impl Lamp {
     fn new(engine: &Rc<Engine>) -> Option<Lamp> {
+        let (hwnd, gfx) = Self::make_window(engine)?;
+        Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), backdrop: None, early: None, live: None, standby: None, defer_min: None })
+    }
+
+    /// The effect window itself (hidden), with its graphics.
+    fn make_window(engine: &Rc<Engine>) -> Option<(HWND, Gfx)> {
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
             let hwnd = CreateWindowExW(
@@ -784,7 +823,7 @@ impl Lamp {
             // `stand_by`), and be made visible in an instant.
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             LAMP_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-            Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), backdrop: None, early: None, live: None, standby: None, defer_min: None })
+            Some((hwnd, gfx))
         }
     }
 
@@ -794,14 +833,30 @@ impl Lamp {
     }
 
     /// Puts a waiting cover away, and makes the effect window visible again for what comes next.
+    ///
+    /// The effect window is swapped for a new one. The old one has the cover on the screen
+    /// (invisible), and moved somewhere else for the next effect it would show that picture
+    /// there for a screen refresh, until its new content arrives: a copy of the window that was
+    /// in front, out of place, as another window starts coming back.
     fn clear_standby(&mut self) {
         STANDBY_TARGET.store(0, Ordering::Relaxed);
         if self.standby.take().is_some() {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-            let _ = self.gfx.root.Children().map(|k| k.RemoveAll());
             *self.shade.borrow_mut() = None;
+            match Self::make_window(&self.gfx.engine()) {
+                Some((hwnd, gfx)) => {
+                    let old = std::mem::replace(&mut self.hwnd, hwnd);
+                    drop(std::mem::replace(&mut self.gfx, gfx));
+                    unsafe {
+                        let _ = DestroyWindow(old);
+                    }
+                }
+                None => {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                    let _ = self.gfx.root.Children().map(|k| k.RemoveAll());
+                }
+            }
         }
         unsafe {
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
@@ -865,19 +920,23 @@ impl Lamp {
     }
 
     /// Puts the backdrop away, and stops refreshing the picture.
+    ///
+    /// The backdrop window goes for good: each restore gets a new one. One that was hidden and
+    /// shown again comes back with its last picture on it (from the restore before, stretched
+    /// to its new size), and keeps it until something in it changes: the end of the effect.
+    /// That showed an old picture of the screen while the window poured out: windows that
+    /// were there vanished, or ones long gone came back.
     fn drop_backdrop(&mut self) {
         self.live = None;
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_EARLY);
             let _ = KillTimer(self.hwnd, TIMER_FRESH);
         }
-        if let Some((hwnd, gfx)) = &self.backdrop {
+        if let Some((hwnd, gfx)) = self.backdrop.take() {
+            drop(gfx);
             unsafe {
-                let _ = ShowWindow(*hwnd, SW_HIDE);
+                let _ = DestroyWindow(hwnd);
             }
-            let _ = gfx.root.StopAnimation(&HSTRING::from("Opacity"));
-            let _ = gfx.root.SetOpacity(1.0);
-            let _ = gfx.root.Children().map(|k| k.RemoveAll());
         }
     }
 
@@ -1233,12 +1292,9 @@ pub fn log(line: &str) {
 
 // ---------------------------------------------------------------- maximize / un-maximize
 
-/// Length of the maximize and un-maximize zoom.
-const ZOOM_MS: u32 = 260;
-
 thread_local! {
-    /// Each window's last visible rectangle and whether it was maximized or minimized, so a
-    /// change between them can be animated from where it was.
+    /// Each window's last visible rectangle and whether it was maximized or minimized, to tell
+    /// a maximize or un-maximize from any other move.
     static PLACES: RefCell<std::collections::HashMap<isize, (RECT, bool, bool)>> = RefCell::new(std::collections::HashMap::new());
 }
 
@@ -1252,9 +1308,11 @@ fn frame_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-/// A window moved or resized: if it has just been maximized or un-maximized, zoom its picture
-/// from where it was to where it is now (Windows' own zoom is off while the lamp is on).
-pub fn on_moved(engine: Option<Rc<Engine>>, hwnd: HWND) -> bool {
+/// A window moved or resized: true if it has just been maximized or un-maximized (its look
+/// changed: the caller takes a fresh picture of it, for its minimize).
+///
+/// The dock plays no effect for it: Windows' own zoom does.
+pub fn on_moved(hwnd: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return false;
@@ -1262,74 +1320,13 @@ pub fn on_moved(engine: Option<Rc<Engine>>, hwnd: HWND) -> bool {
         let Some(now) = frame_rect(hwnd) else { return false };
         let (zoomed, iconic) = (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool());
         let before = PLACES.with(|p| p.borrow_mut().insert(hwnd.0 as isize, (now, zoomed, iconic)));
-        let Some((was, was_zoomed, was_iconic)) = before else { return false };
+        let Some((_, was_zoomed, was_iconic)) = before else { return false };
         // Only a switch between maximized and normal (minimizing and restoring are the lamp's).
-        if iconic || was_iconic || zoomed == was_zoomed || !ENABLED.load(Ordering::Relaxed) {
-            return false;
-        }
-        let Some(engine) = engine else { return false };
-        // Its look just before: the dock keeps a fresh one of the window in front.
-        let Some(snap) = snapshot::get(hwnd).filter(|s| s.taken.elapsed().as_secs() < 120) else { return true };
-        LAMP.with(|l| {
-            let mut l = l.borrow_mut();
-            if l.is_none() {
-                *l = Lamp::new(&engine);
-            }
-            if let Some(lamp) = l.as_mut() {
-                lamp.clear_standby();
-                let _ = lamp.zoom(&snap, was, now);
-            }
-        });
-        true
+        !iconic && !was_iconic && zoomed != was_zoomed
     }
 }
 
 /// Forgets windows that are gone.
 pub fn forget_gone() {
     PLACES.with(|p| p.borrow_mut().retain(|k, _| unsafe { IsWindow(HWND(*k as *mut _)) }.as_bool()));
-}
-
-impl Lamp {
-    /// The window's picture grows (or shrinks) from `from` to `to` and fades away, uncovering
-    /// the real window already in its new place.
-    fn zoom(&self, snap: &snapshot::Snap, from: RECT, to: RECT) -> Result<()> {
-        let c = &self.gfx.compositor;
-        let bx = from.left.min(to.left);
-        let by = from.top.min(to.top);
-        let bw = from.right.max(to.right) - bx;
-        let bh = from.bottom.max(to.bottom) - by;
-        let kids = self.gfx.root.Children()?;
-        kids.RemoveAll()?;
-        let _ = self.gfx.root.StopAnimation(&HSTRING::from("Opacity"));
-        self.gfx.root.SetOpacity(1.0)?;
-        let picture = self.gfx.image_surface(&snap.pixels, snap.w, snap.h)?;
-        let brush = c.CreateSurfaceBrushWithSurface(&picture)?;
-        brush.SetStretch(CompositionStretch::Fill)?;
-        let sprite = c.CreateSpriteVisual()?;
-        sprite.SetBrush(&brush)?;
-        let place = |r: RECT| (v3((r.left - bx) as f32, (r.top - by) as f32, 0.0), v2((r.right - r.left) as f32, (r.bottom - r.top) as f32));
-        let ((o0, z0), (o1, z1)) = (place(from), place(to));
-        sprite.SetOffset(o0)?;
-        sprite.SetSize(z0)?;
-        kids.InsertAtTop(&sprite)?;
-        // Quick to move, gentle to settle.
-        let ease = c.CreateCubicBezierEasingFunction(v2(0.2, 0.85), v2(0.25, 1.0))?;
-        let offset = c.CreateVector3KeyFrameAnimation()?;
-        offset.InsertKeyFrameWithEasingFunction(1.0, o1, &ease)?;
-        let size = c.CreateVector2KeyFrameAnimation()?;
-        size.InsertKeyFrameWithEasingFunction(1.0, z1, &ease)?;
-        let fade = c.CreateScalarKeyFrameAnimation()?;
-        fade.InsertKeyFrame(0.0, 1.0)?;
-        fade.InsertKeyFrame(0.45, 0.9)?;
-        fade.InsertKeyFrame(1.0, 0.0)?;
-        for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Size", size.cast()?), ("Opacity", fade.cast()?)] {
-            anim.cast::<KeyFrameAnimation>()?.SetDuration(ms(ZOOM_MS))?;
-            sprite.StartAnimation(&HSTRING::from(prop), &anim)?;
-        }
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            SetTimer(self.hwnd, TIMER_DONE, ZOOM_MS + 30, None);
-        }
-        Ok(())
-    }
 }

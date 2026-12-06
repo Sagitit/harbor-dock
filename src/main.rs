@@ -362,7 +362,8 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return LRESULT(0);
             }
             let target = unsafe { (*info).hwnd };
-            // (With the magic lamp on, Windows' own animation is off and this isn't asked.)
+            // (With the magic lamp on, Windows' own animation is off for the minimizes the dock
+            // sees coming; restores Windows does itself, Alt+Tab say, still ask.)
             let rect = dock::icon_spot(target);
             match rect {
                 Some(r) => {
@@ -473,9 +474,9 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
                 return;
             }
             minanim::stand_down(hwnd, true);
-            // Maximized or un-maximized: zoom it (the magic lamp's stand-in for Windows' zoom).
-            if minanim::on_moved(ENGINE.with(|e| e.borrow().clone()), hwnd) {
-                // A fresh picture of its new look, for the zoom back.
+            // Maximized or un-maximized (no effect plays: see `minanim::on_moved`).
+            if minanim::on_moved(hwnd) {
+                // A fresh picture of its new look, for its minimize.
                 SetTimer(controller(), TIMER_SNAP, 450, None);
             }
             if !SMART_PENDING.swap(true, Ordering::Relaxed) {
