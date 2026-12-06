@@ -560,23 +560,24 @@ impl Gfx {
                 };
                 match style {
                     IconStyle::GlassColor => {
-                        // A faint glass rim just inside the edge, lit from straight above (as
-                        // Apple's icons are): along the top, fading down the sides, and a trace
-                        // along the bottom; a faint dark outline keeps the tile apart from the dock.
-                        let d = line * 0.7;
+                        // A glass rim just inside the edge, catching the light at the top-left
+                        // corner and again at the bottom right, fading out along the sides
+                        // between, so the tile looks bevelled; a faint dark outline keeps it
+                        // apart from the dock.
+                        let d = line * 0.75;
                         let inner = outline(l + d, t + d, ts - d * 2.0)?;
                         let rim = gradient(
                             &[
-                                stop(0.0, color([1.0, 1.0, 1.0, 0.40])),
-                                stop(0.3, color([1.0, 1.0, 1.0, 0.10])),
-                                stop(0.6, color([1.0, 1.0, 1.0, 0.0])),
-                                stop(0.85, color([1.0, 1.0, 1.0, 0.06])),
-                                stop(1.0, color([1.0, 1.0, 1.0, 0.20])),
+                                stop(0.0, color([1.0, 1.0, 1.0, 0.55])),
+                                stop(0.22, color([1.0, 1.0, 1.0, 0.18])),
+                                stop(0.5, color([1.0, 1.0, 1.0, 0.02])),
+                                stop(0.78, color([1.0, 1.0, 1.0, 0.14])),
+                                stop(1.0, color([1.0, 1.0, 1.0, 0.38])),
                             ],
                             (l, t),
-                            (l, t + ts),
+                            (l + ts, t + ts),
                         )?;
-                        ctx.DrawGeometry(&inner, &rim, line, None::<&ID2D1StrokeStyle>);
+                        ctx.DrawGeometry(&inner, &rim, line * 1.2, None::<&ID2D1StrokeStyle>);
                         ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.18]))?, line, None::<&ID2D1StrokeStyle>);
                     }
                     IconStyle::Glass => {
@@ -1590,26 +1591,27 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
         let (r, g, b) = (ch(0), ch(1), ch(2));
         (0..n).map(|i| {
             let s = shadow[i].max(1e-4);
-            [(r[i] / s).min(1.0) * 0.35, (g[i] / s).min(1.0) * 0.35, (b[i] / s).min(1.0) * 0.35]
+            [(r[i] / s).min(1.0) * 0.15, (g[i] / s).min(1.0) * 0.15, (b[i] / s).min(1.0) * 0.15]
         }).collect()
     } else {
         Vec::new()
     };
     // How squarely a spot faces the light: about 1 on an edge facing it, -1 on one facing away,
     // 0 on flat parts. `k` undoes the blur's spreading of the edge. Clear glass is lit from the
-    // top left; coloured glass from straight above, as Apple's icons are.
+    // top left; coloured glass mostly from above, as Apple's icons are, a little from the left
+    // so its sides catch some light too.
     let facing = |map: &[f32], x: usize, y: usize, k: f32| -> (f32, f32) {
         let gx = (map[y * w + (x + 1).min(w - 1)] - map[y * w + x.saturating_sub(1)]) * k;
         let gy = (map[(y + 1).min(h - 1) * w + x] - map[y.saturating_sub(1) * w + x]) * k;
-        let face = if colour { gy } else { (gx + gy) * std::f32::consts::FRAC_1_SQRT_2 };
+        let face = if colour { gy * 0.9 + gx * 0.45 } else { (gx + gy) * std::f32::consts::FRAC_1_SQRT_2 };
         (face, (gx * gx + gy * gy).sqrt().min(1.0))
     };
     let (kc, ks) = ((2 * rc + 1) as f32 / 2.0, (2 * rs + 1) as f32 / 2.0);
     let white = [1.0f32; 3];
     let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
     let shade = match (colour, dark) {
-        (true, true) => 0.55,
-        (true, false) => 0.40,
+        (true, true) => 0.65,
+        (true, false) => 0.45,
         (false, true) => 0.40,
         (false, false) => 0.30,
     };
@@ -1781,6 +1783,6 @@ mod tests {
         assert!(at(&out, 32, 14).0[1] > at(&out, 32, 49).0[1]);
         // Its shadow, under the right arm, is a deep red, not black.
         let (s, sa) = at(&out, 46, 39);
-        assert!(sa > 0.0 && s[0] > 0.15 && s[0] > 3.0 * s[1] + 0.05, "shadow {s:?} {sa}");
+        assert!(sa > 0.0 && s[0] > 0.05 && s[0] < 0.3 && s[0] > 3.0 * s[1] + 0.03, "shadow {s:?} {sa}");
     }
 }
