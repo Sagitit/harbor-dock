@@ -51,6 +51,41 @@ pub(crate) const BACKGROUNDS: [(&str, &str, &str, bool); 6] = [
     ("black", "Solid black", "#000000FF", false),
 ];
 
+/// Tile colours behind icons: (choice, label, setting).
+const TILES: [(&str, &str, &str); 6] = [
+    ("auto", "From each icon", "auto"),
+    ("dark", "Dark", "#2C2C2EFF"),
+    ("light", "Light", "#F2F2F7FF"),
+    ("graphite", "Graphite", "#48484AFF"),
+    ("black", "Black", "#000000FF"),
+    ("frost", "Frosted (see-through)", "#FFFFFF33"),
+];
+
+/// Colours for the running-app mark: (choice, label, setting).
+const MARK_COLORS: [(&str, &str, &str); 7] = [
+    ("white", "White", "#FFFFFFE0"),
+    ("blue", "Blue", "#0A84FFFF"),
+    ("green", "Green", "#30D158FF"),
+    ("orange", "Orange", "#FF9F0AFF"),
+    ("pink", "Pink", "#FF375FFF"),
+    ("purple", "Purple", "#BF5AF2FF"),
+    ("yellow", "Yellow", "#FFD60AFF"),
+];
+
+/// Which of `presets` the setting `value` is ("custom" when none).
+fn preset(presets: &[(&str, &str, &str)], value: &str) -> String {
+    presets.iter().find(|p| p.2.eq_ignore_ascii_case(value.trim())).map_or("custom".into(), |p| p.0.to_string())
+}
+
+/// The dropdown entries for `presets`, plus "Custom" while the settings file holds another value.
+fn choices(presets: &[(&str, &str, &str)], current: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = presets.iter().map(|p| (p.0.to_string(), p.1.to_string())).collect();
+    if current == "custom" {
+        v.push(("custom".into(), "Custom (from the settings file)".into()));
+    }
+    v
+}
+
 #[derive(Clone)]
 enum Kind {
     Toggle,
@@ -499,7 +534,14 @@ impl Settings {
     fn get_choice(&self, key: &str) -> String {
         let c = &self.cfg;
         match key {
-            "icon_shape" => c.icon_shape.trim().to_lowercase(),
+            "icon_shape" => crate::gfx::IconShape::from_setting(&c.icon_shape).setting().into(),
+            "icon_background" => preset(&TILES, if c.icon_background.trim().is_empty() { "auto" } else { &c.icon_background }),
+            "indicator_color" => preset(&MARK_COLORS, &c.indicator_color),
+            "indicator_style" => match c.indicator_style.trim().to_lowercase().as_str() {
+                "line" | "bar" => "line".into(),
+                "none" | "off" | "hidden" => "none".into(),
+                _ => "dot".into(),
+            },
             "background" => BACKGROUNDS
                 .iter()
                 .find(|b| b.2.eq_ignore_ascii_case(c.background_color.trim()))
@@ -515,6 +557,15 @@ impl Settings {
     fn set_choice(&mut self, key: &str, v: &str) {
         match key {
             "icon_shape" => self.cfg.icon_shape = v.into(),
+            "indicator_style" => self.cfg.indicator_style = v.into(),
+            "icon_background" => {
+                let Some(t) = TILES.iter().find(|t| t.0 == v) else { return };
+                self.cfg.icon_background = t.2.into();
+            }
+            "indicator_color" => {
+                let Some(t) = MARK_COLORS.iter().find(|t| t.0 == v) else { return };
+                self.cfg.indicator_color = t.2.into();
+            }
             "background" => {
                 let Some(b) = BACKGROUNDS.iter().find(|b| b.0 == v) else { return };
                 self.cfg.background_color = b.2.into();
@@ -553,6 +604,7 @@ impl Settings {
                 if self.get_choice("background") == "custom" {
                     backgrounds.push(("custom".into(), "Custom (from the settings file)".into()));
                 }
+                let tiles_off = crate::gfx::IconShape::from_setting(&self.cfg.icon_shape) == crate::gfx::IconShape::Original;
                 let mut sections = vec![
                     Section {
                         header: None,
@@ -570,12 +622,20 @@ impl Settings {
                                 "\u{E790}",
                                 "Icon shape",
                                 "Give every app icon the same outline",
-                                Choice(vec![
-                                    ("squircle".into(), "Rounded square".into()),
-                                    ("circle".into(), "Circle".into()),
-                                    ("original".into(), "Original icons".into()),
-                                ]),
+                                Choice(crate::gfx::IconShape::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
                             ),
+                            Row { enabled: !tiles_off, ..row("icon_background", "\u{E771}", "Tile colour", "The colour behind each icon", Choice(choices(&TILES, &self.get_choice("icon_background")))) },
+                            row(
+                                "indicator_style",
+                                "\u{E7C8}",
+                                "Running app mark",
+                                "What shows under apps that are open",
+                                Choice(vec![("dot".into(), "Dot".into()), ("line".into(), "Line".into()), ("none".into(), "None".into())]),
+                            ),
+                            Row {
+                                enabled: self.get_choice("indicator_style") != "none",
+                                ..row("indicator_color", "\u{E790}", "Mark colour", "", Choice(choices(&MARK_COLORS, &self.get_choice("indicator_color"))))
+                            },
                             row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock", Choice(backgrounds)),
                             row("corner_radius", "\u{E81E}", "Corner roundness", "", px(0.0, 40.0)),
                             row("spacing", "\u{E7C4}", "Space between icons", "", px(0.0, 30.0)),

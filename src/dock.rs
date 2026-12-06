@@ -444,6 +444,16 @@ impl Dock {
         (m.win_h - m.pad - m.base, dot_d, dot_y)
     }
 
+    /// Running apps are marked with a short bar instead of a dot.
+    fn indicator_line(&self) -> bool {
+        matches!(self.cfg.indicator_style.trim().to_lowercase().as_str(), "line" | "bar")
+    }
+
+    /// Running apps aren't marked at all.
+    fn indicator_hidden(&self) -> bool {
+        matches!(self.cfg.indicator_style.trim().to_lowercase().as_str(), "none" | "off" | "hidden")
+    }
+
     fn icon_surface(&mut self, paths: &[String]) -> Option<CompositionDrawingSurface> {
         let px = self.icon_cache_px;
         for p in paths {
@@ -480,14 +490,17 @@ impl Dock {
         slot.Children()?.InsertAtTop(&sprite)?;
         let dot = c.CreateSpriteVisual()?;
         let d = (4.0 * m.s).round();
-        dot.SetSize(v2(d, d))?;
+        // A dot, or a short bar ("line") on the same middle line.
+        let (dw, dh) = if self.indicator_line() { ((16.0 * m.s).round(), (3.0 * m.s).round().max(2.0)) } else { (d, d) };
+        dot.SetSize(v2(dw, dh))?;
         // The usual white dot would vanish on light glass: dark there.
         let mut dot_col = parse_color(&self.cfg.indicator_color, (255, 255, 255, 224));
         if self.cfg.glass().light && dot_col.0 > 200 && dot_col.1 > 200 && dot_col.2 > 200 {
             dot_col = (0, 0, 0, 190);
         }
         dot.SetBrush(&c.CreateColorBrushWithColor(color(dot_col))?)?;
-        dot.SetClip(&c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, d, d, v2(d / 2.0, d / 2.0), v2(d / 2.0, d / 2.0), v2(d / 2.0, d / 2.0), v2(d / 2.0, d / 2.0))?)?;
+        let rr = v2(dh / 2.0, dh / 2.0);
+        dot.SetClip(&c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, dw, dh, rr, rr, rr, rr)?)?;
         dot.SetOpacity(0.0)?;
         let label = self.label.clone().expect("scene built");
         let children = self.gfx.root.Children()?;
@@ -506,7 +519,7 @@ impl Dock {
         let refs: [(&str, &CompositionPropertySet); 2] = [("p", &props), ("g", &g)];
         bind(&c, &slot, "Offset", &format!("Vector3({x} - {}, p.Y, 0)", m.base / 2.0), &refs)?;
         bind(&c, &slot, "Scale", &format!("Vector3({k}, {k}, 1)"), &refs)?;
-        bind(&c, &dot, "Offset", &format!("Vector3({x} - {}, {dot_y}, 0)", dot_d / 2.0), &refs)?;
+        bind(&c, &dot, "Offset", &format!("Vector3({x} - {}, {}, 0)", dw / 2.0, dot_y + ((dot_d - dh) / 2.0).round()), &refs)?;
         Ok(Item {
             props,
             r: f32::NAN,
@@ -610,7 +623,7 @@ impl Dock {
             };
             let mut item = item;
             item.windows = windows;
-            let _ = item.dot.SetOpacity(if item.windows.is_empty() { 0.0 } else { 1.0 });
+            let _ = item.dot.SetOpacity(if item.windows.is_empty() || self.indicator_hidden() { 0.0 } else { 1.0 });
             items.push(item);
         }
         if let Ok(children) = self.gfx.root.Children() {
@@ -1748,9 +1761,12 @@ impl Dock {
         const PREVIEWS: usize = 17;
         const LAMP: usize = 18;
         const STATUS: usize = 19;
-        const SHAPE_SQUIRCLE: usize = 30;
-        const SHAPE_CIRCLE: usize = 31;
-        const SHAPE_ORIGINAL: usize = 32;
+        // Icon shapes: SHAPE0 + their place in IconShape::ALL.
+        const SHAPE0: usize = 30;
+        const SHAPE_END: usize = SHAPE0 + IconShape::ALL.len();
+        // Running-app marks: dot, line, none.
+        const MARK0: usize = 50;
+        const MARKS: [(&str, &str); 3] = [("dot", "Dot"), ("line", "Line"), ("none", "None")];
         const DISPLAY_MAIN: usize = 20;
         const DISPLAY_ALL: usize = 21;
         const ONLY_HERE: usize = 22;
@@ -1821,11 +1837,13 @@ impl Dock {
                 e.push(Entry::group(
                     "Icon shape",
                     Some('\u{E790}'),
-                    vec![
-                        Entry::tick(SHAPE_SQUIRCLE, "Rounded square", current == IconShape::Squircle),
-                        Entry::tick(SHAPE_CIRCLE, "Circle", current == IconShape::Circle),
-                        Entry::tick(SHAPE_ORIGINAL, "Original (each app's own)", current == IconShape::Original),
-                    ],
+                    IconShape::ALL.iter().enumerate().map(|(i, s)| Entry::tick(SHAPE0 + i, s.2, current == s.0)).collect(),
+                ));
+                let mark = if self.indicator_hidden() { "none" } else if self.indicator_line() { "line" } else { "dot" };
+                e.push(Entry::group(
+                    "Running app mark",
+                    Some('\u{E7C8}'),
+                    MARKS.iter().enumerate().map(|(i, m)| Entry::tick(MARK0 + i, m.1, mark == m.0)).collect(),
                 ));
                 let setting = self.cfg.display.trim().to_lowercase();
                 let is_num = setting.parse::<usize>().is_ok_and(|n| n >= 1 && n <= displays.len());
@@ -1909,13 +1927,13 @@ impl Dock {
                 self.cfg_text = self.cfg.save();
                 crate::minanim::set_enabled(self.cfg.magic_lamp);
             }
-            (SHAPE_SQUIRCLE | SHAPE_CIRCLE | SHAPE_ORIGINAL, _) => {
-                self.cfg.icon_shape = match cmd {
-                    SHAPE_CIRCLE => "circle",
-                    SHAPE_ORIGINAL => "original",
-                    _ => "squircle",
-                }
-                .into();
+            (k, _) if (SHAPE0..SHAPE_END).contains(&k) => {
+                self.cfg.icon_shape = IconShape::ALL[k - SHAPE0].1.into();
+                self.cfg_text = self.cfg.save();
+                self.rebuild();
+            }
+            (k, _) if (MARK0..MARK0 + MARKS.len()).contains(&k) => {
+                self.cfg.indicator_style = MARKS[k - MARK0].0.into();
                 self.cfg_text = self.cfg.save();
                 self.rebuild();
             }

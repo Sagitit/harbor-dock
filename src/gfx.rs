@@ -369,7 +369,8 @@ impl Gfx {
                     IconShape::Circle => factory
                         .CreateEllipseGeometry(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: l + ts / 2.0, y: t + ts / 2.0 }, radiusX: ts / 2.0, radiusY: ts / 2.0 })?
                         .cast()?,
-                    _ => squircle(&factory, l, t, ts)?.cast()?,
+                    IconShape::Squircle | IconShape::Original => squircle(&factory, l, t, ts)?.cast()?,
+                    _ => shape_outline(&factory, shape, l, t, ts)?.cast()?,
                 };
 
                 // Tile colour: the setting, else the icon's own edge colour (full-square icons),
@@ -426,7 +427,7 @@ impl Gfx {
                     ctx.FillGeometry(&geom, &brush, None::<&ID2D1Brush>);
                 } else {
                     // Centre the (trimmed) icon on the tile with some breathing room.
-                    let content = ts * if shape == IconShape::Circle { 0.64 } else { 0.70 };
+                    let content = ts * shape.content();
                     let s = (content / bw).min(content / bh);
                     let (dw, dh) = (bw * s, bh * s);
                     let (x, y) = (l + (ts - dw) / 2.0, t + (ts - dh) / 2.0);
@@ -708,14 +709,58 @@ pub enum IconShape {
     Squircle,
     /// Every icon on the same round tile.
     Circle,
+    /// A classic rounded rectangle (plain circular corners).
+    Rounded,
+    /// A square with only slightly softened corners.
+    Square,
+    /// A rounded hexagon, point up.
+    Hexagon,
+    /// Round on three corners, nearly square on the bottom-right one.
+    Teardrop,
+    /// Big round corners top-left and bottom-right, small ones on the others.
+    Leaf,
 }
 
 impl IconShape {
+    /// Every shape: what the settings file calls it, and what the menus call it.
+    pub const ALL: [(IconShape, &'static str, &'static str); 8] = [
+        (IconShape::Squircle, "squircle", "Squircle (macOS)"),
+        (IconShape::Rounded, "rounded", "Rounded square"),
+        (IconShape::Square, "square", "Square"),
+        (IconShape::Circle, "circle", "Circle"),
+        (IconShape::Hexagon, "hexagon", "Hexagon"),
+        (IconShape::Teardrop, "teardrop", "Teardrop"),
+        (IconShape::Leaf, "leaf", "Leaf"),
+        (IconShape::Original, "original", "Original (each app's own)"),
+    ];
+
     pub fn from_setting(s: &str) -> IconShape {
         match s.trim().to_lowercase().as_str() {
             "original" | "none" => IconShape::Original,
             "circle" | "round" => IconShape::Circle,
+            "rounded" | "rounded square" | "rounded-square" => IconShape::Rounded,
+            "square" => IconShape::Square,
+            "hexagon" | "hex" => IconShape::Hexagon,
+            "teardrop" | "drop" => IconShape::Teardrop,
+            "leaf" => IconShape::Leaf,
             _ => IconShape::Squircle,
+        }
+    }
+
+    /// The name the settings file uses for it.
+    pub fn setting(self) -> &'static str {
+        IconShape::ALL.iter().find(|s| s.0 == self).map_or("squircle", |s| s.1)
+    }
+
+    /// How much of the tile a loose glyph (one that doesn't fill a square) may take: less on
+    /// shapes that leave less room in their middle.
+    fn content(self) -> f32 {
+        match self {
+            IconShape::Circle => 0.64,
+            IconShape::Hexagon => 0.58,
+            IconShape::Teardrop | IconShape::Leaf => 0.66,
+            IconShape::Square => 0.72,
+            _ => 0.70,
         }
     }
 }
@@ -903,6 +948,80 @@ fn squircle(factory: &ID2D1Factory, l: f32, t: f32, size: f32) -> Result<ID2D1Pa
             .collect();
         sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
         sink.AddLines(&pts[1..]);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(path)
+    }
+}
+
+/// The outline of the polygon-based shapes (rounded square, square, hexagon, teardrop, leaf) in
+/// the square at (`l`, `t`) of side `size`.
+fn shape_outline(factory: &ID2D1Factory, shape: IconShape, l: f32, t: f32, size: f32) -> Result<ID2D1PathGeometry> {
+    let (r, b) = (l + size, t + size);
+    let square = |radii: [f32; 4]| -> Vec<((f32, f32), f32)> {
+        // Clockwise from the top-left corner; radii as fractions of the side.
+        vec![((l, t), radii[0] * size), ((r, t), radii[1] * size), ((r, b), radii[2] * size), ((l, b), radii[3] * size)]
+    };
+    let corners = match shape {
+        IconShape::Rounded => square([0.225; 4]),
+        IconShape::Square => square([0.09; 4]),
+        IconShape::Teardrop => square([0.5, 0.5, 0.1, 0.5]),
+        IconShape::Leaf => square([0.5, 0.12, 0.5, 0.12]),
+        _ => {
+            // Point-up hexagon as wide as the tile allows, a touch wider than regular so icons
+            // keep their size next to the others.
+            let (cx, cy) = (l + size / 2.0, t + size / 2.0);
+            let (rx, ry) = (size / 2.0, size / 2.0);
+            (0..6)
+                .map(|i| {
+                    let a = (-90.0 + 60.0 * i as f32).to_radians();
+                    ((cx + rx * a.cos() / 0.866 * 0.93, cy + ry * a.sin()), 0.13 * size)
+                })
+                .collect()
+        }
+    };
+    rounded_polygon(factory, &corners)
+}
+
+/// A closed polygon whose corners (clockwise, each with its own radius) are rounded off with
+/// circular arcs.
+fn rounded_polygon(factory: &ID2D1Factory, corners: &[((f32, f32), f32)]) -> Result<ID2D1PathGeometry> {
+    let n = corners.len();
+    let unit = |a: (f32, f32), b: (f32, f32)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        ((dx / len, dy / len), len)
+    };
+    // Each corner: where its arc starts and ends, and the two control points between.
+    let arcs: Vec<[D2D_POINT_2F; 4]> = (0..n)
+        .map(|i| {
+            let (p, radius) = corners[i];
+            let prev = corners[(i + n - 1) % n].0;
+            let next = corners[(i + 1) % n].0;
+            let (u_in, len_in) = unit(prev, p);
+            let (u_out, len_out) = unit(p, next);
+            // The angle the outline turns by at this corner.
+            let turn = (u_in.0 * u_out.0 + u_in.1 * u_out.1).clamp(-1.0, 1.0).acos();
+            // Never let neighbouring arcs overlap: at most half of each side.
+            let d = (radius * (turn / 2.0).tan()).min(len_in / 2.0).min(len_out / 2.0);
+            let rr = d / (turn / 2.0).tan().max(1e-6);
+            let h = 4.0 / 3.0 * (turn / 4.0).tan() * rr;
+            let a = (p.0 - u_in.0 * d, p.1 - u_in.1 * d);
+            let z = (p.0 + u_out.0 * d, p.1 + u_out.1 * d);
+            let pt = |x: f32, y: f32| D2D_POINT_2F { x, y };
+            [pt(a.0, a.1), pt(a.0 + u_in.0 * h, a.1 + u_in.1 * h), pt(z.0 - u_out.0 * h, z.1 - u_out.1 * h), pt(z.0, z.1)]
+        })
+        .collect();
+    unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        sink.BeginFigure(arcs[0][0], D2D1_FIGURE_BEGIN_FILLED);
+        for (i, a) in arcs.iter().enumerate() {
+            if i > 0 {
+                sink.AddLine(a[0]);
+            }
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: a[1], point2: a[2], point3: a[3] });
+        }
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
         Ok(path)

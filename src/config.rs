@@ -29,6 +29,8 @@ pub struct Config {
     pub border_color: String,
     /// Colour of the "app is running" dot, #RRGGBBAA.
     pub indicator_color: String,
+    /// How running apps are marked: "dot" (default), "line" (a short bar) or "none".
+    pub indicator_style: String,
     /// Show the app name above the icon under the mouse.
     pub show_labels: bool,
     /// Animation speed in milliseconds (lower = snappier).
@@ -47,7 +49,8 @@ pub struct Config {
     /// With auto_hide on: only hide when a window is in the dock's way (overlaps it).
     /// When nothing covers the dock, it stays visible.
     pub smart_hide: bool,
-    /// Give every app icon the same outline: "squircle" (rounded square), "circle" or "original".
+    /// Give every app icon the same outline: "squircle", "rounded", "square", "circle",
+    /// "hexagon", "teardrop", "leaf" or "original".
     pub icon_shape: String,
     /// Tile colour behind icons when icon_shape isn't "original": "auto" (from each icon) or #RRGGBBAA.
     pub icon_background: String,
@@ -106,6 +109,7 @@ impl Default for Config {
             background_color: "#1C1C1E66".into(),
             border_color: "#FFFFFF2E".into(),
             indicator_color: "#FFFFFFE0".into(),
+            indicator_style: "dot".into(),
             show_labels: true,
             animation_ms: 140,
             bounce_on_launch: true,
@@ -320,7 +324,10 @@ SETTINGS
                      Liquid glass copies the screen behind the dock live, so it bends what's
                      behind it; while it's on, the dock doesn't show in screenshots/recordings.
   border_color       Outline colour (#RRGGBBAA). Use #00000000 for no outline.
-  indicator_color    Colour of the dot under running apps.
+  indicator_color    Colour of the mark under running apps, e.g. "#FFFFFFE0" (white),
+                     "#0A84FFFF" (blue), "#30D158FF" (green), "#FF9F0AFF" (orange).
+  indicator_style    How running apps are marked: "dot" (default), "line" (a short bar)
+                     or "none".
   show_labels        true/false: show app names when hovering.
   animation_ms       Animation length. 80 = snappy, 140 = default, 250 = floaty. 0 = no animation.
   bounce_on_launch   true/false: bounce icons when starting an app.
@@ -335,12 +342,18 @@ SETTINGS
                      stays visible. false = always hide when the mouse leaves.
                      (Also in the right-click menu: "Only hide when a window is in the way".)
   icon_shape         Give every app icon the same outline:
-                       "squircle"  rounded square, like macOS / iPhone (default)
+                       "squircle"  smooth rounded square, like macOS / iPhone (default)
+                       "rounded"   classic rounded square
+                       "square"    square with slightly soft corners
                        "circle"    round tiles
+                       "hexagon"   rounded hexagon
+                       "teardrop"  round, with one square-ish corner (bottom right)
+                       "leaf"      big round corners top-left and bottom-right
                        "original"  each app's own icon, untouched
                      (Also in the right-click menu: "Icon shape".)
   icon_background    Tile colour behind icons: "auto" picks a colour from each icon,
-                     or set one colour for all, e.g. "#2C2C2EFF" (dark) or "#F2F2F7FF" (light).
+                     or set one colour for all, e.g. "#2C2C2EFF" (dark), "#F2F2F7FF" (light),
+                     "#000000FF" (black) or "#FFFFFF33" (see-through frost).
   hide_taskbar       true/false: hide the Windows taskbar while the dock runs. It comes back
                      when you quit the dock or turn this off.
                      (Also in the right-click menu: "Hide Windows taskbar".)
