@@ -52,7 +52,8 @@ pub struct Config {
     /// Give every app icon the same outline: "squircle", "rounded", "square", "circle",
     /// "hexagon", "teardrop", "leaf" or "original".
     pub icon_shape: String,
-    /// How icon tiles are drawn: "flat", "glass", "soft", "mono", "3d", "material" or "freeform".
+    /// How icon tiles are drawn: "flat", "glass", "glass-color", "soft", "mono", "3d",
+    /// "material" or "freeform".
     pub icon_style: String,
     /// Tile colour behind icons when icon_shape isn't "original": "auto" (from each icon) or #RRGGBBAA.
     pub icon_background: String,
@@ -356,7 +357,8 @@ SETTINGS
                      (Also in the right-click menu: "Icon shape".)
   icon_style         How the icon tiles are drawn (they follow Windows' light or dark mode):
                        "flat"      smooth tiles in each app's colour (macOS, default)
-                       "glass"     frosted see-through glass with a sheen and a bright rim
+                       "glass"     liquid glass, clear: logos as white glass on see-through tiles
+                       "glass-color" liquid glass, colour: each app's colours, shiny glass edges
                        "soft"      neumorphism: soft tiles lit from the top left
                        "mono"      every icon as a single-colour glyph
                        "3d"        glossy, realistic 3D tiles

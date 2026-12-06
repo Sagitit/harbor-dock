@@ -414,7 +414,7 @@ impl Gfx {
                     _ => from_icon,
                 });
                 let shade = |d: f32| color([bg[0] + d, bg[1] + d, bg[2] + d, bg[3]]);
-                let badge_colours = info.badge && user.is_none() && matches!(style, IconStyle::Flat | IconStyle::Skeuo);
+                let badge_colours = info.badge && user.is_none() && matches!(style, IconStyle::Flat | IconStyle::GlassColor | IconStyle::Skeuo);
                 let fill = match style {
                     IconStyle::Soft => gradient(&[stop(0.0, shade(0.05)), stop(1.0, shade(-0.06))], (l, t), (l + ts, t + ts))?,
                     IconStyle::Skeuo if badge_colours => {
@@ -470,7 +470,7 @@ impl Gfx {
                         restyled = mono_pixels(pixels, ink, info);
                         &restyled
                     }
-                    IconStyle::Glass | IconStyle::Soft | IconStyle::Skeuo => {
+                    IconStyle::Glass | IconStyle::GlassColor | IconStyle::Soft | IconStyle::Skeuo => {
                         restyled = restyle_pixels(pixels, w, h, info, style, [bg[0], bg[1], bg[2]], dark);
                         &restyled
                     }
@@ -548,6 +548,20 @@ impl Gfx {
                     Ok(())
                 };
                 match style {
+                    IconStyle::GlassColor => {
+                        // Coloured glass: a soft light across the top (over a full-square icon
+                        // too), a crisp bright rim along the top just inside the edge, and a
+                        // faint darker one along the bottom.
+                        let light = gradient(&[stop(0.0, color([1.0, 1.0, 1.0, 0.22])), stop(0.45, color([1.0, 1.0, 1.0, 0.0]))], (l, t), (l, t + ts))?;
+                        ctx.FillGeometry(&geom, &light, None::<&ID2D1Brush>);
+                        let d = line * 0.9;
+                        let inner = outline(l + d, t + d, ts - d * 2.0)?;
+                        let top = gradient(&[stop(0.0, color([1.0, 1.0, 1.0, 0.80])), stop(0.4, color([1.0, 1.0, 1.0, 0.0]))], (l, t), (l, t + ts))?;
+                        ctx.DrawGeometry(&inner, &top, line * 1.5, None::<&ID2D1StrokeStyle>);
+                        let bottom = gradient(&[stop(0.6, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, 0.30]))], (l, t), (l, t + ts))?;
+                        ctx.DrawGeometry(&inner, &bottom, line, None::<&ID2D1StrokeStyle>);
+                        ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.22]))?, line, None::<&ID2D1StrokeStyle>);
+                    }
                     IconStyle::Glass => {
                         // A bright rim lit from the top left and a fainter inner edge.
                         let rim = gradient(
@@ -1355,8 +1369,11 @@ pub fn panel_tint(dark: bool) -> Color {
 pub enum IconStyle {
     /// A smooth tile in the icon's colour (the macOS look).
     Flat,
-    /// Frosted, see-through glass with a sheen and a bright rim.
+    /// Apple's clear Liquid Glass: the logo as white glass floating over a see-through tile.
     Glass,
+    /// Apple's coloured Liquid Glass: each app's colours, with shiny glass edges lit from the
+    /// top and the logo floating over its tile.
+    GlassColor,
     /// Neumorphism: a tile the colour of a soft surface, lit from the top left.
     Soft,
     /// Every icon as a single-colour glyph on a plain tile.
@@ -1371,9 +1388,10 @@ pub enum IconStyle {
 
 impl IconStyle {
     /// Every style: (style, its setting, the name shown).
-    pub const ALL: [(IconStyle, &'static str, &'static str); 7] = [
+    pub const ALL: [(IconStyle, &'static str, &'static str); 8] = [
         (IconStyle::Flat, "flat", "Flat (macOS)"),
-        (IconStyle::Glass, "glass", "Liquid glass"),
+        (IconStyle::Glass, "glass", "Liquid glass (clear)"),
+        (IconStyle::GlassColor, "glass-color", "Liquid glass (colour)"),
         (IconStyle::Soft, "soft", "Soft 3D (neumorphism)"),
         (IconStyle::Mono, "mono", "Monochrome glyphs"),
         (IconStyle::Skeuo, "3d", "Realistic 3D"),
@@ -1383,7 +1401,8 @@ impl IconStyle {
 
     pub fn from_setting(s: &str) -> IconStyle {
         match s.trim().to_lowercase().as_str() {
-            "glass" | "liquid" | "liquid glass" | "glassmorphism" => IconStyle::Glass,
+            "glass" | "liquid" | "liquid glass" | "glassmorphism" | "glass-clear" | "clear glass" => IconStyle::Glass,
+            "glass-color" | "glass-colour" | "glass color" | "glass colour" | "colour glass" | "color glass" => IconStyle::GlassColor,
             "soft" | "neumorphism" | "neumorphic" | "soft 3d" => IconStyle::Soft,
             "mono" | "monochrome" | "glyph" | "glyphs" => IconStyle::Mono,
             "3d" | "skeuo" | "skeuomorphic" | "realistic" => IconStyle::Skeuo,
@@ -1423,8 +1442,7 @@ fn mono_pixels(px: &[u8], ink: [f32; 3], info: &IconInfo) -> Vec<u8> {
 /// Icon art rebuilt in a style from its own shapes. The glyph (a loose icon's own shape, or the
 /// part of a full-square icon that stands out from its background) becomes a height map lit
 /// from the top left:
-/// - glass: the glyph alone, as translucent glass tinted with its colour, with bright edges
-///   where light catches it and darker ones where it bends away;
+/// - the two liquid glass styles: see `glass_pixels`;
 /// - soft 3D: the glyph alone, embossed out of the soft surface (`surface`);
 /// - 3D: the whole icon, its glyph raised, shaded and glossy, casting a shadow.
 /// Premultiplied BGRA, the same size as the icon.
@@ -1436,6 +1454,7 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
     let mut col = vec![[0.0f32; 3]; n];
     let mut alpha = vec![0.0f32; n];
     let mut mask = vec![0.0f32; n];
+    let [bx0, by0, bx1, by1] = info.bbox;
     for i in 0..n.min(px.len() / 4) {
         let p = &px[i * 4..i * 4 + 4];
         let a = p[3] as f32 / 255.0;
@@ -1445,11 +1464,21 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
         let c = [(p[2] as f32 / 255.0 / a).min(1.0), (p[1] as f32 / 255.0 / a).min(1.0), (p[0] as f32 / 255.0 / a).min(1.0)];
         col[i] = c;
         alpha[i] = a;
-        mask[i] = if cut { a * ((luminance(c) - edge).abs() * 3.5).clamp(0.0, 1.0) } else { a };
+        // A badge's background may fade from top to bottom (Steam's): compare with it at this
+        // height, or part of the fade would count as glyph.
+        let back = if info.badge {
+            let f = (((i / w) as f32 - by0) / (by1 - by0).max(1.0)).clamp(0.0, 1.0);
+            luminance(info.badge_top) + (luminance(info.badge_bottom) - luminance(info.badge_top)) * f
+        } else {
+            edge
+        };
+        mask[i] = if cut { a * ((luminance(c) - back).abs() * 3.5).clamp(0.0, 1.0) } else { a };
     }
     // Softness in proportion to the visible icon.
-    let [bx0, by0, bx1, by1] = info.bbox;
     let size = (bx1 - bx0).max(by1 - by0).max(8.0);
+    if matches!(style, IconStyle::Glass | IconStyle::GlassColor) {
+        return glass_pixels(&col, &alpha, &mask, w, h, size, cut, style == IconStyle::GlassColor, dark);
+    }
     let r = (size * 0.03).round().max(1.0) as usize;
     let height = blur(&blur(&mask, w, h, r), w, h, r);
     let cast = if style == IconStyle::Skeuo { blur(&blur(&mask, w, h, r * 2), w, h, r * 2) } else { Vec::new() };
@@ -1477,20 +1506,6 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
             let lit = (nx * lx + ny * ly + lz) / len - lz;
             let m = mask[i];
             let (c, a) = match style {
-                IconStyle::Glass => {
-                    if m <= 0.0 {
-                        continue;
-                    }
-                    let mut c = mix3(col[i], white, 0.5);
-                    let mut a = m * if dark { 0.42 } else { 0.55 };
-                    let hl = (lit.max(0.0) * 2.4).min(1.0) * m;
-                    c = mix3(c, white, hl);
-                    a += hl * (1.0 - a);
-                    let sh = ((-lit).max(0.0) * 1.4).min(1.0) * m * 0.55;
-                    c = mix3(c, black, sh);
-                    a += sh * (1.0 - a);
-                    (c, a)
-                }
                 IconStyle::Soft => {
                     if m <= 0.0 {
                         continue;
@@ -1532,6 +1547,87 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
     out
 }
 
+/// Apple's Liquid Glass, rebuilt from the glyph (`mask`, from `restyle_pixels`), lit from the
+/// top left. A lightly blurred copy of the glyph gives the crisp bright edge where its sides
+/// face the light; a softer one its gentle curve; a much softer one, dropped a little, the
+/// shadow it casts, so it floats.
+/// - clear (`colour` false): the glyph alone, as nearly white glass with a hint of its colour;
+///   never shaded dark, it only gets clearer where it curves away;
+/// - colour: the icon keeps its colours (a full-square icon its background too, which the
+///   glyph's shadow falls on), with the same bright edge and shadow.
+/// Premultiplied BGRA.
+#[allow(clippy::too_many_arguments)]
+fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize, size: f32, cut: bool, colour: bool, dark: bool) -> Vec<u8> {
+    let n = w * h;
+    let rc = (size * 0.012).round().max(1.0) as usize;
+    let rs = (size * 0.03).round().max(1.0) as usize;
+    let rsh = (size * 0.04).round().max(1.0) as usize;
+    let drop = (size * 0.03).round().max(1.0) as usize;
+    let crisp = blur(mask, w, h, rc);
+    let soft = blur(&blur(mask, w, h, rs), w, h, rs);
+    let shadow = blur(&blur(mask, w, h, rsh), w, h, rsh);
+    // How squarely a spot faces the light (top left): about 1 on an edge facing it, -1 on one
+    // facing away, 0 on flat parts. `k` undoes the blur's spreading of the edge.
+    let facing = |map: &[f32], x: usize, y: usize, k: f32| -> (f32, f32) {
+        let gx = (map[y * w + (x + 1).min(w - 1)] - map[y * w + x.saturating_sub(1)]) * k;
+        let gy = (map[(y + 1).min(h - 1) * w + x] - map[y.saturating_sub(1) * w + x]) * k;
+        ((gx + gy) * std::f32::consts::FRAC_1_SQRT_2, (gx * gx + gy * gy).sqrt().min(1.0))
+    };
+    let (kc, ks) = ((2 * rc + 1) as f32 / 2.0, (2 * rs + 1) as f32 / 2.0);
+    let white = [1.0f32; 3];
+    let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    let shade = if dark { 0.40 } else { 0.30 };
+    let mut out = vec![0u8; n * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let m = mask[i];
+            let s = if y >= drop { shadow[(y - drop) * w + x] } else { 0.0 };
+            if m <= 0.0 && s <= 0.0 && alpha[i] <= 0.0 {
+                continue;
+            }
+            let (face, edge) = facing(&crisp, x, y, kc);
+            let (curve, _) = facing(&soft, x, y, ks);
+            let hl = (face.max(0.0) * 1.2).min(1.0) * m;
+            let rim = edge * m * 0.35;
+            let (c, a) = if colour {
+                let mut c = mix3(col[i], white, hl.max(rim) * 0.8);
+                c = mix3(c, white, (curve.max(0.0) * 0.25).min(0.25) * m);
+                if cut {
+                    // Floating over its own background, which its shadow darkens.
+                    let k = 1.0 - s * shade * (1.0 - m);
+                    ([c[0] * k, c[1] * k, c[2] * k], alpha[i])
+                } else {
+                    let a0 = alpha[i];
+                    let a = a0 + s * shade * (1.0 - a0);
+                    ([c[0] * a0 / a.max(1e-6), c[1] * a0 / a.max(1e-6), c[2] * a0 / a.max(1e-6)], a)
+                }
+            } else {
+                let mut c = mix3(col[i], white, 0.85);
+                c = mix3(c, white, (curve.max(0.0) * 0.5).min(1.0) * m);
+                c = mix3(c, white, hl.max(rim));
+                let mut a = m * if dark { 0.82 } else { 0.9 };
+                a *= 1.0 - 0.22 * (-curve).clamp(0.0, 1.0);
+                a += hl * (1.0 - a);
+                // Over its shadow (black), which shows only outside the glyph.
+                let sa = s * shade * (1.0 - m);
+                let total = a + sa * (1.0 - a);
+                if total <= 0.0 {
+                    continue;
+                }
+                ([c[0] * a / total, c[1] * a / total, c[2] * a / total], total)
+            };
+            let a = a.clamp(0.0, 1.0);
+            let o = &mut out[i * 4..i * 4 + 4];
+            o[0] = (c[2].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[1] = (c[1].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[2] = (c[0].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[3] = (a * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
 /// A box blur of radius `r` (rows, then columns).
 fn blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let mut tmp = vec![0.0f32; src.len()];
@@ -1556,4 +1652,81 @@ fn blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 64×64 transparent icon with a plus sign in `c` (premultiplied BGRA).
+    fn plus(c: [u8; 3]) -> Vec<u8> {
+        let mut px = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let on = ((26..38).contains(&x) && (12..52).contains(&y)) || ((12..52).contains(&x) && (26..38).contains(&y));
+                if on {
+                    let i = (y * 64 + x) * 4;
+                    px[i..i + 4].copy_from_slice(&[c[2], c[1], c[0], 255]);
+                }
+            }
+        }
+        px
+    }
+
+    /// Unpremultiplied (rgb, alpha) at (x, y) of a 64-wide picture.
+    fn at(px: &[u8], x: usize, y: usize) -> ([f32; 3], f32) {
+        let p = &px[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
+        let a = p[3] as f32 / 255.0;
+        if a <= 0.0 {
+            return ([0.0; 3], 0.0);
+        }
+        ([p[2] as f32 / 255.0 / a, p[1] as f32 / 255.0 / a, p[0] as f32 / 255.0 / a], a)
+    }
+
+    #[test]
+    fn from_setting_glass() {
+        assert_eq!(IconStyle::from_setting("glass"), IconStyle::Glass);
+        assert_eq!(IconStyle::from_setting("glass-color"), IconStyle::GlassColor);
+        assert_eq!(IconStyle::from_setting("Glass Colour"), IconStyle::GlassColor);
+        assert!(IconStyle::ALL.contains(&(IconStyle::Glass, "glass", "Liquid glass (clear)")));
+        assert!(IconStyle::ALL.contains(&(IconStyle::GlassColor, "glass-color", "Liquid glass (colour)")));
+    }
+
+    #[test]
+    fn clear_glass_logo_reads_white() {
+        let px = plus([0, 0, 0]);
+        let info = analyze(&px, 64, 64).unwrap();
+        assert!(!info.full_bleed && !info.badge);
+        for dark in [true, false] {
+            let out = restyle_pixels(&px, 64, 64, &info, IconStyle::Glass, [1.0; 3], dark);
+            let (c, a) = at(&out, 32, 32);
+            assert!(luminance(c) > 0.8, "centre luminance {} (dark {dark})", luminance(c));
+            assert!(a > 0.5, "centre alpha {a}");
+        }
+    }
+
+    #[test]
+    fn clear_glass_casts_shadow() {
+        let px = plus([0, 0, 0]);
+        let info = analyze(&px, 64, 64).unwrap();
+        let out = restyle_pixels(&px, 64, 64, &info, IconStyle::Glass, [1.0; 3], true);
+        // Just under the plus's right arm, outside the logo.
+        let (c, a) = at(&out, 46, 39);
+        assert!(a > 0.0, "no shadow under the logo");
+        assert!(luminance(c) < 0.3, "shadow luminance {}", luminance(c));
+        // And none above it.
+        assert!(at(&out, 46, 22).1 < a);
+    }
+
+    #[test]
+    fn colour_glass_keeps_colour() {
+        let px = plus([255, 0, 0]);
+        let info = analyze(&px, 64, 64).unwrap();
+        let out = restyle_pixels(&px, 64, 64, &info, IconStyle::GlassColor, [1.0; 3], true);
+        let (c, a) = at(&out, 32, 32);
+        assert!(c[0] > 2.0 * c[1] && a > 0.9, "centre {c:?} {a}");
+        // The top-left edge catches the light.
+        let (e, _) = at(&out, 13, 27);
+        assert!(e[1] > c[1] + 0.15, "edge not lit: {e:?}");
+    }
 }
