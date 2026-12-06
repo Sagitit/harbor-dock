@@ -52,6 +52,11 @@ pub fn icon_spot(hwnd: HWND) -> Option<RECT> {
     ICON_SPOTS.with(|s| s.borrow().values().flatten().find(|(h, _)| *h == hwnd.0 as isize).map(|(_, r)| *r))
 }
 
+/// Every dock window (one per display it's on).
+pub fn dock_windows() -> Vec<HWND> {
+    ICON_SPOTS.with(|s| s.borrow().keys().map(|h| HWND(*h as *mut _)).collect())
+}
+
 /// A dock went away: forget its icon spots.
 pub fn forget_icon_spots(dock: HWND) {
     ICON_SPOTS.with(|s| s.borrow_mut().remove(&(dock.0 as isize)));

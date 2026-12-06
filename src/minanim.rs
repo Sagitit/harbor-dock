@@ -312,6 +312,35 @@ pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT, any_age: bool) -> boo
 /// nothing) when there's no effect to play, so the caller restores it the plain way.
 /// The window comes back under a cover straight away (see `bring_back_early`), so the picture
 /// that pours out is kept up to date; `dock` is the dock window and `glass` where its glass is.
+/// Puts an effect window (always-on-top) just under the docks, so a dock never vanishes under
+/// it: a minimizing window flows into its icon from behind the dock, and the still pictures
+/// before and after the effect (as big as a maximized window) leave the dock showing.
+fn under_docks(hwnd: HWND) {
+    unsafe {
+        let docks: Vec<HWND> = crate::dock::dock_windows()
+            .into_iter()
+            .filter(|d| IsWindowVisible(*d).as_bool() && (GetWindowLongW(*d, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0)
+            .collect();
+        // The lowest of them in the stacking order: under that one is under all of them.
+        let mut lowest = None;
+        let mut w = GetTopWindow(None).unwrap_or_default();
+        for _ in 0..4096 {
+            if w.is_invalid() {
+                break;
+            }
+            if docks.contains(&w) {
+                lowest = Some(w);
+            }
+            w = GetWindow(w, GW_HWNDNEXT).unwrap_or_default();
+        }
+        if let Some(d) = lowest {
+            if d != hwnd {
+                let _ = SetWindowPos(hwnd, d, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+}
+
 pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT, dock: HWND, glass: RECT) -> bool {
     if !ENABLED.load(Ordering::Relaxed) || !unsafe { IsIconic(target) }.as_bool() {
         return false;
@@ -572,6 +601,7 @@ fn waiting_cover_shown(hwnd: HWND) -> bool {
                 let _ = SetLayeredWindowAttributes(lamp.hwnd, COLORREF(0), 255, LWA_ALPHA);
                 let _ = SetWindowPos(lamp.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
+            under_docks(lamp.hwnd);
         }
         fits
     })
@@ -1038,9 +1068,10 @@ impl Lamp {
         log(&format!("minimize: cover built {:?} ago", s.made.elapsed()));
         unsafe {
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
-            // Above everything, the dock too (it may have come up over it since).
+            // Above everything but the docks (other windows may have come up over it since).
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        under_docks(self.hwnd);
         self.last = Some((target.0 as isize, true, Instant::now()));
         self.queued = Some((s.snap, s.win, s.icon, s.picture));
         unsafe { PostMessageW(self.hwnd, WM_APP_LAMP_BUILD, WPARAM(0), LPARAM(0)).is_ok() }
@@ -1143,8 +1174,10 @@ impl Lamp {
         }
         unsafe {
             let _ = SetWindowPos(bd, HWND_TOPMOST, area.left, area.top, w as i32, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            // Under the dock, so the dock stays live (and over everything else).
+            // Under the dock and the effect (which sits just under the dock), so the dock stays
+            // live and the window pours out over the cover; over everything else.
             let _ = SetWindowPos(bd, dock, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetWindowPos(bd, HWND(lamp as *mut _), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
         }
         // The window comes back under the cover only once the cover is on the screen: once the
         // graphics have taken it (then a screen refresh more). A fixed wait wasn't always enough:
@@ -1455,6 +1488,7 @@ impl Lamp {
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
+        under_docks(self.hwnd);
         Ok(picture)
     }
 
@@ -1510,6 +1544,13 @@ impl Lamp {
         }
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        under_docks(self.hwnd);
+        // The restore cover stays under the effect.
+        if let Some((bd, _)) = self.backdrop.as_ref() {
+            unsafe {
+                let _ = SetWindowPos(*bd, self.hwnd, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
         }
         // Fade the last bit as it disappears into the icon (or appears out of it).
         let fade = c.CreateScalarKeyFrameAnimation()?;
