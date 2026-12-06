@@ -523,21 +523,8 @@ impl Gfx {
                         // Shade up from the bottom edge, in a deeper tone of the tile's colour.
                         let d = |v: f32| v * 0.35;
                         blurred(&frame, [d(bg[0]), d(bg[1]), d(bg[2]), 0.60], ts * 0.07, -ts * 0.015, -ts * 0.06)?;
-                        // Light down from the top edge: a wide glow and a crisper rim.
-                        blurred(&frame, [1.0, 1.0, 1.0, 0.55], ts * 0.06, ts * 0.015, ts * 0.05)?;
-                        blurred(&frame, [1.0, 1.0, 1.0, 0.45], ts * 0.015, ts * 0.008, ts * 0.018)?;
-                        // A soft glow where the light falls, toward the top left.
-                        let glow = ctx.CreateRadialGradientBrush(
-                            &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                                center: D2D_POINT_2F { x: l + ts * 0.32, y: t + ts * 0.24 },
-                                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                                radiusX: ts * 0.5,
-                                radiusY: ts * 0.4,
-                            },
-                            None,
-                            &rt.CreateGradientStopCollection(&[stop(0.0, color([1.0, 1.0, 1.0, 0.22])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?,
-                        )?;
-                        ctx.FillGeometry(&geom, &glow, None::<&ID2D1Brush>);
+                        // Light down from the top edge: soft and wide, matte (no shine).
+                        blurred(&frame, [1.0, 1.0, 1.0, 0.32], ts * 0.07, ts * 0.015, ts * 0.05)?;
                         Ok(())
                     })();
                     ctx.PopLayer();
@@ -1886,7 +1873,7 @@ fn soft_pixels(col: &[[f32; 3]], mask: &[f32], w: usize, h: usize, size: f32, da
 
 /// Soft 3D (clay): the glyph inflated like a soft cushion of clay, lit from above (a little from the
 /// left). A wide blur of the glyph is its height, so it bulges most in the middle of each stroke:
-/// - faces turned to the light are lighter, with a soft sheen where they face it squarely;
+/// - faces turned to the light are lighter (matte: no shine);
 /// - those turned away are shaded in a deeper tone of its own colour (a full-square icon's glyph
 ///   picks up some of the tile's colour, `back`, there, as light bounces off the tile);
 /// - its edges, where it curves down onto the tile, a little darker all round.
@@ -1907,8 +1894,6 @@ fn clay_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize
         (x / len, y / len, z / len)
     };
     let (lx, ly, lz) = norm(-0.35, -0.9, 1.0);
-    // Half way between the light and the eye: where the sheen is brightest.
-    let (hx, hy, hz) = norm(lx, ly, lz + 1.0);
     let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
     let shade = [back[0] * 0.30, back[1] * 0.30, back[2] * 0.30];
     let mut out = vec![0u8; n * 4];
@@ -1929,7 +1914,7 @@ fn clay_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize
             let lit = nx * lx + ny * ly + nz * lz - lz;
             let mut c = col[i];
             if lit > 0.0 {
-                c = mix3(c, [1.0; 3], (lit * 2.0).min(0.7) * m);
+                c = mix3(c, [1.0; 3], (lit * 1.6).min(0.45) * m);
             } else {
                 let deep = mix3([c[0] * 0.55, c[1] * 0.55, c[2] * 0.55], back, if cut { 0.35 } else { 0.0 });
                 c = mix3(c, deep, ((-lit) * 1.8).min(1.0) * m);
@@ -1937,9 +1922,6 @@ fn clay_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize
             // Darker where it curves down onto the tile.
             let edge = (1.0 - height[i] * 1.6).clamp(0.0, 1.0) * m;
             c = mix3(c, [c[0] * 0.7, c[1] * 0.7, c[2] * 0.7], edge * 0.5);
-            // A soft sheen, only on the faces turned up to the light.
-            let sheen = (nx * hx + ny * hy + nz * hz).max(0.0).powi(16) * (1.0 - nz).min(0.25) * 4.0;
-            c = mix3(c, [1.0; 3], (sheen * 0.45).min(0.45) * m);
             // Glyph over its shadow, which shows only outside it.
             let a = g + sa * (1.0 - g);
             if a <= 0.0 {
