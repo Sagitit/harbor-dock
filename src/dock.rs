@@ -106,7 +106,11 @@ pub struct Item {
     windows: Vec<HWND>,
     slot: ContainerVisual,
     sprite: SpriteVisual,
-    dot: SpriteVisual,
+    /// The running-app mark: a group of up to three dots or bars (`marks`), one per window.
+    dot: ContainerVisual,
+    marks: Vec<SpriteVisual>,
+    /// How many windows the marks show now.
+    mark_count: usize,
     fresh: bool,
     /// Live values the compositor reads every frame (see `bind_item`):
     /// R = resting centre x, C = magnified centre x, S = magnified scale,
@@ -488,19 +492,23 @@ impl Dock {
             sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
         }
         slot.Children()?.InsertAtTop(&sprite)?;
-        let dot = c.CreateSpriteVisual()?;
-        let d = (4.0 * m.s).round();
-        // A dot, or a short bar ("line") on the same middle line.
-        let (dw, dh) = if self.indicator_line() { ((16.0 * m.s).round(), (3.0 * m.s).round().max(2.0)) } else { (d, d) };
-        dot.SetSize(v2(dw, dh))?;
+        // The running-app mark: up to three dots (or bars), one per open window, centred under
+        // the icon (see `layout_marks`). The group sits at the icon's centre line.
+        let dot = c.CreateContainerVisual()?;
         // The usual white dot would vanish on light glass: dark there.
         let mut dot_col = parse_color(&self.cfg.indicator_color, (255, 255, 255, 224));
         if self.cfg.glass().light && dot_col.0 > 200 && dot_col.1 > 200 && dot_col.2 > 200 {
             dot_col = (0, 0, 0, 190);
         }
-        dot.SetBrush(&c.CreateColorBrushWithColor(color(dot_col))?)?;
-        let rr = v2(dh / 2.0, dh / 2.0);
-        dot.SetClip(&c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, dw, dh, rr, rr, rr, rr)?)?;
+        let brush = c.CreateColorBrushWithColor(color(dot_col))?;
+        let mut marks = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let mark = c.CreateSpriteVisual()?;
+            mark.SetBrush(&brush)?;
+            mark.SetOpacity(0.0)?;
+            dot.Children()?.InsertAtTop(&mark)?;
+            marks.push(mark);
+        }
         dot.SetOpacity(0.0)?;
         let label = self.label.clone().expect("scene built");
         let children = self.gfx.root.Children()?;
@@ -519,7 +527,7 @@ impl Dock {
         let refs: [(&str, &CompositionPropertySet); 2] = [("p", &props), ("g", &g)];
         bind(&c, &slot, "Offset", &format!("Vector3({x} - {}, p.Y, 0)", m.base / 2.0), &refs)?;
         bind(&c, &slot, "Scale", &format!("Vector3({k}, {k}, 1)"), &refs)?;
-        bind(&c, &dot, "Offset", &format!("Vector3({x} - {}, {}, 0)", dw / 2.0, dot_y + ((dot_d - dh) / 2.0).round()), &refs)?;
+        bind(&c, &dot, "Offset", &format!("Vector3({x}, {}, 0)", dot_y + (dot_d / 2.0).round()), &refs)?;
         Ok(Item {
             props,
             r: f32::NAN,
@@ -535,8 +543,54 @@ impl Dock {
             slot,
             sprite,
             dot,
+            marks,
+            mark_count: 0,
             fresh: true,
         })
+    }
+
+    /// Shows `n` open windows under an item: one dot (or bar) per window up to three; with
+    /// more, the third one stretches into a dash ("• • ━"), for "and more".
+    fn layout_marks(&self, item: &mut Item, n: usize) {
+        let n = if self.indicator_hidden() { 0 } else { n };
+        if n == item.mark_count {
+            return;
+        }
+        item.mark_count = n;
+        let s = self.metrics().s;
+        let line = self.indicator_line();
+        let d = (4.0 * s).round();
+        let shown = n.min(3);
+        // Each mark's size: dots are round; bars share a fixed overall length.
+        let (h, gap) = if line { ((3.0 * s).round().max(2.0), (3.0 * s).round()) } else { (d, (3.0 * s).round()) };
+        let unit = if line {
+            match shown {
+                1 => (16.0 * s).round(),
+                2 => (9.0 * s).round(),
+                _ => (7.0 * s).round(),
+            }
+        } else {
+            d
+        };
+        let widths: Vec<f32> = (0..shown).map(|i| if n > 3 && i == 2 { unit * 2.5 } else { unit }).collect();
+        let total = widths.iter().sum::<f32>() + gap * shown.saturating_sub(1) as f32;
+        let mut x = -(total / 2.0).round();
+        let c = &self.gfx.compositor;
+        for (i, mark) in item.marks.iter().enumerate() {
+            if i >= shown {
+                let _ = mark.SetOpacity(0.0);
+                continue;
+            }
+            let w = widths[i];
+            let r = v2(h / 2.0, h / 2.0);
+            let _ = mark.SetSize(v2(w, h));
+            let _ = mark.SetOffset(v3(x, -(h / 2.0).round(), 0.0));
+            if let Ok(clip) = c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, w, h, r, r, r, r) {
+                let _ = mark.SetClip(&clip);
+            }
+            let _ = mark.SetOpacity(1.0);
+            x += w + gap;
+        }
     }
 
     // ---------------------------------------------------------------- app tracking
@@ -623,6 +677,8 @@ impl Dock {
             };
             let mut item = item;
             item.windows = windows;
+            let open = item.windows.len();
+            self.layout_marks(&mut item, open);
             let _ = item.dot.SetOpacity(if item.windows.is_empty() || self.indicator_hidden() { 0.0 } else { 1.0 });
             items.push(item);
         }
