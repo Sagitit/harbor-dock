@@ -2,7 +2,7 @@
 
 use crate::apps::{self, APPS_FOLDER, Target, WinInfo, WindowScanner};
 use crate::config::{self, Config, PinnedApp, parse_color};
-use crate::gfx::{Gfx, IconShape, color, ms, v2, v3};
+use crate::gfx::{Gfx, IconShape, IconStyle, color, ms, v2, v3};
 use crate::preview::{Preview, PreviewClick};
 use std::collections::HashMap;
 use windows::UI::Composition::*;
@@ -33,6 +33,8 @@ pub const TIMER_SNAP: usize = 10;
 pub const TIMER_STATUS: usize = 11;
 /// Controller timer: OLED care (drift and dim), checked twice a second.
 pub const TIMER_OLED: usize = 12;
+/// The docks were busy (a menu open) when asked to match the displays: try again shortly.
+pub const TIMER_SYNC: usize = 13;
 
 /// Sent to the controller window: re-check which displays should have a dock.
 pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
@@ -362,7 +364,8 @@ impl Dock {
         self.label_for = None;
         self.hovering = false;
         let icon_px = (m.base * m.mag).ceil();
-        let icon_style = format!("{}|{}", self.cfg.icon_shape.trim().to_lowercase(), self.cfg.icon_background.trim().to_lowercase());
+        // Icons are drawn again when their look changes (the styles follow light or dark mode too).
+        let icon_style = format!("{}|{}|{}|{}", self.cfg.icon_shape.trim().to_lowercase(), self.cfg.icon_background.trim().to_lowercase(), self.cfg.icon_style.trim().to_lowercase(), crate::settings::theme().0);
         if (icon_px - self.icon_cache_px).abs() > 0.5 || icon_style != self.icon_cache_style {
             self.icon_cache.clear();
             self.icon_cache_px = icon_px;
@@ -476,7 +479,8 @@ impl Dock {
                     "" | "auto" => None,
                     c => Some(parse_color(c, (44, 44, 46, 255))),
                 };
-                if let Ok(s) = self.gfx.icon_surface(&pixels, w, h, px, shape, tile) {
+                let style = IconStyle::from_setting(&self.cfg.icon_style);
+                if let Ok(s) = self.gfx.icon_surface(&pixels, w, h, px, shape, tile, style) {
                     self.icon_cache.insert(p.clone(), s.clone());
                     return Some(s);
                 }
@@ -788,6 +792,33 @@ impl Dock {
         kinds
     }
 
+    /// The dock corners' radius in pixels: at most half the dock's height (a pill).
+    fn corner_px(&self, m: &Metrics) -> f32 {
+        (self.cfg.corner_radius * m.s).min(m.plate_h / 2.0)
+    }
+
+    /// Room at each end of the apps: the padding, or more when the corners are so round that
+    /// the first and last icons would poke out of them.
+    fn side_pad(&self, m: &Metrics) -> f32 {
+        let r = self.corner_px(m);
+        // How round the icons' own corners are, as a share of their size.
+        let own = match IconShape::from_setting(&self.cfg.icon_shape) {
+            IconShape::Circle => 0.5,
+            IconShape::Squircle | IconShape::Rounded => 0.225,
+            IconShape::Hexagon => 0.25,
+            _ => 0.1,
+        };
+        let ri = own * m.base;
+        // The icon's corner circle must sit inside the dock's, with a little air between.
+        let dy = r - m.pad - ri;
+        if dy <= 0.0 {
+            return m.pad;
+        }
+        let room = (r - ri - 2.0 * m.s).max(0.0);
+        let px = r - ri - (room * room - dy * dy).max(0.0).sqrt();
+        m.pad.max(px.ceil())
+    }
+
     /// Positions every icon. With a mouse x, icons near it grow (macOS-style) and the
     /// row widens around the cursor so the icon under it stays put.
     fn compute(&self, mouse: Option<f32>) -> Layout {
@@ -803,9 +834,10 @@ impl Dock {
         let extra = self.status_width();
         let island_gap = if extra > 0.0 { (10.0 * m.s).round() } else { 0.0 };
         let mut x0 = ((self.win_w - total_rest.max(m.base)) / 2.0).round();
-        let overhang = x0 + total_rest.max(m.base) + m.pad + island_gap + extra + m.pad - self.win_w;
+        let side = self.side_pad(&m);
+        let overhang = x0 + total_rest.max(m.base) + side + island_gap + extra + m.pad - self.win_w;
         if overhang > 0.0 {
-            x0 = (x0 - overhang).max(m.pad).round();
+            x0 = (x0 - overhang).max(side).round();
         }
         let mut rest_start = Vec::with_capacity(n);
         let mut x = 0.0;
@@ -853,13 +885,13 @@ impl Dock {
             }
         };
         let mut layout = Layout {
-            left: x0m - m.pad,
-            right: x0m + total_mag.max(m.base) + m.pad,
-            outer_right: x0m + total_mag.max(m.base) + m.pad + if extra > 0.0 { island_gap + extra } else { 0.0 },
+            left: x0m - side,
+            right: x0m + total_mag.max(m.base) + side,
+            outer_right: x0m + total_mag.max(m.base) + side + if extra > 0.0 { island_gap + extra } else { 0.0 },
             centers: vec![self.drag.map_or(0.0, |d| d.pos.0); self.items.len()],
             scales: vec![1.0; self.items.len()],
             sep_x: None,
-            status_left: x0m + total_mag.max(m.base) + m.pad + island_gap,
+            status_left: x0m + total_mag.max(m.base) + side + island_gap,
         };
         for (i, k) in kinds.iter().enumerate() {
             let center = x0m + mag_start[i] + mag_w[i] / 2.0;
@@ -888,7 +920,17 @@ impl Dock {
         let anims = self.anims.clone();
         let drag = self.drag.filter(|d| d.active);
 
-        glide(&c, &g, "H", &mut self.h, if mouse.is_some() { 1.0 } else { 0.0 }, dur);
+        // The magnification swells in and out gently (an even ease, a bit longer than the other
+        // animations): coming onto the dock from above or below, straight onto an icon, it
+        // would otherwise jump to full size at once.
+        if dur > 0 && (self.h - if mouse.is_some() { 1.0 } else { 0.0 }).abs() >= 0.01 {
+            let on = mouse.is_some();
+            let swell = if on { (dur as f32 * 2.0).clamp(160.0, 900.0) } else { (dur as f32 * 1.6).clamp(140.0, 700.0) } as u32;
+            let curve = if on { ((0.3, 0.0), (0.2, 1.0)) } else { ((0.4, 0.0), (0.3, 1.0)) };
+            glide_eased(&c, &g, "H", &mut self.h, if on { 1.0 } else { 0.0 }, swell, curve);
+        } else {
+            glide(&c, &g, "H", &mut self.h, if mouse.is_some() { 1.0 } else { 0.0 }, dur);
+        }
 
         for (i, it) in self.items.iter_mut().enumerate() {
             let p = &it.props;
@@ -1071,7 +1113,7 @@ impl Dock {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
         }
-        if !self.cfg.auto_hide || self.tucked || self.hovering || self.drag.is_some() || self.preview_visible() {
+        if !self.cfg.auto_hide || self.tucked || self.hovering || self.drag.is_some() || self.preview_visible() || crate::menu::is_open() {
             return;
         }
         if self.cfg.smart_hide && !self.window_in_the_way() {
@@ -1084,7 +1126,7 @@ impl Dock {
         let _ = self.gfx.root.SetOffset(v3(rest.X, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
         // Shrink the input area to the edge strip once the slide has finished.
         unsafe {
-            SetTimer(self.hwnd, TIMER_REGION, self.cfg.animation_ms + 80, None);
+            SetTimer(self.hwnd, TIMER_REGION, (self.cfg.animation_ms as f32 * 1.6).clamp(140.0, 700.0) as u32 + 80, None);
         }
     }
 
@@ -1325,7 +1367,7 @@ impl Dock {
         }
         self.schedule_preview_hide();
         unsafe {
-            SetTimer(self.hwnd, TIMER_REGION, self.cfg.animation_ms + 80, None);
+            SetTimer(self.hwnd, TIMER_REGION, (self.cfg.animation_ms as f32 * 1.6).clamp(140.0, 700.0) as u32 + 80, None);
         }
         self.schedule_tuck();
     }
@@ -1783,7 +1825,10 @@ impl Dock {
 
     /// Shows one of the dock's glass menus above the dock, centred over `centre_x` (screen
     /// pixels; the mouse when None), and returns what was picked.
-    fn run_menu(&mut self, entries: Vec<crate::menu::Entry>, centre_x: Option<i32>) -> Option<usize> {
+    /// `toggle` applies a switch or tick clicked while the menu is open and returns the menu's
+    /// new entries (the menu then stays open), or None to close the menu and return it.
+    fn run_menu(&mut self, entries: Vec<crate::menu::Entry>, centre_x: Option<i32>, toggle: Option<fn(&mut Dock, usize) -> Option<Vec<crate::menu::Entry>>>) -> Option<usize> {
+        use crate::menu::{Event, Place, Reply};
         let m = self.metrics();
         let mut wr = RECT::default();
         let mut pt = POINT::default();
@@ -1792,17 +1837,22 @@ impl Dock {
             let _ = GetCursorPos(&mut pt);
         }
         let dock_top = wr.top + (m.win_h - m.plate_h) as i32;
+        let place = Place::Above { centre_x: centre_x.unwrap_or(pt.x), bottom: dock_top - (10.0 * m.s) as i32 };
         let (engine, hwnd) = (self.gfx.engine(), self.hwnd);
-        // The clock keeps ticking while the menu is open.
-        crate::menu::run_ticking(&engine, hwnd, entries, centre_x.unwrap_or(pt.x), dock_top, &mut |id| {
-            if id != TIMER_STATUS {
-                return false;
+        crate::menu::run_with(&engine, hwnd, entries, place, &mut |ev| match ev {
+            // The clock keeps ticking while the menu is open.
+            Event::Timer(id) if id == TIMER_STATUS => {
+                unsafe {
+                    let _ = KillTimer(hwnd, id);
+                }
+                self.on_status_timer();
+                Reply::Handled
             }
-            unsafe {
-                let _ = KillTimer(hwnd, id);
-            }
-            self.on_status_timer();
-            true
+            Event::Toggled(id) => match toggle.and_then(|f| f(self, id)) {
+                Some(entries) => Reply::Keep(entries),
+                None => Reply::Pass,
+            },
+            _ => Reply::Pass,
         })
     }
 
@@ -1828,11 +1878,137 @@ impl Dock {
         // Running-app marks: dot, line, none.
         const MARK0: usize = 50;
         const MARKS: [(&str, &str); 3] = [("dot", "Dot"), ("line", "Line"), ("none", "None")];
+        // Icon styles: STYLE0 + their place in IconStyle::ALL.
+        const STYLE0: usize = 60;
+        const STYLE_END: usize = STYLE0 + IconStyle::ALL.len();
         const DISPLAY_MAIN: usize = 20;
         const DISPLAY_ALL: usize = 21;
         const ONLY_HERE: usize = 22;
         const DISPLAY_N: usize = 100;
         const TASK0: usize = 1000;
+
+        /// The dock's own menu (right-click on empty space), showing the current settings.
+        fn dock_entries(d: &Dock) -> Vec<crate::menu::Entry> {
+            use crate::menu::Entry;
+            let displays = list_displays();
+            let mut e = Vec::new();
+            e.push(Entry::item(CUSTOMIZE, "Settings", Some('\u{E713}')));
+            e.push(Entry::item(HELP, "Customization guide", Some('\u{E897}')));
+            e.push(Entry::Separator);
+            e.push(Entry::switch(AUTOHIDE, "Auto-hide dock", d.cfg.auto_hide));
+            e.push(Entry::switch(SMART, "Only when a window is in the way", d.cfg.smart_hide).enabled(d.cfg.auto_hide).indented());
+            e.push(Entry::switch(HIDE_TASKBAR, "Hide Windows taskbar", d.cfg.hide_taskbar));
+            e.push(Entry::switch(PREVIEWS, "Window previews", d.cfg.window_previews));
+            e.push(Entry::switch(LAMP, "Magic-lamp minimize", d.cfg.magic_lamp));
+            e.push(Entry::switch(STATUS, "Clock and tray", d.cfg.status_area));
+            e.push(Entry::switch(STARTUP, "Start with Windows", startup_enabled()));
+            e.push(Entry::Separator);
+            let style = IconStyle::from_setting(&d.cfg.icon_style);
+            e.push(Entry::group(
+                "Icon style",
+                Some('\u{E7F7}'),
+                IconStyle::ALL.iter().enumerate().map(|(i, s)| Entry::tick(STYLE0 + i, s.2, style == s.0)).collect(),
+            ));
+            let current = IconShape::from_setting(&d.cfg.icon_shape);
+            e.push(Entry::group(
+                "Icon shape",
+                Some('\u{E790}'),
+                IconShape::ALL.iter().enumerate().map(|(i, s)| Entry::tick(SHAPE0 + i, s.2, current == s.0)).collect(),
+            ));
+            let mark = if d.indicator_hidden() { "none" } else if d.indicator_line() { "line" } else { "dot" };
+            e.push(Entry::group(
+                "Running app mark",
+                Some('\u{E7C8}'),
+                MARKS.iter().enumerate().map(|(i, m)| Entry::tick(MARK0 + i, m.1, mark == m.0)).collect(),
+            ));
+            let setting = d.cfg.display.trim().to_lowercase();
+            let is_num = setting.parse::<usize>().is_ok_and(|n| n >= 1 && n <= displays.len());
+            let mut sub = vec![
+                Entry::tick(DISPLAY_MAIN, "Main display", !is_num && setting != "all"),
+                Entry::tick(DISPLAY_ALL, "All displays", setting == "all"),
+            ];
+            for (i, dsp) in displays.iter().enumerate() {
+                let w = dsp.rect.right - dsp.rect.left;
+                let h = dsp.rect.bottom - dsp.rect.top;
+                let main = if dsp.primary { ", main" } else { "" };
+                sub.push(Entry::tick(DISPLAY_N + i, &format!("Display {} ({w} x {h}{main})", i + 1), setting == (i + 1).to_string()));
+            }
+            if displays.len() > 1 {
+                sub.push(Entry::Separator);
+                sub.push(Entry::switch(ONLY_HERE, "Each dock shows only its display's apps", d.cfg.only_this_display_apps).enabled(setting == "all"));
+            }
+            e.push(Entry::group("Show dock on", Some('\u{E7F4}'), sub));
+            e.push(Entry::Separator);
+            e.push(Entry::item(RESTART, "Restart Harbor Dock", Some('\u{E72C}')));
+            e.push(Entry::item(QUIT, "Quit Harbor Dock", Some('\u{E7E8}')));
+            e
+        }
+
+        /// Applies one of the dock menu's switches or choices that can change while the menu
+        /// stays open. False if `k` isn't one (the display choices move the dock, so they close it).
+        fn toggle(d: &mut Dock, k: usize) -> bool {
+            match k {
+                STARTUP => set_startup(!startup_enabled()),
+                AUTOHIDE => {
+                    let on = !d.cfg.auto_hide;
+                    d.set_auto_hide(on);
+                }
+                SMART => {
+                    d.cfg.smart_hide = !d.cfg.smart_hide;
+                    d.cfg_text = d.cfg.save();
+                    if d.cfg.smart_hide {
+                        d.update_smart_hide();
+                    } else if !d.hovering {
+                        d.schedule_tuck();
+                    }
+                }
+                HIDE_TASKBAR => {
+                    d.cfg.hide_taskbar = !d.cfg.hide_taskbar;
+                    d.cfg_text = d.cfg.save();
+                    crate::taskbar::apply(d.cfg.hide_taskbar);
+                }
+                PREVIEWS => {
+                    d.cfg.window_previews = !d.cfg.window_previews;
+                    d.cfg_text = d.cfg.save();
+                }
+                STATUS => {
+                    d.cfg.status_area = !d.cfg.status_area;
+                    d.cfg_text = d.cfg.save();
+                    if d.cfg.status_area {
+                        crate::tray::start(HWND(CONTROLLER_HWND.load(std::sync::atomic::Ordering::Relaxed) as *mut _), WM_APP_TRAY);
+                    }
+                    d.rebuild();
+                }
+                LAMP => {
+                    d.cfg.magic_lamp = !d.cfg.magic_lamp;
+                    d.cfg_text = d.cfg.save();
+                    crate::minanim::set_enabled(d.cfg.magic_lamp);
+                }
+                ONLY_HERE => {
+                    d.cfg.only_this_display_apps = !d.cfg.only_this_display_apps;
+                    d.cfg_text = d.cfg.save();
+                    // The config watcher tells every dock to reload and re-filter its apps.
+                }
+                k if (SHAPE0..SHAPE_END).contains(&k) => {
+                    d.cfg.icon_shape = IconShape::ALL[k - SHAPE0].1.into();
+                    d.cfg_text = d.cfg.save();
+                    d.rebuild();
+                }
+                k if (STYLE0..STYLE_END).contains(&k) => {
+                    d.cfg.icon_style = IconStyle::ALL[k - STYLE0].1.into();
+                    d.cfg_text = d.cfg.save();
+                    d.rebuild();
+                }
+                k if (MARK0..MARK0 + MARKS.len()).contains(&k) => {
+                    d.cfg.indicator_style = MARKS[k - MARK0].0.into();
+                    d.cfg_text = d.cfg.save();
+                    d.rebuild();
+                }
+                _ => return false,
+            }
+            true
+        }
+
         let mut tasks: Vec<crate::jumplist::Task> = Vec::new();
         let displays = list_displays();
         self.hide_preview();
@@ -1883,51 +2059,11 @@ impl Dock {
                 }
                 centre = self.rest.centers.get(i).map(|c| wr.left + *c as i32);
             } else {
-                e.push(Entry::item(CUSTOMIZE, "Settings", Some('\u{E713}')));
-                e.push(Entry::item(HELP, "Customization guide", Some('\u{E897}')));
-                e.push(Entry::Separator);
-                e.push(Entry::switch(AUTOHIDE, "Auto-hide dock", self.cfg.auto_hide));
-                e.push(Entry::switch(SMART, "Only when a window is in the way", self.cfg.smart_hide).enabled(self.cfg.auto_hide).indented());
-                e.push(Entry::switch(HIDE_TASKBAR, "Hide Windows taskbar", self.cfg.hide_taskbar));
-                e.push(Entry::switch(PREVIEWS, "Window previews", self.cfg.window_previews));
-                e.push(Entry::switch(LAMP, "Magic-lamp minimize", self.cfg.magic_lamp));
-                e.push(Entry::switch(STATUS, "Clock and tray", self.cfg.status_area));
-                e.push(Entry::switch(STARTUP, "Start with Windows", startup_enabled()));
-                e.push(Entry::Separator);
-                let current = IconShape::from_setting(&self.cfg.icon_shape);
-                e.push(Entry::group(
-                    "Icon shape",
-                    Some('\u{E790}'),
-                    IconShape::ALL.iter().enumerate().map(|(i, s)| Entry::tick(SHAPE0 + i, s.2, current == s.0)).collect(),
-                ));
-                let mark = if self.indicator_hidden() { "none" } else if self.indicator_line() { "line" } else { "dot" };
-                e.push(Entry::group(
-                    "Running app mark",
-                    Some('\u{E7C8}'),
-                    MARKS.iter().enumerate().map(|(i, m)| Entry::tick(MARK0 + i, m.1, mark == m.0)).collect(),
-                ));
-                let setting = self.cfg.display.trim().to_lowercase();
-                let is_num = setting.parse::<usize>().is_ok_and(|n| n >= 1 && n <= displays.len());
-                let mut sub = vec![
-                    Entry::tick(DISPLAY_MAIN, "Main display", !is_num && setting != "all"),
-                    Entry::tick(DISPLAY_ALL, "All displays", setting == "all"),
-                ];
-                for (i, d) in displays.iter().enumerate() {
-                    let w = d.rect.right - d.rect.left;
-                    let h = d.rect.bottom - d.rect.top;
-                    let main = if d.primary { ", main" } else { "" };
-                    sub.push(Entry::tick(DISPLAY_N + i, &format!("Display {} ({w} x {h}{main})", i + 1), setting == (i + 1).to_string()));
-                }
-                if displays.len() > 1 {
-                    sub.push(Entry::Separator);
-                    sub.push(Entry::switch(ONLY_HERE, "Each dock shows only its display's apps", self.cfg.only_this_display_apps).enabled(setting == "all"));
-                }
-                e.push(Entry::group("Show dock on", Some('\u{E7F4}'), sub));
-                e.push(Entry::Separator);
-                e.push(Entry::item(RESTART, "Restart Harbor Dock", Some('\u{E72C}')));
-                e.push(Entry::item(QUIT, "Quit Harbor Dock", Some('\u{E7E8}')));
+                e = dock_entries(self);
             }
-            let picked = self.run_menu(e, centre);
+            // The dock's own menu stays open while its switches and choices are flipped.
+            let keep: Option<fn(&mut Dock, usize) -> Option<Vec<Entry>>> = if item.is_none() { Some(|d, k| toggle(d, k).then(|| dock_entries(d))) } else { None };
+            let picked = self.run_menu(e, centre, keep);
             if !self.hovering {
                 self.schedule_tuck();
             }
@@ -1952,52 +2088,7 @@ impl Dock {
             (CLOSE, Some(i)) => self.items[i].windows.iter().for_each(|w| apps::close(*w)),
             (CUSTOMIZE, _) => crate::settings::open(&self.gfx.engine()),
             (HELP, _) => apps::launch("notepad.exe", &format!("\"{}\"", config::config_dir().join("HOW-TO-CUSTOMIZE.txt").display())),
-            (STARTUP, _) => set_startup(!startup_enabled()),
-            (AUTOHIDE, _) => {
-                let on = !self.cfg.auto_hide;
-                self.set_auto_hide(on);
-            }
-            (SMART, _) => {
-                self.cfg.smart_hide = !self.cfg.smart_hide;
-                self.cfg_text = self.cfg.save();
-                if self.cfg.smart_hide {
-                    self.update_smart_hide();
-                } else if !self.hovering {
-                    self.schedule_tuck();
-                }
-            }
-            (HIDE_TASKBAR, _) => {
-                self.cfg.hide_taskbar = !self.cfg.hide_taskbar;
-                self.cfg_text = self.cfg.save();
-                crate::taskbar::apply(self.cfg.hide_taskbar);
-            }
-            (PREVIEWS, _) => {
-                self.cfg.window_previews = !self.cfg.window_previews;
-                self.cfg_text = self.cfg.save();
-            }
-            (STATUS, _) => {
-                self.cfg.status_area = !self.cfg.status_area;
-                self.cfg_text = self.cfg.save();
-                if self.cfg.status_area {
-                    crate::tray::start(HWND(CONTROLLER_HWND.load(std::sync::atomic::Ordering::Relaxed) as *mut _), WM_APP_TRAY);
-                }
-                self.rebuild();
-            }
-            (LAMP, _) => {
-                self.cfg.magic_lamp = !self.cfg.magic_lamp;
-                self.cfg_text = self.cfg.save();
-                crate::minanim::set_enabled(self.cfg.magic_lamp);
-            }
-            (k, _) if (SHAPE0..SHAPE_END).contains(&k) => {
-                self.cfg.icon_shape = IconShape::ALL[k - SHAPE0].1.into();
-                self.cfg_text = self.cfg.save();
-                self.rebuild();
-            }
-            (k, _) if (MARK0..MARK0 + MARKS.len()).contains(&k) => {
-                self.cfg.indicator_style = MARKS[k - MARK0].0.into();
-                self.cfg_text = self.cfg.save();
-                self.rebuild();
-            }
+            (k, None) if toggle(self, k) => {}
             (QUIT, _) => unsafe { PostQuitMessage(0) },
             (RESTART, _) => unsafe {
                 crate::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2005,11 +2096,6 @@ impl Dock {
             },
             (DISPLAY_MAIN, _) => self.set_display("main".into()),
             (DISPLAY_ALL, _) => self.set_display("all".into()),
-            (ONLY_HERE, _) => {
-                self.cfg.only_this_display_apps = !self.cfg.only_this_display_apps;
-                self.cfg_text = self.cfg.save();
-                // The config watcher tells every dock to reload and re-filter its apps.
-            }
             (n, _) if n >= DISPLAY_N && n < DISPLAY_N + displays.len() => self.set_display((n - DISPLAY_N + 1).to_string()),
             _ => {}
         }
@@ -2114,6 +2200,21 @@ fn snap(p: &CompositionPropertySet, name: &str, last: &mut f32, v: f32) {
 }
 
 /// Glides a live value to `v` (from wherever it is now). Does nothing if already heading there.
+/// Like `glide`, with its own easing curve (the cubic Bezier's two control points).
+fn glide_eased(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32, v: f32, duration_ms: u32, curve: ((f32, f32), (f32, f32))) {
+    *last = v;
+    let run = || -> Result<()> {
+        let ease = c.CreateCubicBezierEasingFunction(v2(curve.0.0, curve.0.1), v2(curve.1.0, curve.1.1))?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrameWithEasingFunction(1.0, v, &ease)?;
+        a.SetDuration(ms(duration_ms))?;
+        p.StartAnimation(&HSTRING::from(name), &a)
+    };
+    if run().is_err() {
+        snap(p, name, last, v);
+    }
+}
+
 fn glide(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32, v: f32, duration_ms: u32) {
     if (*last - v).abs() < 0.01 {
         return;
@@ -2234,7 +2335,7 @@ impl Dock {
     /// A piece of dock glass: blurred backdrop, tint and hairline border, rounded; it follows
     /// its own size. The apps' plate and the clock-and-tray island are both made of it.
     fn glass(&self) -> Result<ContainerVisual> {
-        self.glass_r(self.cfg.corner_radius * self.metrics().s)
+        self.glass_r(self.corner_px(&self.metrics()))
     }
 
     /// A piece of dock glass with corners of radius `r`.
@@ -2605,6 +2706,14 @@ impl Dock {
             return true;
         }
         crate::ghost::move_to(pt);
+        // Over the "^" (hidden icons): it lights up, as dropping there hides the icon.
+        let over = self.status_zone(x, y).filter(|&i| matches!(self.zone_kind(i), Some(Zone::Overflow)));
+        if let Some(st) = self.status.as_mut() {
+            if st.hover != over {
+                st.hover = over;
+                self.redraw_status();
+            }
+        }
         true
     }
 
@@ -2623,12 +2732,15 @@ impl Dock {
             let _ = ReleaseCapture();
         }
         let on_island = x >= self.layout.status_left && x <= self.layout.outer_right && y >= m.win_h - m.plate_h && y <= m.win_h;
-        // Dropped on the island: it moves to where it was dropped. Off it: into the hidden icons.
+        let on_chevron = self.status_zone(x, y).is_some_and(|i| matches!(self.zone_kind(i), Some(Zone::Overflow)));
+        // Dropped on the island: it moves to where it was dropped. On the "^" or off the
+        // island: into the hidden icons (like on Windows' taskbar).
         crate::ghost::drop(true);
         if let Some(st) = self.status.as_mut() {
             st.pressed = None;
+            st.hover = None;
         }
-        if on_island {
+        if on_island && !on_chevron {
             let mut wr = RECT::default();
             unsafe {
                 let _ = GetWindowRect(self.hwnd, &mut wr);
@@ -2698,7 +2810,7 @@ impl Dock {
         self.on_mouse_leave();
         let chosen = {
             let e = entries.iter().enumerate().map(|(k, (text, _))| crate::menu::Entry::item(k + 1, text, None)).collect();
-            self.run_menu(e, None).unwrap_or(0)
+            self.run_menu(e, None, None).unwrap_or(0)
         };
         if let Some((_, target)) = chosen.checked_sub(1).and_then(|k| entries.get(k)) {
             if *target == "desktop" {

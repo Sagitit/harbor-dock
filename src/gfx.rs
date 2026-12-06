@@ -188,7 +188,8 @@ impl Gfx {
                     ctx.DrawText(
                         &wide,
                         &format,
-                        &D2D_RECT_F { left: ox + l + side, top: oy + t.close[1], right: ox + r - side, bottom: oy + t.close[3] },
+                        // A pixel up: the line box has more room under the letters than over them.
+                        &D2D_RECT_F { left: ox + l + side, top: oy + t.close[1] - s, right: ox + r - side, bottom: oy + t.close[3] - s },
                         if hovered { &text } else { &secondary },
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
@@ -310,10 +311,10 @@ impl Gfx {
 
     /// Draws an icon (premultiplied BGRA pixels) into a square surface of `px` pixels,
     /// either as-is or on a uniform tile so every app has the same outline.
-    pub fn icon_surface(&self, pixels: &[u8], w: u32, h: u32, px: f32, shape: IconShape, tile: Option<(u8, u8, u8, u8)>) -> Result<CompositionDrawingSurface> {
-        if shape != IconShape::Original {
+    pub fn icon_surface(&self, pixels: &[u8], w: u32, h: u32, px: f32, shape: IconShape, tile: Option<(u8, u8, u8, u8)>, style: IconStyle) -> Result<CompositionDrawingSurface> {
+        if shape != IconShape::Original && style != IconStyle::Freeform {
             if let Some(info) = analyze(pixels, w, h) {
-                return self.tiled_icon(pixels, w, h, px, shape, tile, &info);
+                return self.tiled_icon(pixels, w, h, px, shape, tile, style, &info);
             }
         }
         let surface = self.new_surface(px, px)?;
@@ -350,10 +351,12 @@ impl Gfx {
         Ok(surface)
     }
 
-    /// The tile look: a rounded-square (or round) tile in a colour taken from the icon.
-    /// Icons that already fill a square are trimmed to the tile; others sit centred on it.
-    fn tiled_icon(&self, pixels: &[u8], w: u32, h: u32, px: f32, shape: IconShape, tile: Option<(u8, u8, u8, u8)>, info: &IconInfo) -> Result<CompositionDrawingSurface> {
+    /// The tile look: a rounded-square (or round) tile in a colour taken from the icon, drawn
+    /// in one of the styles (flat, glass, soft 3D…). Icons that already fill a square are
+    /// trimmed to the tile; others sit centred on it.
+    fn tiled_icon(&self, pixels: &[u8], w: u32, h: u32, px: f32, shape: IconShape, tile: Option<(u8, u8, u8, u8)>, style: IconStyle, info: &IconInfo) -> Result<CompositionDrawingSurface> {
         let surface = self.new_surface(px, px)?;
+        let (dark, _) = crate::settings::theme();
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
@@ -365,39 +368,65 @@ impl Gfx {
                 let (l, t) = (off.x as f32 + inset, off.y as f32 + inset);
                 let ts = px - inset * 2.0;
                 let factory = ctx.GetFactory()?;
-                let geom: ID2D1Geometry = match shape {
-                    IconShape::Circle => factory
-                        .CreateEllipseGeometry(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: l + ts / 2.0, y: t + ts / 2.0 }, radiusX: ts / 2.0, radiusY: ts / 2.0 })?
-                        .cast()?,
-                    IconShape::Squircle | IconShape::Original => squircle(&factory, l, t, ts)?.cast()?,
-                    _ => shape_outline(&factory, shape, l, t, ts)?.cast()?,
+                let outline = |l: f32, t: f32, ts: f32| -> Result<ID2D1Geometry> {
+                    Ok(match shape {
+                        IconShape::Circle => factory
+                            .CreateEllipseGeometry(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: l + ts / 2.0, y: t + ts / 2.0 }, radiusX: ts / 2.0, radiusY: ts / 2.0 })?
+                            .cast()?,
+                        IconShape::Squircle | IconShape::Original => squircle(&factory, l, t, ts)?.cast()?,
+                        _ => shape_outline(&factory, shape, l, t, ts)?.cast()?,
+                    })
                 };
-
-                // Tile colour: the setting, else the icon's own edge colour (full-square icons),
-                // else a soft tint of the icon's colour (light, or dark for very light icons).
-                let bg = match tile {
-                    Some((r, g, b, a)) => [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0],
-                    None if info.full_bleed || info.badge => [info.edge[0], info.edge[1], info.edge[2], 1.0],
-                    // Loose glyphs (gear, folder…): a solid tile that contrasts with the glyph,
-                    // tinted with its colour, so it looks as "filled" as the others.
-                    None if luminance(info.avg) > 0.45 => mix(info.avg, [0.13, 0.14, 0.16], 0.78),
-                    None => mix(info.avg, [0.97, 0.97, 0.98], 0.82),
-                };
-                let shade = |d: f32| D2D1_COLOR_F { r: (bg[0] + d).clamp(0.0, 1.0), g: (bg[1] + d).clamp(0.0, 1.0), b: (bg[2] + d).clamp(0.0, 1.0), a: bg[3] };
-                let stops = if info.badge && tile.is_none() {
-                    // Continue the badge's own top-to-bottom colours across the whole tile.
-                    let c = |v: [f32; 3]| D2D1_COLOR_F { r: v[0], g: v[1], b: v[2], a: 1.0 };
-                    [D2D1_GRADIENT_STOP { position: 0.0, color: c(info.badge_top) }, D2D1_GRADIENT_STOP { position: 1.0, color: c(info.badge_bottom) }]
-                } else {
-                    [D2D1_GRADIENT_STOP { position: 0.0, color: shade(0.05) }, D2D1_GRADIENT_STOP { position: 1.0, color: shade(-0.05) }]
-                };
+                let geom = outline(l, t, ts)?;
+                let user = tile.map(|(r, g, b, a)| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0]);
+                let color = |v: [f32; 4]| D2D1_COLOR_F { r: v[0].clamp(0.0, 1.0), g: v[1].clamp(0.0, 1.0), b: v[2].clamp(0.0, 1.0), a: v[3].clamp(0.0, 1.0) };
+                let solid = |c: D2D1_COLOR_F| ctx.CreateSolidColorBrush(&c, None);
                 let rt: &ID2D1RenderTarget = &ctx;
-                let stops = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-                let fill = ctx.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: l, y: t }, endPoint: D2D_POINT_2F { x: l, y: t + ts } },
-                    None,
-                    &stops,
-                )?;
+                let gradient = |stops: &[D2D1_GRADIENT_STOP], from: (f32, f32), to: (f32, f32)| -> Result<ID2D1LinearGradientBrush> {
+                    let stops = rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                    ctx.CreateLinearGradientBrush(
+                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: from.0, y: from.1 }, endPoint: D2D_POINT_2F { x: to.0, y: to.1 } },
+                        None,
+                        &stops,
+                    )
+                };
+                let stop = |position: f32, c: D2D1_COLOR_F| D2D1_GRADIENT_STOP { position, color: c };
+
+                // Tile colour: the setting, else what the style calls for. Flat and 3D take it
+                // from the icon: its own edge colour (full-square icons), else a soft tint of its
+                // colour (light, or dark for very light icons).
+                let from_icon = if info.full_bleed || info.badge {
+                    [info.edge[0], info.edge[1], info.edge[2], 1.0]
+                } else if luminance(info.avg) > 0.45 {
+                    mix(info.avg, [0.13, 0.14, 0.16], 0.78)
+                } else {
+                    mix(info.avg, [0.97, 0.97, 0.98], 0.82)
+                };
+                let bg = user.unwrap_or(match style {
+                    IconStyle::Glass => if dark { [1.0, 1.0, 1.0, 0.16] } else { [1.0, 1.0, 1.0, 0.55] },
+                    IconStyle::Soft => if dark { [0.17, 0.18, 0.20, 1.0] } else { [0.89, 0.90, 0.93, 1.0] },
+                    IconStyle::Mono => if dark { [0.11, 0.11, 0.12, 1.0] } else { [0.96, 0.96, 0.97, 1.0] },
+                    // Material You: a pastel (or deep, in dark mode) tone of the app's colour.
+                    IconStyle::Material => if dark { mix(info.avg, [0.10, 0.10, 0.12], 0.70) } else { mix(info.avg, [1.0, 1.0, 1.0], 0.76) },
+                    _ => from_icon,
+                });
+                let shade = |d: f32| color([bg[0] + d, bg[1] + d, bg[2] + d, bg[3]]);
+                let badge_colours = info.badge && user.is_none() && matches!(style, IconStyle::Flat | IconStyle::Skeuo);
+                let fill = match style {
+                    IconStyle::Soft => gradient(&[stop(0.0, shade(0.05)), stop(1.0, shade(-0.06))], (l, t), (l + ts, t + ts))?,
+                    IconStyle::Skeuo if badge_colours => {
+                        let c = |v: [f32; 3], d: f32| color([v[0] + d, v[1] + d, v[2] + d, 1.0]);
+                        gradient(&[stop(0.0, c(info.badge_top, 0.08)), stop(1.0, c(info.badge_bottom, -0.10))], (l, t), (l, t + ts))?
+                    }
+                    IconStyle::Skeuo => gradient(&[stop(0.0, shade(0.13)), stop(1.0, shade(-0.15))], (l, t), (l, t + ts))?,
+                    _ if badge_colours => {
+                        // Continue the badge's own top-to-bottom colours across the whole tile.
+                        let c = |v: [f32; 3]| color([v[0], v[1], v[2], 1.0]);
+                        gradient(&[stop(0.0, c(info.badge_top)), stop(1.0, c(info.badge_bottom))], (l, t), (l, t + ts))?
+                    }
+                    IconStyle::Glass | IconStyle::Mono | IconStyle::Material => gradient(&[stop(0.0, shade(0.02)), stop(1.0, shade(-0.02))], (l, t), (l, t + ts))?,
+                    _ => gradient(&[stop(0.0, shade(0.05)), stop(1.0, shade(-0.05))], (l, t), (l, t + ts))?,
+                };
                 ctx.FillGeometry(&geom, &fill, None::<&ID2D1Brush>);
 
                 let props = D2D1_BITMAP_PROPERTIES1 {
@@ -407,14 +436,27 @@ impl Gfx {
                     bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
                     colorContext: ManuallyDrop::new(None),
                 };
-                let bmp = ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const _), w * 4, &props)?;
+                // Monochrome: the icon becomes a single-colour glyph, in the ink that reads on the
+                // tile (a see-through tile reads like what's behind it: the dock's glass).
+                let seen = luminance([bg[0], bg[1], bg[2]]) * bg[3] + if dark { 0.0 } else { 1.0 - bg[3] };
+                let ink = if seen > 0.5 { [0.08, 0.08, 0.09] } else { [0.97, 0.97, 0.98] };
+                let mono;
+                let source: &[u8] = if style == IconStyle::Mono {
+                    mono = mono_pixels(pixels, ink, info);
+                    &mono
+                } else {
+                    pixels
+                };
+                let bmp = ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(source.as_ptr() as *const _), w * 4, &props)?;
                 let [bx0, by0, bx1, by1] = info.bbox;
                 let (bw, bh) = (bx1 - bx0, by1 - by0);
-                if info.full_bleed || info.badge {
-                    // Fill the whole tile with the icon, trimmed to the tile's outline. A badge is
-                    // fitted inside instead; its outline colour is the tile, so the edge vanishes.
-                    let s = if info.full_bleed { (ts / bw).max(ts / bh) } else { (ts / bw).min(ts / bh) * 1.02 };
-                    let (dx, dy) = (l + (ts - bw * s) / 2.0 - bx0 * s, t + (ts - bh * s) / 2.0 - by0 * s);
+                let square = info.full_bleed || info.badge;
+                // Glass, soft 3D and Material show their tile around every icon: a full-square
+                // icon is shrunk into a smaller copy of the outline instead of covering it.
+                let framed = matches!(style, IconStyle::Glass | IconStyle::Soft | IconStyle::Material);
+                let fill_with_icon = |g: &ID2D1Geometry, gl: f32, gt: f32, gs: f32| -> Result<()> {
+                    let s = if info.full_bleed { (gs / bw).max(gs / bh) } else { (gs / bw).min(gs / bh) * 1.02 };
+                    let (dx, dy) = (gl + (gs - bw * s) / 2.0 - bx0 * s, gt + (gs - bh * s) / 2.0 - by0 * s);
                     let brush = ctx.CreateBitmapBrush(
                         &bmp,
                         Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
@@ -424,10 +466,10 @@ impl Gfx {
                         }),
                         Some(&D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: dx, M32: dy } }),
                     )?;
-                    ctx.FillGeometry(&geom, &brush, None::<&ID2D1Brush>);
-                } else {
-                    // Centre the (trimmed) icon on the tile with some breathing room.
-                    let content = ts * shape.content();
+                    ctx.FillGeometry(g, &brush, None::<&ID2D1Brush>);
+                    Ok(())
+                };
+                let centred = |content: f32| {
                     let s = (content / bw).min(content / bh);
                     let (dw, dh) = (bw * s, bh * s);
                     let (x, y) = (l + (ts - dw) / 2.0, t + (ts - dh) / 2.0);
@@ -439,11 +481,66 @@ impl Gfx {
                         Some(&D2D_RECT_F { left: bx0, top: by0, right: bx1, bottom: by1 }),
                         None,
                     );
+                };
+                match (style, square) {
+                    // A glyph cut out of a full-square icon only covers part of it.
+                    (IconStyle::Mono, true) => centred(ts * 0.9),
+                    (_, true) if framed => {
+                        let gs = (ts * 0.66).round();
+                        let (gl, gt) = (l + (ts - gs) / 2.0, t + (ts - gs) / 2.0);
+                        fill_with_icon(&outline(gl, gt, gs)?, gl, gt, gs)?;
+                    }
+                    (_, true) => fill_with_icon(&geom, l, t, ts)?,
+                    (_, false) => centred(ts * shape.content()),
                 }
-                // A faint rim so tiles stay distinct from a similar-coloured dock.
-                let rim = if luminance([bg[0], bg[1], bg[2]]) > 0.5 { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.10 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.12 } };
-                let rim = ctx.CreateSolidColorBrush(&rim, None)?;
-                ctx.DrawGeometry(&geom, &rim, (px / 128.0).max(1.0), None::<&ID2D1StrokeStyle>);
+
+                let line = (px / 128.0).max(1.0);
+                match style {
+                    IconStyle::Glass => {
+                        // A sheen over the top half and a bright rim, like a pane of glass.
+                        let sheen = gradient(
+                            &[stop(0.0, color([1.0, 1.0, 1.0, if dark { 0.30 } else { 0.55 }])), stop(0.5, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))],
+                            (l, t),
+                            (l, t + ts),
+                        )?;
+                        ctx.FillGeometry(&geom, &sheen, None::<&ID2D1Brush>);
+                        let rim = gradient(
+                            &[stop(0.0, color([1.0, 1.0, 1.0, 0.75])), stop(0.5, color([1.0, 1.0, 1.0, 0.25])), stop(1.0, color([1.0, 1.0, 1.0, 0.45]))],
+                            (l, t),
+                            (l + ts, t + ts),
+                        )?;
+                        ctx.DrawGeometry(&geom, &rim, line * 1.3, None::<&ID2D1StrokeStyle>);
+                    }
+                    IconStyle::Soft => {
+                        // Light from the top left: a bright edge there and a soft shadowed edge
+                        // at the bottom right, so the tile seems pressed out of the surface.
+                        let hi = gradient(
+                            &[stop(0.0, color([1.0, 1.0, 1.0, if dark { 0.16 } else { 0.95 }])), stop(0.55, color([1.0, 1.0, 1.0, 0.0]))],
+                            (l, t),
+                            (l + ts, t + ts),
+                        )?;
+                        let lo = gradient(&[stop(0.45, color([0.0, 0.0, 0.0, 0.0])), stop(1.0, color([0.0, 0.0, 0.0, if dark { 0.55 } else { 0.22 }]))], (l, t), (l + ts, t + ts))?;
+                        ctx.DrawGeometry(&geom, &hi, line * 2.0, None::<&ID2D1StrokeStyle>);
+                        ctx.DrawGeometry(&geom, &lo, line * 2.0, None::<&ID2D1StrokeStyle>);
+                    }
+                    IconStyle::Skeuo => {
+                        // A glossy top and a shaded bottom, like a rounded, lit object.
+                        let gloss = gradient(
+                            &[stop(0.0, color([1.0, 1.0, 1.0, 0.42])), stop(0.46, color([1.0, 1.0, 1.0, 0.10])), stop(0.47, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))],
+                            (l, t),
+                            (l, t + ts),
+                        )?;
+                        ctx.FillGeometry(&geom, &gloss, None::<&ID2D1Brush>);
+                        let shadow = gradient(&[stop(0.6, color([0.0, 0.0, 0.0, 0.0])), stop(1.0, color([0.0, 0.0, 0.0, 0.25]))], (l, t), (l, t + ts))?;
+                        ctx.FillGeometry(&geom, &shadow, None::<&ID2D1Brush>);
+                        ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.28]))?, line, None::<&ID2D1StrokeStyle>);
+                    }
+                    _ => {
+                        // A faint rim so tiles stay distinct from a similar-coloured dock.
+                        let rim = if luminance([bg[0], bg[1], bg[2]]) > 0.5 { color([0.0, 0.0, 0.0, 0.10]) } else { color([1.0, 1.0, 1.0, 0.12]) };
+                        ctx.DrawGeometry(&geom, &solid(rim)?, line, None::<&ID2D1StrokeStyle>);
+                    }
+                }
                 Ok(())
             })();
             interop.EndDraw()?;
@@ -731,7 +828,7 @@ impl IconShape {
         (IconShape::Hexagon, "hexagon", "Hexagon"),
         (IconShape::Teardrop, "teardrop", "Teardrop"),
         (IconShape::Leaf, "leaf", "Leaf"),
-        (IconShape::Original, "original", "Original (each app's own)"),
+        (IconShape::Original, "original", "Original icons"),
     ];
 
     pub fn from_setting(s: &str) -> IconShape {
@@ -1220,4 +1317,74 @@ pub fn panel_tint(dark: bool) -> Color {
     let (r, g, b, a) = if look.light { crate::config::DARK_GLASS } else { look.tint };
     let a = a.max(102);
     Color { A: a, R: r, G: g, B: b }
+}
+
+/// How icon tiles are drawn (their "material").
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum IconStyle {
+    /// A smooth tile in the icon's colour (the macOS look).
+    Flat,
+    /// Frosted, see-through glass with a sheen and a bright rim.
+    Glass,
+    /// Neumorphism: a tile the colour of a soft surface, lit from the top left.
+    Soft,
+    /// Every icon as a single-colour glyph on a plain tile.
+    Mono,
+    /// Skeuomorphic: glossy, lit and shaded like a real object.
+    Skeuo,
+    /// Material You: a tile in a pastel tone of the app's colour.
+    Material,
+    /// Each app's own shape, no tile (the same as the "Original icons" shape).
+    Freeform,
+}
+
+impl IconStyle {
+    /// Every style: (style, its setting, the name shown).
+    pub const ALL: [(IconStyle, &'static str, &'static str); 7] = [
+        (IconStyle::Flat, "flat", "Flat (macOS)"),
+        (IconStyle::Glass, "glass", "Liquid glass"),
+        (IconStyle::Soft, "soft", "Soft 3D (neumorphism)"),
+        (IconStyle::Mono, "mono", "Monochrome glyphs"),
+        (IconStyle::Skeuo, "3d", "Realistic 3D"),
+        (IconStyle::Material, "material", "Material You"),
+        (IconStyle::Freeform, "freeform", "Freeform (each app's own shape)"),
+    ];
+
+    pub fn from_setting(s: &str) -> IconStyle {
+        match s.trim().to_lowercase().as_str() {
+            "glass" | "liquid" | "liquid glass" | "glassmorphism" => IconStyle::Glass,
+            "soft" | "neumorphism" | "neumorphic" | "soft 3d" => IconStyle::Soft,
+            "mono" | "monochrome" | "glyph" | "glyphs" => IconStyle::Mono,
+            "3d" | "skeuo" | "skeuomorphic" | "realistic" => IconStyle::Skeuo,
+            "material" | "material you" | "android" => IconStyle::Material,
+            "freeform" | "free" | "custom" | "silhouette" => IconStyle::Freeform,
+            _ => IconStyle::Flat,
+        }
+    }
+}
+
+/// An icon turned into a single-colour glyph (premultiplied BGRA): its own shape for a loose
+/// icon, or for a full-square one (or a badge) the part that stands out from its background.
+fn mono_pixels(px: &[u8], ink: [f32; 3], info: &IconInfo) -> Vec<u8> {
+    let cut = info.full_bleed || info.badge;
+    let edge = luminance(info.edge);
+    let mut out = vec![0u8; px.len()];
+    for (o, p) in out.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+        let a = p[3] as f32 / 255.0;
+        if a <= 0.0 {
+            continue;
+        }
+        let k = if cut {
+            // Unpremultiply to compare its colour with the background's.
+            let c = [p[2] as f32 / 255.0 / a, p[1] as f32 / 255.0 / a, p[0] as f32 / 255.0 / a];
+            a * ((luminance(c) - edge).abs() * 3.5).clamp(0.0, 1.0)
+        } else {
+            a
+        };
+        o[0] = (ink[2] * k * 255.0).round() as u8;
+        o[1] = (ink[1] * k * 255.0).round() as u8;
+        o[2] = (ink[0] * k * 255.0).round() as u8;
+        o[3] = (k * 255.0).round() as u8;
+    }
+    out
 }

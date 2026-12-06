@@ -31,6 +31,10 @@ const TIMER_SAVE: usize = 2;
 const WM_APP_FRAME: u32 = WM_APP + 43;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const NAV_W: f32 = 280.0;
+/// A page coming in: how long each card takes to slide up and fade in, and how much later each
+/// card starts than the one above it.
+const ENTER_MS: f32 = 340.0;
+const ENTER_STAGGER_MS: f32 = 24.0;
 
 const PAGES: [(&str, &str); 6] = [
     ("\u{E771}", "Appearance"),
@@ -43,8 +47,8 @@ const PAGES: [(&str, &str); 6] = [
 
 /// Dock background presets: id, name, colour, blur.
 pub(crate) const BACKGROUNDS: [(&str, &str, &str, bool); 6] = [
-    ("system", "Follow device (dark or light glass)", "system", true),
-    ("liquid", "Liquid glass (hidden from screenshots)", "liquid", true),
+    ("system", "Follow Windows", "system", true),
+    ("liquid", "Liquid glass", "liquid", true),
     ("dark", "Dark glass", "#1C1C1E66", true),
     ("light", "Light glass", "#F2F2F799", true),
     ("clear", "Clear glass", "#FFFFFF14", true),
@@ -58,7 +62,7 @@ const TILES: [(&str, &str, &str); 6] = [
     ("light", "Light", "#F2F2F7FF"),
     ("graphite", "Graphite", "#48484AFF"),
     ("black", "Black", "#000000FF"),
-    ("frost", "Frosted (see-through)", "#FFFFFF33"),
+    ("frost", "Frosted", "#FFFFFF33"),
 ];
 
 /// Colours for the running-app mark: (choice, label, setting).
@@ -81,7 +85,7 @@ fn preset(presets: &[(&str, &str, &str)], value: &str) -> String {
 fn choices(presets: &[(&str, &str, &str)], current: &str) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = presets.iter().map(|p| (p.0.to_string(), p.1.to_string())).collect();
     if current == "custom" {
-        v.push(("custom".into(), "Custom (from the settings file)".into()));
+        v.push(("custom".into(), "Custom".into()));
     }
     v
 }
@@ -131,7 +135,7 @@ enum Hit {
 
 /// What a click asks for that must happen outside the window's own state (menus run their own loop).
 enum Action {
-    Choose { key: &'static str, options: Vec<(String, String)>, current: String, at: POINT },
+    Choose { key: &'static str, options: Vec<(String, String)>, current: String, at: POINT, min_w: f32 },
     Button(&'static str),
 }
 
@@ -268,6 +272,11 @@ struct Settings {
     headers: Vec<(&'static str, f32)>,
     /// Toggle knobs mid-slide: key and position 0 (off) .. 1 (on).
     knobs: Vec<(&'static str, f32)>,
+    /// Hover highlights fading in or out: what, and how lit (0..1).
+    glows: Vec<(Hit, f32)>,
+    /// When the page on show started coming in (its title and cards slide up and fade in, one
+    /// after another); None once they're all in.
+    entered: Option<Instant>,
     /// The selection pill in the navigation pane (y, pixels), gliding between items.
     indicator: f32,
     w: f32,
@@ -313,6 +322,7 @@ pub fn open(engine: &Rc<Engine>) {
     with(|s| {
         s.resize();
         s.indicator = s.nav_rect(s.page).top + 10.0 * s.s;
+        s.enter_page();
         s.draw();
     });
     unsafe {
@@ -415,6 +425,8 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             placed: Vec::new(),
             headers: Vec::new(),
             knobs: Vec::new(),
+            glows: Vec::new(),
+            entered: None,
             indicator: 0.0,
             w: 0.0,
             h: 0.0,
@@ -535,6 +547,10 @@ impl Settings {
         let c = &self.cfg;
         match key {
             "icon_shape" => crate::gfx::IconShape::from_setting(&c.icon_shape).setting().into(),
+            "icon_style" => {
+                let st = crate::gfx::IconStyle::from_setting(&c.icon_style);
+                crate::gfx::IconStyle::ALL.iter().find(|s| s.0 == st).map_or("flat", |s| s.1).into()
+            }
             "icon_background" => preset(&TILES, if c.icon_background.trim().is_empty() { "auto" } else { &c.icon_background }),
             "indicator_color" => preset(&MARK_COLORS, &c.indicator_color),
             "indicator_style" => match c.indicator_style.trim().to_lowercase().as_str() {
@@ -557,6 +573,7 @@ impl Settings {
     fn set_choice(&mut self, key: &str, v: &str) {
         match key {
             "icon_shape" => self.cfg.icon_shape = v.into(),
+            "icon_style" => self.cfg.icon_style = v.into(),
             "indicator_style" => self.cfg.indicator_style = v.into(),
             "icon_background" => {
                 let Some(t) = TILES.iter().find(|t| t.0 == v) else { return };
@@ -602,9 +619,10 @@ impl Settings {
             0 => {
                 let mut backgrounds: Vec<(String, String)> = BACKGROUNDS.iter().map(|b| (b.0.to_string(), b.1.to_string())).collect();
                 if self.get_choice("background") == "custom" {
-                    backgrounds.push(("custom".into(), "Custom (from the settings file)".into()));
+                    backgrounds.push(("custom".into(), "Custom".into()));
                 }
-                let tiles_off = crate::gfx::IconShape::from_setting(&self.cfg.icon_shape) == crate::gfx::IconShape::Original;
+                let freeform = crate::gfx::IconStyle::from_setting(&self.cfg.icon_style) == crate::gfx::IconStyle::Freeform;
+                let tiles_off = freeform || crate::gfx::IconShape::from_setting(&self.cfg.icon_shape) == crate::gfx::IconShape::Original;
                 let mut sections = vec![
                     Section {
                         header: None,
@@ -618,12 +636,22 @@ impl Settings {
                         header: Some("Look"),
                         rows: vec![
                             row(
-                                "icon_shape",
-                                "\u{E790}",
-                                "Icon shape",
-                                "Give every app icon the same outline",
-                                Choice(crate::gfx::IconShape::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
+                                "icon_style",
+                                "\u{E7F7}",
+                                "Icon style",
+                                "How the tiles are drawn. They follow Windows' light or dark mode",
+                                Choice(crate::gfx::IconStyle::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
                             ),
+                            Row {
+                                enabled: !freeform,
+                                ..row(
+                                    "icon_shape",
+                                    "\u{E790}",
+                                    "Icon shape",
+                                    "Give every app icon the same outline",
+                                    Choice(crate::gfx::IconShape::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
+                                )
+                            },
                             Row { enabled: !tiles_off, ..row("icon_background", "\u{E771}", "Tile colour", "The colour behind each icon", Choice(choices(&TILES, &self.get_choice("icon_background")))) },
                             row(
                                 "indicator_style",
@@ -636,7 +664,7 @@ impl Settings {
                                 enabled: self.get_choice("indicator_style") != "none",
                                 ..row("indicator_color", "\u{E790}", "Mark colour", "", Choice(choices(&MARK_COLORS, &self.get_choice("indicator_color"))))
                             },
-                            row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock", Choice(backgrounds)),
+                            row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock. Liquid glass bends it, and doesn't show in screenshots", Choice(backgrounds)),
                             row("corner_radius", "\u{E81E}", "Corner roundness", "", px(0.0, 40.0)),
                             row("spacing", "\u{E7C4}", "Space between icons", "", px(0.0, 30.0)),
                             row("bottom_margin", "\u{E740}", "Gap below the dock", "Distance from the bottom of the screen", px(0.0, 60.0)),
@@ -899,6 +927,7 @@ impl Settings {
         let h = self.hit(x, y);
         if h != self.hover {
             self.hover = h;
+            self.start_anim();
             self.repaint();
         }
     }
@@ -907,8 +936,32 @@ impl Settings {
         self.tracking = false;
         if self.dragging.is_none() && self.hover.is_some() {
             self.hover = None;
+            self.start_anim();
             self.repaint();
         }
+    }
+
+    /// The page on show comes in: its title and cards slide up and fade in, one after another.
+    fn enter_page(&mut self) {
+        if self.cfg.animation_ms > 0 {
+            self.entered = Some(Instant::now());
+            self.start_anim();
+        }
+    }
+
+    /// How far card `i` (0 = the page title) has come in: (how far below its place it still
+    /// is, in pixels; how opaque it is).
+    fn entrance(&self, i: usize) -> (f32, f32) {
+        let Some(t0) = self.entered else { return (0.0, 1.0) };
+        let ms = t0.elapsed().as_secs_f32() * 1000.0 - (i.min(12) as f32) * ENTER_STAGGER_MS;
+        let p = (ms / ENTER_MS).clamp(0.0, 1.0);
+        let e = 1.0 - (1.0 - p).powi(3);
+        ((1.0 - e) * 28.0 * self.s, e)
+    }
+
+    /// How lit the hover highlight of `hit` is (0..1), fading in and out.
+    fn glow(&self, hit: Hit) -> f32 {
+        self.glows.iter().find(|g| g.0 == hit).map_or(if self.hover == Some(hit) { 1.0 } else { 0.0 }, |g| g.1)
     }
 
     fn on_down(&mut self, x: f32, y: f32) {
@@ -943,7 +996,9 @@ impl Settings {
                     self.page = i;
                     self.scroll = 0.0;
                     self.scroll_to = 0.0;
-                    self.hover = None;
+                    self.hover = Some(Hit::Nav(i));
+                    self.glows.retain(|g| matches!(g.0, Hit::Nav(_)));
+                    self.enter_page();
                     self.start_anim();
                 }
                 Some(Hit::Row(i)) => {
@@ -959,11 +1014,19 @@ impl Settings {
                         }
                         Kind::Choice(options) => {
                             let r = shifted(&ctl, -self.scroll);
-                            let mut at = POINT { x: r.left as i32, y: r.bottom as i32 + (2.0 * self.s) as i32 };
+                            let mut at = POINT { x: r.left as i32, y: r.bottom as i32 + (4.0 * self.s) as i32 };
+                            let mut top_left = POINT { x: r.left as i32, y: r.top as i32 };
                             unsafe {
                                 let _ = ClientToScreen(self.hwnd, &mut at);
+                                let _ = ClientToScreen(self.hwnd, &mut top_left);
                             }
-                            action = Some(Action::Choose { key, options, current: self.get_choice(key), at });
+                            // A click on the box while its menu shows closes the menu (the
+                            // press already did): don't open it again.
+                            let screen_box = RECT { left: top_left.x, top: top_left.y, right: top_left.x + (r.right - r.left) as i32, bottom: at.y };
+                            if !crate::menu::just_closed_by_press_in(screen_box) {
+                                let min_w = (r.right - r.left) / self.s;
+                                action = Some(Action::Choose { key, options, current: self.get_choice(key), at, min_w });
+                            }
                         }
                         Kind::Button(_) => action = Some(Action::Button(key)),
                         _ => {}
@@ -1021,6 +1084,34 @@ impl Settings {
         ease(&mut self.indicator, pill, 0.5);
         ease(&mut self.scroll, self.scroll_to, 0.5);
         self.knobs.retain(|k| k.1 != 0.0 && k.1 != 1.0);
+        // Hover highlights fade in and out (a little quicker than the rest).
+        if let Some(h) = self.hover {
+            if !self.glows.iter().any(|g| g.0 == h) {
+                self.glows.push((h, 0.0));
+            }
+        }
+        let quick = 1.0 - (1.0f32 - 0.40).powf(dt / 15.625);
+        for g in self.glows.iter_mut() {
+            let target = if self.hover == Some(g.0) { 1.0 } else { 0.0 };
+            let d = target - g.1;
+            if d.abs() < 0.01 {
+                g.1 = target;
+            } else {
+                g.1 += d * quick;
+                busy = true;
+            }
+        }
+        let hover = self.hover;
+        self.glows.retain(|g| g.1 > 0.0 || Some(g.0) == hover);
+        // The page coming in.
+        if let Some(t0) = self.entered {
+            let total = ENTER_MS + 12.0 * ENTER_STAGGER_MS;
+            if t0.elapsed().as_secs_f32() * 1000.0 >= total {
+                self.entered = None;
+            } else {
+                busy = true;
+            }
+        }
         self.repaint();
         if !busy {
             self.frames.stop();
@@ -1093,16 +1184,23 @@ impl Settings {
                 // Navigation pane, straight on the Mica.
                 for (i, (icon, name)) in PAGES.iter().enumerate() {
                     let r = self.nav_rect(i);
-                    let hovered = self.hover == Some(Hit::Nav(i));
-                    if i == self.page || hovered {
+                    // The hover highlight fades in and out; the page on show keeps it.
+                    let lit = if i == self.page { 1.0 } else { self.glow(Hit::Nav(i)) };
+                    if lit > 0.0 {
                         let c = if self.pressed == Some(Hit::Nav(i)) { pal.subtle_press } else { pal.subtle };
-                        fill_rr(r, 4.0 * s, c, 1.0)?;
+                        fill_rr(r, 4.0 * s, c, lit)?;
                     }
-                    text(icon, &f.nav_icon, rect(r.left + 12.0 * s, r.top, r.left + 36.0 * s, r.bottom), pal.text, 1.0, centre, true)?;
+                    // Pressed: the icon nudges in, like WinUI's.
+                    let nudge = if self.pressed == Some(Hit::Nav(i)) { 2.0 * s } else { 0.0 };
+                    text(icon, &f.nav_icon, rect(r.left + 12.0 * s + nudge, r.top, r.left + 36.0 * s + nudge, r.bottom), pal.text, 1.0, centre, true)?;
                     text(name, &f.body, rect(r.left + 48.0 * s, r.top, r.right, r.bottom), pal.text, 1.0, lead, true)?;
                 }
+                // The selection pill stretches while it glides to another page, and settles back.
                 let pill_x = self.nav_rect(0).left;
-                fill_rr(rect(pill_x, self.indicator, pill_x + 3.0 * s, self.indicator + 16.0 * s), 1.5 * s, pal.accent, 1.0)?;
+                let gap = ((self.nav_rect(self.page).top + 10.0 * s) - self.indicator).abs();
+                let pill_h = 16.0 * s + gap.min(40.0 * s) * 0.6;
+                let pill_mid = self.indicator + 8.0 * s;
+                fill_rr(rect(pill_x, pill_mid - pill_h / 2.0, pill_x + 3.0 * s, pill_mid + pill_h / 2.0), 1.5 * s, pal.accent, 1.0)?;
 
                 // The content layer, with WinUI's rounded top-left corner.
                 let nav_w = NAV_W * s;
@@ -1112,20 +1210,30 @@ impl Settings {
                 ctx.PushAxisAlignedClip(&rect(nav_w + 1.0, 1.0, self.w, self.h), D2D1_ANTIALIAS_MODE_ALIASED);
                 let dy = -self.scroll;
                 let left = nav_w + 40.0 * s;
-                text(PAGES[self.page].1, &f.title, rect(left, 28.0 * s + dy, self.w, 68.0 * s + dy), pal.text, 1.0, lead, true)?;
+                let (ty0, ta) = self.entrance(0);
+                text(PAGES[self.page].1, &f.title, rect(left, 28.0 * s + dy + ty0, self.w, 68.0 * s + dy + ty0), pal.text, ta, lead, true)?;
                 for (hd, y) in &self.headers {
-                    text(hd, &f.section, rect(left, y + dy, self.w, y + 20.0 * s + dy), pal.text, 1.0, lead, false)?;
+                    // A section header comes in with the card under it.
+                    let below = self.placed.iter().position(|p| p.card.top > *y).unwrap_or(self.placed.len());
+                    let (hy, ha) = self.entrance(below + 1);
+                    text(hd, &f.section, rect(left, y + dy + hy, self.w, y + 20.0 * s + dy + hy), pal.text, ha, lead, false)?;
                 }
                 for (i, p) in self.placed.iter().enumerate() {
-                    let card = shifted(&p.card, dy);
+                    let (ey, ea) = self.entrance(i + 1);
+                    let card = shifted(&p.card, dy + ey);
                     if card.bottom < 0.0 || card.top > self.h {
                         continue;
                     }
-                    let a = if p.row.enabled { 1.0 } else { 0.4 };
-                    fill_rr(card, 4.0 * s, pal.card, 1.0)?;
-                    stroke_rr(card, 4.0 * s, pal.card_stroke, 1.0)?;
+                    let a = if p.row.enabled { 1.0 } else { 0.4 } * ea;
+                    fill_rr(card, 4.0 * s, pal.card, ea)?;
+                    // Cards you can use light up softly under the mouse.
+                    let g = if p.row.enabled && !matches!(p.row.kind, Kind::Note) { self.glow(Hit::Row(i)) } else { 0.0 };
+                    if g > 0.0 {
+                        fill_rr(card, 4.0 * s, pal.subtle, g * 0.7 * ea)?;
+                    }
+                    stroke_rr(card, 4.0 * s, pal.card_stroke, ea)?;
                     text(p.row.icon, &f.card_icon, rect(card.left + 14.0 * s, card.top, card.left + 44.0 * s, card.bottom), pal.text, a, centre, true)?;
-                    let ctl = shifted(&p.ctl, dy);
+                    let ctl = shifted(&p.ctl, dy + ey);
                     let text_right = if matches!(p.row.kind, Kind::Note) { card.right - 16.0 * s } else { ctl.left - 24.0 * s };
                     let text_right = match p.row.kind {
                         Kind::Slider { .. } => text_right - 90.0 * s,
@@ -1138,7 +1246,6 @@ impl Settings {
                         let dy2 = ty + p.title_h + s;
                         text(&p.row.desc, &f.caption, rect(card.left + 58.0 * s, dy2, text_right, dy2 + p.desc_h + 2.0), pal.text2, a, lead, false)?;
                     }
-                    let hovered = self.hover == Some(Hit::Row(i));
                     let pressed = self.pressed == Some(Hit::Row(i));
                     let cy = (ctl.top + ctl.bottom) / 2.0;
                     match &p.row.kind {
@@ -1147,15 +1254,24 @@ impl Settings {
                             let t = self.knob(p.row.key);
                             let sw = rect(ctl.right - 40.0 * s, cy - 10.0 * s, ctl.right, cy + 10.0 * s);
                             text(if on { "On" } else { "Off" }, &f.body, rect(ctl.left, ctl.top, sw.left - 12.0 * s, ctl.bottom), pal.text, a, trail, true)?;
-                            if t > 0.5 {
-                                fill_rr(sw, 10.0 * s, pal.accent, a)?;
-                            } else {
-                                fill_rr(sw, 10.0 * s, if hovered { pal.subtle } else { rgba(0.0, 0.0, 0.0, 0.0) }, a)?;
-                                stroke_rr(sw, 10.0 * s, pal.strong, a)?;
+                            // The track's colour blends from off to on as the knob slides over.
+                            if t < 1.0 {
+                                fill_rr(sw, 10.0 * s, pal.subtle, g * a * (1.0 - t))?;
+                                stroke_rr(sw, 10.0 * s, pal.strong, a * (1.0 - t))?;
                             }
-                            let r = if pressed { 7.5 } else if hovered { 7.0 } else { 6.0 } * s;
+                            if t > 0.0 {
+                                fill_rr(sw, 10.0 * s, pal.accent, a * t)?;
+                            }
+                            // The knob swells a little under the mouse, and stretches while pressed.
+                            let r = (6.0 + g) * s + if pressed { 0.5 * s } else { 0.0 };
                             let kx = sw.left + 10.0 * s + t * 20.0 * s;
-                            circle(kx, cy, r, if t > 0.5 { pal.knob_on } else { pal.knob_off }, a)?;
+                            let knob = if t > 0.5 { pal.knob_on } else { pal.knob_off };
+                            if pressed {
+                                let stretch = 3.0 * s;
+                                fill_rr(rect(kx - r - stretch * (1.0 - t), cy - r, kx + r + stretch * t, cy + r), r, knob, a)?;
+                            } else {
+                                circle(kx, cy, r, knob, a)?;
+                            }
                         }
                         Kind::Slider { min, max, unit, decimals, .. } => {
                             let v = self.get_num(p.row.key);
@@ -1169,23 +1285,43 @@ impl Settings {
                             circle(tx, cy, 10.0 * s, pal.thumb_stroke, a)?;
                             circle(tx, cy, 9.0 * s, pal.thumb, a)?;
                             let dragging = self.dragging == Some(i);
-                            let inner = if dragging || pressed { 5.0 } else if hovered { 7.0 } else { 6.0 } * s;
+                            let inner = if dragging || pressed { 5.0 } else { 6.0 + g } * s;
                             circle(tx, cy, inner, pal.accent, a)?;
                         }
                         Kind::Choice(options) => {
-                            let c = if pressed { pal.ctl_press } else if hovered { pal.ctl_hover } else { pal.ctl };
-                            fill_rr(ctl, 4.0 * s, c, a)?;
+                            if pressed {
+                                fill_rr(ctl, 4.0 * s, pal.ctl_press, a)?;
+                            } else {
+                                fill_rr(ctl, 4.0 * s, pal.ctl, a)?;
+                                fill_rr(ctl, 4.0 * s, pal.subtle, g * 0.6 * a)?;
+                            }
                             stroke_rr(ctl, 4.0 * s, pal.ctl_stroke, a)?;
                             let cur = self.get_choice(p.row.key);
                             let label = options.iter().find(|o| o.0 == cur).map_or(cur.clone(), |o| o.1.clone());
-                            text(&label, &f.body, rect(ctl.left + 12.0 * s, ctl.top, ctl.right - 36.0 * s, ctl.bottom), pal.text, a, lead, true)?;
-                            text("\u{E70D}", &f.chevron, rect(ctl.right - 36.0 * s, ctl.top, ctl.right - 8.0 * s, ctl.bottom), pal.text2, a, centre, true)?;
+                            // On one line, cut short with "…" if it doesn't fit.
+                            let fmt = &f.body;
+                            fmt.SetTextAlignment(lead)?;
+                            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                            let sign = self.dwrite.CreateEllipsisTrimmingSign(fmt).ok();
+                            let cut = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                            fmt.SetTrimming(&cut, sign.as_ref())?;
+                            ctx.DrawText(&wide(&label), fmt, &rect(ctl.left + 12.0 * s, ctl.top, ctl.right - 36.0 * s, ctl.bottom), &brush(pal.text, a)?, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                            let none = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_NONE, delimiter: 0, delimiterCount: 0 };
+                            fmt.SetTrimming(&none, None::<&IDWriteInlineObject>)?;
+                            // The chevron dips while pressed, as if the list is about to drop.
+                            let dip = if pressed { 2.0 * s } else { 0.0 };
+                            text("\u{E70D}", &f.chevron, rect(ctl.right - 36.0 * s, ctl.top + dip, ctl.right - 8.0 * s, ctl.bottom + dip), pal.text2, a, centre, true)?;
                         }
                         Kind::Button(label) => {
-                            let c = if pressed { pal.ctl_press } else if hovered { pal.ctl_hover } else { pal.ctl };
-                            fill_rr(ctl, 4.0 * s, c, a)?;
+                            if pressed {
+                                fill_rr(ctl, 4.0 * s, pal.ctl_press, a)?;
+                            } else {
+                                fill_rr(ctl, 4.0 * s, pal.ctl, a)?;
+                                fill_rr(ctl, 4.0 * s, pal.subtle, g * 0.6 * a)?;
+                            }
                             stroke_rr(ctl, 4.0 * s, pal.ctl_stroke, a)?;
-                            text(label, &f.body, ctl, pal.text, a, centre, true)?;
+                            text(label, &f.body, ctl, if pressed { pal.text2 } else { pal.text }, a, centre, true)?;
                         }
                         Kind::Note => {}
                     }
@@ -1206,24 +1342,19 @@ impl Settings {
     }
 }
 
-/// Shows a drop-down's choices as a menu under it; returns the one picked.
-fn choose(hwnd: HWND, options: &[(String, String)], current: &str, at: POINT) -> Option<String> {
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for (k, (value, label)) in options.iter().enumerate() {
-            let flags = if value == current { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, flags, k + 1, &HSTRING::from(label.as_str()));
-        }
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, hwnd, None);
-        let _ = DestroyMenu(menu);
-        (cmd.0 as usize).checked_sub(1).and_then(|k| options.get(k)).map(|o| o.0.clone())
-    }
+/// Shows a drop-down's choices in the dock's own glass menu, dropping down from the box;
+/// returns the one picked.
+fn choose(hwnd: HWND, options: &[(String, String)], current: &str, at: POINT, min_w: f32) -> Option<String> {
+    let engine = with(|s| s._gfx.engine())?;
+    let entries = options.iter().enumerate().map(|(k, (value, label))| crate::menu::Entry::tick(k + 1, label, value == current)).collect();
+    let picked = crate::menu::drop_down(&engine, hwnd, entries, at.x, at.y, min_w)?;
+    picked.checked_sub(1).and_then(|k| options.get(k)).map(|o| o.0.clone())
 }
 
 fn run(hwnd: HWND, action: Action) {
     match action {
-        Action::Choose { key, options, current, at } => {
-            if let Some(v) = choose(hwnd, &options, &current, at) {
+        Action::Choose { key, options, current, at, min_w } => {
+            if let Some(v) = choose(hwnd, &options, &current, at, min_w) {
                 with(|s| {
                     s.set_choice(key, &v);
                     s.draw();

@@ -44,6 +44,38 @@ const SINK_MS: u32 = 120;
 const RISE_BY: f32 = 14.0;
 const TIMER_HIDE: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Posted once per screen frame while something in the menu moves (see `crate::frames`).
+const WM_APP_FRAME: u32 = WM_APP + 1;
+/// A group's items coming in as it unfolds: how long each takes, and how much later each starts.
+const UNFOLD_MS: f32 = 220.0;
+const UNFOLD_STAGGER_MS: f32 = 22.0;
+
+/// Something the menu tells its caller while it's open.
+pub enum Event {
+    /// One of the owner's timers went off (the owner is busy showing the menu).
+    Timer(usize),
+    /// A switch or a tick was clicked.
+    Toggled(usize),
+}
+
+/// The caller's answer to an `Event`.
+pub enum Reply {
+    /// Not taken: a timer goes its usual way; a toggle closes the menu and is returned as picked.
+    Pass,
+    /// A timer was taken care of.
+    Handled,
+    /// The toggle was applied: the menu stays open, showing these entries (with the new state).
+    Keep(Vec<Entry>),
+}
+
+/// Where the menu shows.
+#[derive(Clone, Copy)]
+pub enum Place {
+    /// Rising out of the dock: centred over `centre_x`, its bottom at `bottom` (screen pixels).
+    Above { centre_x: i32, bottom: i32 },
+    /// Dropping down from a box: its top-left at (`left`, `top`), at least `min_w` DIPs wide.
+    Below { left: i32, top: i32, min_w: f32 },
+}
 
 /// What to put after an item's text.
 #[derive(Clone, Copy, PartialEq)]
@@ -120,14 +152,24 @@ struct Menu {
     unfolded: Option<usize>,
     rows: Vec<Row>,
     hover: Option<usize>,
+    /// The row held down.
+    pressed: Option<usize>,
     tracking: bool,
-    /// Where it sits: centred over `centre_x`, its bottom at `bottom`.
-    centre_x: i32,
-    bottom: i32,
+    /// Where it sits.
+    place: Place,
     s: f32,
     w: f32,
     h: f32,
     open: bool,
+    /// Animations: hover highlights fading (row, how lit), switch knobs sliding (item id,
+    /// 0 = off .. 1 = on), ticks fading in or out (item id, how visible), and when the group
+    /// unfolded last started unfolding.
+    glows: Vec<((usize, Option<usize>), f32)>,
+    knobs: Vec<(usize, f32)>,
+    ticks: Vec<(usize, f32)>,
+    unfolding: Option<std::time::Instant>,
+    frames: crate::frames::FrameClock,
+    last_frame: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -135,7 +177,14 @@ thread_local! {
     static HOOK: Cell<isize> = const { Cell::new(0) };
     /// Set when the menu is done: Some(picked id) or Some(None) for dismissed.
     static DONE: Cell<Option<Option<usize>>> = const { Cell::new(None) };
+    /// Set when a switch or tick is clicked, for `run_with` to offer its caller.
+    static TOGGLED: Cell<Option<usize>> = const { Cell::new(None) };
+    /// `run_with` is waiting (a menu is up).
+    static RUNNING: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Where and when a press outside last closed the menu.
+static LAST_OUTSIDE: std::sync::Mutex<Option<(i32, i32, std::time::Instant)>> = std::sync::Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Menu) -> R) -> Option<R> {
     WIN.with(|w| {
@@ -153,26 +202,51 @@ pub fn is_open() -> bool {
 /// pixels), and waits until something is picked (its id) or the menu is dismissed (None).
 /// `owner` is the dock's window (for its DPI).
 pub fn run(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre_x: i32, dock_top: i32) -> Option<usize> {
-    run_ticking(engine, owner, entries, centre_x, dock_top, &mut |_| false)
+    let s = unsafe { GetDpiForWindow(owner) }.max(96) as f32 / 96.0;
+    run_with(engine, owner, entries, Place::Above { centre_x, bottom: dock_top - (10.0 * s) as i32 }, &mut |_| Reply::Pass)
 }
 
-/// Like `run`, but the owner's timers that go off meanwhile are offered to `on_owner_timer`
-/// first (it returns true if it took one): the dock is busy showing the menu and can't take
-/// them the usual way, and its clock would stop.
-pub fn run_ticking(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre_x: i32, dock_top: i32, on_owner_timer: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+/// Shows the menu dropping down from a box whose bottom-left corner is (`left`, `top`) (screen
+/// pixels), at least `min_w` DIPs wide, and waits like `run`.
+pub fn drop_down(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, left: i32, top: i32, min_w: f32) -> Option<usize> {
+    run_with(engine, owner, entries, Place::Below { left, top, min_w }, &mut |_| Reply::Pass)
+}
+
+/// The menu was just closed by a press inside `r` (screen pixels): the press that closed it
+/// shouldn't open it again (clicking a dropdown's box while its menu shows closes it).
+pub fn just_closed_by_press_in(r: RECT) -> bool {
+    LAST_OUTSIDE.lock().ok().and_then(|g| *g).is_some_and(|(x, y, at)| at.elapsed().as_millis() < 500 && x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+}
+
+/// Shows the menu at `place` and waits until something is picked or it's dismissed. Meanwhile
+/// `on_event` hears of the owner's timers (the owner is busy showing the menu and can't take
+/// them the usual way, and its clock would stop) and of switches and ticks clicked, which it
+/// can apply while the menu stays open.
+pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Place, on_event: &mut dyn FnMut(Event) -> Reply) -> Option<usize> {
+    // Asked again while one is up (a right-click on the dock with its menu showing gets here
+    // before the press closes the menu): the press closes it and opens nothing, like Windows.
+    if RUNNING.with(|r| r.get()) {
+        finish(None);
+        return None;
+    }
     if WIN.with(|w| w.borrow().is_none()) {
         let m = create(engine)?;
         WIN.with(|w| *w.borrow_mut() = Some(m));
     }
     DONE.with(|d| d.set(None));
+    TOGGLED.with(|t| t.set(None));
     let s = unsafe { GetDpiForWindow(owner) }.max(96) as f32 / 96.0;
     let hwnd = with(|m| {
         m.s = s;
         m.entries = entries;
         m.unfolded = None;
         m.hover = None;
-        m.centre_x = centre_x;
-        m.bottom = dock_top - (10.0 * s) as i32;
+        m.pressed = None;
+        m.place = place;
+        m.glows.clear();
+        m.knobs.clear();
+        m.ticks.clear();
+        m.unfolding = None;
         m.open = true;
         m.layout();
         m.draw();
@@ -187,11 +261,21 @@ pub fn run_ticking(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre
         let _ = SetForegroundWindow(hwnd);
     }
     hook(true);
+    RUNNING.with(|r| r.set(true));
     // Wait here, handling messages, until the menu is done.
     let mut msg = MSG::default();
     let picked = loop {
         if let Some(done) = DONE.with(|d| d.take()) {
             break done;
+        }
+        if let Some(id) = TOGGLED.with(|t| t.take()) {
+            match on_event(Event::Toggled(id)) {
+                Reply::Keep(entries) => {
+                    with(|m| m.replace(entries));
+                }
+                _ => finish(Some(id)),
+            }
+            continue;
         }
         let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if r.0 <= 0 {
@@ -200,7 +284,7 @@ pub fn run_ticking(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre
             finish(None);
             break None;
         }
-        if msg.message == WM_TIMER && msg.hwnd == owner && on_owner_timer(msg.wParam.0) {
+        if msg.message == WM_TIMER && msg.hwnd == owner && matches!(on_event(Event::Timer(msg.wParam.0)), Reply::Handled) {
             continue;
         }
         unsafe {
@@ -208,6 +292,11 @@ pub fn run_ticking(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre
             DispatchMessageW(&msg);
         }
     };
+    RUNNING.with(|r| r.set(false));
+    with(|m| {
+        m.frames.stop();
+        m.last_frame = None;
+    });
     picked
 }
 
@@ -303,13 +392,19 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             unfolded: None,
             rows: Vec::new(),
             hover: None,
+            pressed: None,
             tracking: false,
-            centre_x: 0,
-            bottom: 0,
+            place: Place::Above { centre_x: 0, bottom: 0 },
             s: 1.0,
             w: 0.0,
             h: 0.0,
             open: false,
+            glows: Vec::new(),
+            knobs: Vec::new(),
+            ticks: Vec::new(),
+            unfolding: None,
+            frames: crate::frames::FrameClock::new(),
+            last_frame: None,
         })
     }
 }
@@ -334,6 +429,12 @@ impl Menu {
             Ok(m.widthIncludingTrailingWhitespace)
         };
         run().unwrap_or(txt.chars().count() as f32 * 7.0)
+    }
+
+    /// Room before an item's text: its glyph's column, or (dropping down from a box, whose
+    /// choices have no glyphs) a small inset that lines the text up with the box's own.
+    fn lead(&self) -> f32 {
+        if matches!(self.place, Place::Below { .. }) { 8.0 } else { GLYPH_W }
     }
 
     /// Works out the rows, the size, and puts the window in place.
@@ -373,19 +474,34 @@ impl Menu {
             }
         }
         self.rows = rows;
-        let w = (INSET * 2.0 + GLYPH_W + widest + TRAIL_W).clamp(MIN_W, MAX_W);
+        let min_w = match self.place {
+            Place::Above { .. } => MIN_W,
+            Place::Below { min_w, .. } => min_w.max(120.0),
+        };
+        let w = (INSET * 2.0 + self.lead() + widest + TRAIL_W).max(min_w).min(MAX_W.max(min_w));
         let h = y + PAD;
         self.w = w;
         self.h = h;
         unsafe {
             let s = self.s;
             let (pw, ph) = ((w * s).round() as i32, (h * s).round() as i32);
+            let anchor = match self.place {
+                Place::Above { centre_x, bottom } => POINT { x: centre_x, y: bottom },
+                Place::Below { left, top, .. } => POINT { x: left, y: top },
+            };
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x: self.centre_x, y: self.bottom }, MONITOR_DEFAULTTONEAREST), &mut mi);
-            let screen = mi.rcMonitor;
+            let _ = GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mut mi);
             let margin = (8.0 * s) as i32;
-            let x = (self.centre_x - pw / 2).clamp(screen.left + margin, screen.right - pw - margin);
-            let y = (self.bottom - ph).max(screen.top + margin);
+            let (x, y) = match self.place {
+                Place::Above { centre_x, bottom } => {
+                    let screen = mi.rcMonitor;
+                    ((centre_x - pw / 2).clamp(screen.left + margin, screen.right - pw - margin), (bottom - ph).max(screen.top + margin))
+                }
+                Place::Below { left, top, .. } => {
+                    let screen = mi.rcWork;
+                    (left.clamp(screen.left + margin, (screen.right - pw - margin).max(screen.left + margin)), top.min(screen.bottom - margin - ph).max(screen.top + margin))
+                }
+            };
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE);
             let _ = self.surface.Resize(SizeInt32 { Width: pw, Height: ph });
             let (wf, hf, r) = (pw as f32, ph as f32, RADIUS * s);
@@ -398,7 +514,8 @@ impl Menu {
 
     fn animate(&self, up: bool) {
         let c = &self.gfx.compositor;
-        let by = RISE_BY * self.s;
+        // Out of the dock it rises; out of a box it drops down.
+        let by = RISE_BY * self.s * if matches!(self.place, Place::Below { .. }) { -0.7 } else { 1.0 };
         let run = || -> Result<()> {
             let (from, to, ease, dur) = if up { (by, 0.0, &self.ease_out, RISE_MS) } else { (0.0, by, &self.ease_in, SINK_MS) };
             let a = c.CreateVector3KeyFrameAnimation()?;
@@ -449,7 +566,10 @@ impl Menu {
             ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32));
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
-                let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: ink.0, g: ink.1, b: ink.2, a }, None);
+                // How visible the row being drawn is (rows fade in as their group unfolds).
+                let fade = Cell::new(1.0f32);
+                let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: ink.0, g: ink.1, b: ink.2, a: a * fade.get() }, None);
+                let tinted = |c: D2D1_COLOR_F, a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { a: c.a * a * fade.get(), ..c }, None);
                 let text = |txt: &str, r: D2D_RECT_F, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, b: &ID2D1Brush, font: PCWSTR| -> Result<()> {
                     let fmt = self.dwrite.CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))?;
                     fmt.SetTextAlignment(align)?;
@@ -463,16 +583,25 @@ impl Menu {
                 };
                 let ui = w!("Segoe UI Variable Text");
                 let icons = w!("Segoe Fluent Icons");
-                let accent_brush = ctx.CreateSolidColorBrush(&accent, None)?;
-                let on_accent = ctx.CreateSolidColorBrush(&if dark { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }, None)?;
+                let on_accent_c = if dark { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } };
                 let w = self.w;
                 for (i, row) in self.rows.iter().enumerate() {
                     let Some(e) = self.entry(row.at) else { continue };
+                    let (shown, dy) = self.unfold(row.at);
+                    if shown <= 0.0 {
+                        continue;
+                    }
+                    fade.set(shown);
+                    ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32 + dy * s));
                     let rect = |l: f32, r: f32| D2D_RECT_F { left: l * s, top: row.top * s, right: r * s, bottom: (row.top + row.h) * s };
                     let nested = row.at.1.is_some();
-                    if self.hover == Some(i) {
+                    let lit = self.glow(row.at);
+                    if lit > 0.0 {
+                        // The highlight fades in and out, and darkens while held down.
+                        let held = self.pressed == Some(i) && self.hover == Some(i);
+                        let base = if dark { 0.08 } else { 0.06 } * if held { 1.8 } else { 1.0 };
                         let hl = D2D1_ROUNDED_RECT { rect: rect(INSET, w - INSET), radiusX: 4.0 * s, radiusY: 4.0 * s };
-                        ctx.FillRoundedRectangle(&hl, &brush(if dark { 0.08 } else { 0.06 })?);
+                        ctx.FillRoundedRectangle(&hl, &brush(base * lit)?);
                     }
                     match e {
                         Entry::Separator => {
@@ -491,32 +620,60 @@ impl Menu {
                             if let Some(g) = glyph {
                                 text(&g.to_string(), rect(INSET + shift, INSET + shift + GLYPH_W), 14.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(alpha * 0.9)?.cast()?, icons)?;
                             }
-                            text(t, rect(INSET + shift + GLYPH_W, w - INSET - TRAIL_W + 8.0), FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(alpha)?.cast()?, ui)?;
+                            text(t, rect(INSET + shift + self.lead(), w - INSET - TRAIL_W + 8.0), FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(alpha)?.cast()?, ui)?;
                             match mark {
                                 Mark::Switch(on) => {
-                                    // A small toggle switch, like Windows Settings.
+                                    // A small toggle switch, like Windows Settings. Its knob
+                                    // slides across and the track fills in as it flips.
+                                    let id = match e {
+                                        Entry::Item { id, .. } => *id,
+                                        _ => 0,
+                                    };
+                                    let t = self.knobs.iter().find(|k| k.0 == id).map(|k| k.1).unwrap_or(if *on { 1.0 } else { 0.0 });
+                                    let held = self.pressed == Some(i) && self.hover == Some(i);
                                     let (sw, sh) = (36.0 * s, 18.0 * s);
                                     let cx = (w - INSET - 12.0) * s - sw;
                                     let cy = (row.top + row.h / 2.0) * s - sh / 2.0;
                                     let pill = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx, top: cy, right: cx + sw, bottom: cy + sh }, radiusX: sh / 2.0, radiusY: sh / 2.0 };
-                                    let knob_r = if *on { 6.0 * s } else { 5.0 * s };
-                                    let knob_x = if *on { cx + sw - sh / 2.0 } else { cx + sh / 2.0 };
-                                    let knob = D2D1_ELLIPSE { point: D2D_POINT_2F { x: knob_x, y: cy + sh / 2.0 }, radiusX: knob_r, radiusY: knob_r };
-                                    if *on {
-                                        if *enabled {
-                                            ctx.FillRoundedRectangle(&pill, &accent_brush);
-                                            ctx.FillEllipse(&knob, &on_accent);
-                                        } else {
-                                            ctx.FillRoundedRectangle(&pill, &brush(0.25)?);
-                                            ctx.FillEllipse(&knob, &brush(0.5)?);
+                                    let knob_r = (5.0 + t + if lit > 0.0 { 0.6 * lit } else { 0.0 }) * s;
+                                    // While held down the knob stretches a little towards where it's going.
+                                    let stretch = if held { 3.0 * s } else { 0.0 };
+                                    let (from_x, to_x) = (cx + sh / 2.0, cx + sw - sh / 2.0);
+                                    let knob_x = from_x + (to_x - from_x) * t;
+                                    let knob = D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F { left: knob_x - knob_r - if t > 0.5 { stretch } else { 0.0 }, top: cy + sh / 2.0 - knob_r, right: knob_x + knob_r + if t > 0.5 { 0.0 } else { stretch }, bottom: cy + sh / 2.0 + knob_r },
+                                        radiusX: knob_r,
+                                        radiusY: knob_r,
+                                    };
+                                    if *enabled {
+                                        if t < 1.0 {
+                                            ctx.DrawRoundedRectangle(&pill, &brush(alpha * 0.7 * (1.0 - t))?, 1.0 * s, None);
+                                            ctx.FillRoundedRectangle(&knob, &brush(alpha * 0.8 * (1.0 - t))?);
                                         }
+                                        if t > 0.0 {
+                                            ctx.FillRoundedRectangle(&pill, &tinted(accent, t)?);
+                                            ctx.FillRoundedRectangle(&knob, &tinted(on_accent_c, t)?);
+                                        }
+                                    } else if *on {
+                                        ctx.FillRoundedRectangle(&pill, &brush(0.25)?);
+                                        ctx.FillRoundedRectangle(&knob, &brush(0.5)?);
                                     } else {
                                         ctx.DrawRoundedRectangle(&pill, &brush(alpha * 0.7)?, 1.0 * s, None);
-                                        ctx.FillEllipse(&knob, &brush(alpha * 0.8)?);
+                                        ctx.FillRoundedRectangle(&knob, &brush(alpha * 0.8)?);
                                     }
                                 }
-                                Mark::Tick(true) => {
-                                    text("\u{E73E}", rect(w - INSET - 40.0, w - INSET - 8.0), 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &accent_brush.cast()?, icons)?;
+                                Mark::Tick(on) => {
+                                    let id = match e {
+                                        Entry::Item { id, .. } => *id,
+                                        _ => 0,
+                                    };
+                                    let t = self.ticks.iter().find(|k| k.0 == id).map(|k| k.1).unwrap_or(if *on { 1.0 } else { 0.0 });
+                                    if t > 0.0 {
+                                        // Fades in while dropping into place.
+                                        let r = rect(w - INSET - 40.0, w - INSET - 8.0);
+                                        let lift = (1.0 - t) * 4.0 * s;
+                                        text("\u{E73E}", D2D_RECT_F { top: r.top - lift, bottom: r.bottom - lift, ..r }, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &tinted(accent, t)?.cast()?, icons)?;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -526,9 +683,18 @@ impl Menu {
                                 text(&g.to_string(), rect(INSET, INSET + GLYPH_W), 14.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.85)?.cast()?, icons)?;
                             }
                             text(t, rect(INSET + GLYPH_W, w - INSET - 40.0), FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.92)?.cast()?, ui)?;
+                            // The chevron turns over as the group unfolds.
                             let open = self.unfolded == Some(row.at.0);
-                            let chevron = if open { "\u{E70E}" } else { "\u{E70D}" };
-                            text(chevron, rect(w - INSET - 40.0, w - INSET - 8.0), 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.7)?.cast()?, icons)?;
+                            let turn = match (open, self.unfolding) {
+                                (true, Some(t0)) => (t0.elapsed().as_secs_f32() * 1000.0 / UNFOLD_MS).clamp(0.0, 1.0),
+                                (true, None) => 1.0,
+                                _ => 0.0,
+                            };
+                            let turn = 1.0 - (1.0 - turn).powi(3);
+                            let r = rect(w - INSET - 40.0, w - INSET - 8.0);
+                            let centre = D2D_POINT_2F { x: (r.left + r.right) / 2.0, y: (r.top + r.bottom) / 2.0 };
+                            ctx.SetTransform(&(Matrix3x2::rotation(180.0 * turn, centre.x, centre.y) * Matrix3x2::translation(off.x as f32, off.y as f32 + dy * s)));
+                            text("\u{E70D}", r, 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.7)?.cast()?, icons)?;
                         }
                     }
                 }
@@ -550,24 +716,159 @@ impl Menu {
         let h = self.hit(x, y);
         if h != self.hover {
             self.hover = h;
-            self.draw();
+            if self.pressed.is_some() && self.pressed != h {
+                self.pressed = None;
+            }
+            self.start_anim();
         }
     }
 
-    /// Clicks (or Enter on) a row: an item's id, or a group unfolds / folds.
-    fn press(&mut self, row: usize) -> Option<usize> {
+    /// Clicks (or Enter on) a row: an item's id and whether it's a switch or tick, or a group
+    /// unfolds / folds.
+    fn press(&mut self, row: usize) -> Option<(usize, bool)> {
         let at = self.rows.get(row)?.at;
         match self.entry(at)? {
-            Entry::Item { id, enabled: true, .. } => Some(*id),
+            Entry::Item { id, enabled: true, mark, .. } => Some((*id, *mark != Mark::None)),
             Entry::Group { .. } => {
-                self.unfolded = if self.unfolded == Some(at.0) { None } else { Some(at.0) };
+                let opening = self.unfolded != Some(at.0);
+                self.unfolded = if opening { Some(at.0) } else { None };
+                self.unfolding = if opening { Some(std::time::Instant::now()) } else { None };
                 self.layout();
                 self.hover = self.rows.iter().position(|r| r.at == at);
                 self.draw();
+                self.start_anim();
                 None
             }
             _ => None,
         }
+    }
+
+    /// Every switch and tick, by item id.
+    fn marks(&self) -> Vec<(usize, Mark)> {
+        let mut out = Vec::new();
+        let mut add = |e: &Entry| {
+            if let Entry::Item { id, mark, .. } = e {
+                if *mark != Mark::None {
+                    out.push((*id, *mark));
+                }
+            }
+        };
+        for e in &self.entries {
+            add(e);
+            if let Entry::Group { entries, .. } = e {
+                entries.iter().for_each(&mut add);
+            }
+        }
+        out
+    }
+
+    /// Shows new entries in place (after a switch or tick was applied): what changed slides or
+    /// fades to its new state, and the group unfolded and the row under the mouse stay.
+    fn replace(&mut self, entries: Vec<Entry>) {
+        let old = self.marks();
+        let at = self.hover.and_then(|h| self.rows.get(h)).map(|r| r.at);
+        self.entries = entries;
+        for (id, mark) in self.marks() {
+            match (old.iter().find(|o| o.0 == id).map(|o| o.1), mark) {
+                (Some(Mark::Switch(a)), Mark::Switch(b)) if a != b => {
+                    if !self.knobs.iter().any(|k| k.0 == id) {
+                        self.knobs.push((id, if a { 1.0 } else { 0.0 }));
+                    }
+                }
+                (Some(Mark::Tick(a)), Mark::Tick(b)) if a != b => {
+                    if !self.ticks.iter().any(|k| k.0 == id) {
+                        self.ticks.push((id, if a { 1.0 } else { 0.0 }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.unfolded.is_some_and(|i| !matches!(self.entries.get(i), Some(Entry::Group { .. }))) {
+            self.unfolded = None;
+        }
+        self.layout();
+        self.hover = at.and_then(|at| self.rows.iter().position(|r| r.at == at)).filter(|&i| self.active(i));
+        self.pressed = None;
+        self.draw();
+        self.start_anim();
+    }
+
+    fn start_anim(&mut self) {
+        if self.last_frame.is_none() {
+            self.last_frame = Some(std::time::Instant::now());
+        }
+        self.frames.start(self.hwnd, WM_APP_FRAME);
+    }
+
+    /// One screen frame of the menu's animations.
+    fn tick(&mut self) {
+        let now = std::time::Instant::now();
+        let dt = self.last_frame.map(|t| (now - t).as_secs_f32()).unwrap_or(1.0 / 60.0).clamp(0.001, 0.05);
+        self.last_frame = Some(now);
+        let mut busy = false;
+        let mut ease = |v: &mut f32, target: f32, rate: f32| {
+            *v += (target - *v) * (1.0 - (-dt * rate).exp());
+            if (target - *v).abs() < 0.01 {
+                *v = target;
+            } else {
+                busy = true;
+            }
+        };
+        let lit = self.hover.and_then(|h| self.rows.get(h)).map(|r| r.at);
+        if let Some(at) = lit {
+            if !self.glows.iter().any(|g| g.0 == at) {
+                self.glows.push((at, 0.0));
+            }
+        }
+        for g in &mut self.glows {
+            let target = if Some(g.0) == lit { 1.0 } else { 0.0 };
+            // Lights up quickly, fades out a little slower.
+            let rate = if target > g.1 { 30.0 } else { 14.0 };
+            ease(&mut g.1, target, rate);
+        }
+        self.glows.retain(|g| g.1 > 0.0 || Some(g.0) == lit);
+        let marks = self.marks();
+        let state = |id: usize| marks.iter().find(|m| m.0 == id).map(|m| matches!(m.1, Mark::Switch(true) | Mark::Tick(true)));
+        for k in &mut self.knobs {
+            let target = if state(k.0).unwrap_or(false) { 1.0 } else { 0.0 };
+            ease(&mut k.1, target, 16.0);
+        }
+        for t in &mut self.ticks {
+            let target = if state(t.0).unwrap_or(false) { 1.0 } else { 0.0 };
+            ease(&mut t.1, target, 18.0);
+        }
+        self.knobs.retain(|k| state(k.0).is_some_and(|on| k.1 != if on { 1.0 } else { 0.0 }));
+        self.ticks.retain(|t| state(t.0).is_some_and(|on| t.1 != if on { 1.0 } else { 0.0 }));
+        if let Some(t0) = self.unfolding {
+            let n = self.unfolded.and_then(|i| match self.entries.get(i) {
+                Some(Entry::Group { entries, .. }) => Some(entries.len()),
+                _ => None,
+            });
+            let total = UNFOLD_MS + UNFOLD_STAGGER_MS * n.unwrap_or(0) as f32;
+            if n.is_some() && (now - t0).as_secs_f32() * 1000.0 < total {
+                busy = true;
+            } else {
+                self.unfolding = None;
+            }
+        }
+        self.draw();
+        if !busy {
+            self.frames.stop();
+            self.last_frame = None;
+        }
+    }
+
+    /// How lit a row's highlight is (0..1).
+    fn glow(&self, at: (usize, Option<usize>)) -> f32 {
+        self.glows.iter().find(|g| g.0 == at).map(|g| g.1).unwrap_or(0.0)
+    }
+
+    /// A nested row coming in as its group unfolds: (how visible, how far it still has to drop).
+    fn unfold(&self, at: (usize, Option<usize>)) -> (f32, f32) {
+        let (Some(t0), Some(j)) = (self.unfolding, at.1) else { return (1.0, 0.0) };
+        let t = ((t0.elapsed().as_secs_f32() * 1000.0 - j as f32 * UNFOLD_STAGGER_MS) / UNFOLD_MS).clamp(0.0, 1.0);
+        let e = 1.0 - (1.0 - t).powi(3);
+        (e, (1.0 - e) * -8.0)
     }
 
     /// Up/down arrows move the highlight between rows that can be clicked.
@@ -581,10 +882,20 @@ impl Menu {
             i = (i + by).rem_euclid(n);
             if self.active(i as usize) {
                 self.hover = Some(i as usize);
-                self.draw();
+                self.start_anim();
                 return;
             }
         }
+    }
+}
+
+/// An item was clicked: a switch or tick is offered to the caller (who may keep the menu open),
+/// anything else ends the menu.
+fn picked_row(p: Option<(usize, bool)>) {
+    match p {
+        Some((id, true)) => TOGGLED.with(|t| t.set(Some(id))),
+        Some((id, false)) => finish(Some(id)),
+        None => {}
     }
 }
 
@@ -604,15 +915,35 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(|m| {
                     m.tracking = false;
                     m.hover = None;
+                    m.pressed = None;
+                    m.start_anim();
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                let (x, y) = xy(lp);
+                with(|m| {
+                    m.pressed = m.hit(x, y);
                     m.draw();
                 });
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let (x, y) = xy(lp);
-                if let Some(Some(id)) = with(|m| m.hit(x, y).and_then(|r| m.press(r))) {
-                    finish(Some(id));
-                }
+                let picked = with(|m| {
+                    m.pressed = None;
+                    let p = m.hit(x, y).and_then(|r| m.press(r));
+                    m.draw();
+                    p
+                });
+                picked_row(picked.flatten());
+                LRESULT(0)
+            }
+            WM_APP_FRAME => {
+                with(|m| {
+                    m.frames.arrived();
+                    m.tick();
+                });
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_HIDE => {
@@ -638,9 +969,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         with(|m| m.step(1));
                     }
                     VK_RETURN | VK_SPACE | VK_RIGHT | VK_LEFT => {
-                        if let Some(Some(id)) = with(|m| m.hover.and_then(|r| m.press(r))) {
-                            finish(Some(id));
-                        }
+                        picked_row(with(|m| m.hover.and_then(|r| m.press(r))).flatten());
                     }
                     _ => {}
                 }
@@ -681,7 +1010,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let mut r = RECT::default();
                 let _ = GetWindowRect(h, &mut r);
                 let inside = pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
-                if !inside {
+                let showing = WIN.with(|w| w.try_borrow().map(|w| w.as_ref().is_some_and(|m| m.open)).unwrap_or(true));
+                if !inside && showing {
+                    if let Ok(mut g) = LAST_OUTSIDE.lock() {
+                        *g = Some((pt.x, pt.y, std::time::Instant::now()));
+                    }
                     SetTimer(None, 0, 1, Some(dismiss_soon));
                 }
             }

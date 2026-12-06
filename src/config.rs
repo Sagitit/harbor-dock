@@ -52,6 +52,8 @@ pub struct Config {
     /// Give every app icon the same outline: "squircle", "rounded", "square", "circle",
     /// "hexagon", "teardrop", "leaf" or "original".
     pub icon_shape: String,
+    /// How icon tiles are drawn: "flat", "glass", "soft", "mono", "3d", "material" or "freeform".
+    pub icon_style: String,
     /// Tile colour behind icons when icon_shape isn't "original": "auto" (from each icon) or #RRGGBBAA.
     pub icon_background: String,
     /// Hide the Windows taskbar completely while Harbor Dock runs (it comes back when you quit).
@@ -119,6 +121,7 @@ impl Default for Config {
             auto_hide_delay_ms: 400,
             smart_hide: true,
             icon_shape: "squircle".into(),
+            icon_style: "flat".into(),
             icon_background: "auto".into(),
             hide_taskbar: false,
             window_previews: true,
@@ -351,6 +354,15 @@ SETTINGS
                        "leaf"      big round corners top-left and bottom-right
                        "original"  each app's own icon, untouched
                      (Also in the right-click menu: "Icon shape".)
+  icon_style         How the icon tiles are drawn (they follow Windows' light or dark mode):
+                       "flat"      smooth tiles in each app's colour (macOS, default)
+                       "glass"     frosted see-through glass with a sheen and a bright rim
+                       "soft"      neumorphism: soft tiles lit from the top left
+                       "mono"      every icon as a single-colour glyph
+                       "3d"        glossy, realistic 3D tiles
+                       "material"  Material You: pastel tiles in each app's colour
+                       "freeform"  each app's own shape, no tile
+                     (Also in the right-click menu: "Icon style".)
   icon_background    Tile colour behind icons: "auto" picks a colour from each icon,
                      or set one colour for all, e.g. "#2C2C2EFF" (dark), "#F2F2F7FF" (light),
                      "#000000FF" (black) or "#FFFFFF33" (see-through frost).

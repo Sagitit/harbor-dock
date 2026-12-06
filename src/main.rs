@@ -319,6 +319,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     for_each_dock(|d| d.oled_tick(idle));
                     SetTimer(hwnd, TIMER_OLED, 500, None);
                 },
+                TIMER_SYNC => sync_docks(),
                 TIMER_REBUILD => {
                     sync_docks();
                     for_each_dock(|d| d.rebuild());
@@ -423,9 +424,11 @@ fn sync_docks() {
     let Some(engine) = ENGINE.with(|e| e.borrow().clone()) else { return };
     DOCKS.with(|d| {
         let Ok(mut docks) = d.try_borrow_mut() else {
-            // Busy (menu open): try again in a moment.
+            // Busy (a menu open, which now stays open while settings change): try again in a
+            // moment. Not by posting straight back: posted messages come before the mouse, so
+            // that would shut out the clicks that close the menu.
             unsafe {
-                let _ = PostMessageW(controller(), WM_APP_SYNC_DOCKS, WPARAM(0), LPARAM(0));
+                SetTimer(controller(), TIMER_SYNC, 150, None);
             }
             return;
         };

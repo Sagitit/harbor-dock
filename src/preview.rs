@@ -257,7 +257,8 @@ impl Preview {
             let tile_w = box_w + inner * 2.0;
             let rect = [left, pad, left + tile_w, pad + tile_h];
             let cs = 28.0 * s;
-            let close = [rect[2] - 4.0 * s - cs, pad + 4.0 * s, rect[2] - 4.0 * s, pad + 4.0 * s + cs];
+            // The × sits centred in the title band (above the picture), like the title.
+            let close = [rect[2] - 4.0 * s - cs, pad + (title_h - cs) / 2.0, rect[2] - 4.0 * s, pad + (title_h + cs) / 2.0];
             let picture = [left + inner, pad + title_h, left + inner + box_w, pad + title_h + box_h];
             let snap = if unsafe { IsIconic(hwnd).as_bool() } { crate::snapshot::get(hwnd) } else { None };
             if let Some(snap) = snap {
