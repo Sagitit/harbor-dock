@@ -560,24 +560,8 @@ impl Gfx {
                 };
                 match style {
                     IconStyle::GlassColor => {
-                        // Apple's glass rim: a thin bright line just inside the edge, catching
-                        // the light at the top-left corner and again, fainter, at the bottom
-                        // right, fading out along the sides between; a faint dark outline keeps
-                        // the tile apart from the dock.
-                        let d = line * 0.8;
-                        let inner = outline(l + d, t + d, ts - d * 2.0)?;
-                        let rim = gradient(
-                            &[
-                                stop(0.0, color([1.0, 1.0, 1.0, 0.90])),
-                                stop(0.22, color([1.0, 1.0, 1.0, 0.30])),
-                                stop(0.5, color([1.0, 1.0, 1.0, 0.04])),
-                                stop(0.78, color([1.0, 1.0, 1.0, 0.25])),
-                                stop(1.0, color([1.0, 1.0, 1.0, 0.65])),
-                            ],
-                            (l, t),
-                            (l + ts, t + ts),
-                        )?;
-                        ctx.DrawGeometry(&inner, &rim, line * 1.4, None::<&ID2D1StrokeStyle>);
+                        // No bright rim on the tile (as on macOS): only a faint dark outline
+                        // that keeps it apart from the dock.
                         ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.18]))?, line, None::<&ID2D1StrokeStyle>);
                     }
                     IconStyle::Glass => {
