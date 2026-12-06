@@ -472,7 +472,9 @@ impl Dock {
             if let Some(s) = self.icon_cache.get(p) {
                 return Some(s.clone());
             }
-            let request = (px as i32).clamp(32, 256);
+            // Always the largest picture (256 px), shrunk with care when drawn: asked for an
+            // odd size, Windows often stretches up a smaller one, which looks soft magnified.
+            let request = if px > 0.0 { 256 } else { 32 };
             if let Some((pixels, w, h)) = apps::load_icon(p, request) {
                 let shape = IconShape::from_setting(&self.cfg.icon_shape);
                 let tile = match self.cfg.icon_background.trim() {

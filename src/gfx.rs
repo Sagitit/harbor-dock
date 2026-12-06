@@ -560,8 +560,23 @@ impl Gfx {
                 };
                 match style {
                     IconStyle::GlassColor => {
-                        // No bright rim on the tile (as on macOS): only a faint dark outline
-                        // that keeps it apart from the dock.
+                        // A faint glass rim just inside the edge, lit from straight above (as
+                        // Apple's icons are): along the top, fading down the sides, and a trace
+                        // along the bottom; a faint dark outline keeps the tile apart from the dock.
+                        let d = line * 0.7;
+                        let inner = outline(l + d, t + d, ts - d * 2.0)?;
+                        let rim = gradient(
+                            &[
+                                stop(0.0, color([1.0, 1.0, 1.0, 0.40])),
+                                stop(0.3, color([1.0, 1.0, 1.0, 0.10])),
+                                stop(0.6, color([1.0, 1.0, 1.0, 0.0])),
+                                stop(0.85, color([1.0, 1.0, 1.0, 0.06])),
+                                stop(1.0, color([1.0, 1.0, 1.0, 0.20])),
+                            ],
+                            (l, t),
+                            (l, t + ts),
+                        )?;
+                        ctx.DrawGeometry(&inner, &rim, line, None::<&ID2D1StrokeStyle>);
                         ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.18]))?, line, None::<&ID2D1StrokeStyle>);
                     }
                     IconStyle::Glass => {
@@ -1568,12 +1583,26 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
     let crisp = blur(mask, w, h, rc);
     let soft = blur(&blur(mask, w, h, rs), w, h, rs);
     let shadow = blur(&blur(mask, w, h, rsh), w, h, rsh);
-    // How squarely a spot faces the light (top left): about 1 on an edge facing it, -1 on one
-    // facing away, 0 on flat parts. `k` undoes the blur's spreading of the edge.
+    // Coloured glass casts a chromatic shadow: a deep tone of the glyph's own colour nearby
+    // (its colour blurred like the shadow, then divided by the shadow).
+    let tint: Vec<[f32; 3]> = if colour {
+        let ch = |k: usize| blur(&blur(&(0..n).map(|i| col[i][k] * mask[i]).collect::<Vec<_>>(), w, h, rsh), w, h, rsh);
+        let (r, g, b) = (ch(0), ch(1), ch(2));
+        (0..n).map(|i| {
+            let s = shadow[i].max(1e-4);
+            [(r[i] / s).min(1.0) * 0.35, (g[i] / s).min(1.0) * 0.35, (b[i] / s).min(1.0) * 0.35]
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    // How squarely a spot faces the light: about 1 on an edge facing it, -1 on one facing away,
+    // 0 on flat parts. `k` undoes the blur's spreading of the edge. Clear glass is lit from the
+    // top left; coloured glass from straight above, as Apple's icons are.
     let facing = |map: &[f32], x: usize, y: usize, k: f32| -> (f32, f32) {
         let gx = (map[y * w + (x + 1).min(w - 1)] - map[y * w + x.saturating_sub(1)]) * k;
         let gy = (map[(y + 1).min(h - 1) * w + x] - map[y.saturating_sub(1) * w + x]) * k;
-        ((gx + gy) * std::f32::consts::FRAC_1_SQRT_2, (gx * gx + gy * gy).sqrt().min(1.0))
+        let face = if colour { gy } else { (gx + gy) * std::f32::consts::FRAC_1_SQRT_2 };
+        (face, (gx * gx + gy * gy).sqrt().min(1.0))
     };
     let (kc, ks) = ((2 * rc + 1) as f32 / 2.0, (2 * rs + 1) as f32 / 2.0);
     let white = [1.0f32; 3];
@@ -1600,8 +1629,8 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
             let (c, a) = if colour {
                 // Coloured glass: lighter towards its top, a little see-through towards its
                 // bottom (the tile's colour shows through), a gentle bulge, and a bright rim all
-                // round, strongest where it faces the light and again on the far (bottom right)
-                // side, where light passing through the glass gathers.
+                // round, strongest on its top edges and again, fainter, on its bottom ones, where
+                // light passing through the glass gathers.
                 let g = if cut { m } else { alpha[i] };
                 let t = ((y as f32 - top) / tall.max(1.0)).clamp(0.0, 1.0);
                 let spec = (face.max(0.0) * 1.3 + (-face).max(0.0) * 0.75).min(1.0) * m;
@@ -1610,13 +1639,15 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
                 c = mix3(c, white, spec.max(edge * m * 0.3) * 0.9);
                 let mut a = g * if cut { 0.95 - 0.3 * t } else { 1.0 - 0.12 * t };
                 a += spec * 0.8 * (1.0 - a);
-                // Over its shadow, which shows only outside the glyph.
+                // Over its chromatic shadow, which shows only outside the glyph.
                 let sa = s * shade * (1.0 - g);
                 let total = a + sa * (1.0 - a);
                 if total <= 0.0 {
                     continue;
                 }
-                ([c[0] * a / total, c[1] * a / total, c[2] * a / total], total)
+                let st = if y >= drop { tint[(y - drop) * w + x] } else { [0.0; 3] };
+                let under = sa * (1.0 - a);
+                ([(c[0] * a + st[0] * under) / total, (c[1] * a + st[1] * under) / total, (c[2] * a + st[2] * under) / total], total)
             } else {
                 let mut c = mix3(col[i], white, 0.85);
                 c = mix3(c, white, (curve.max(0.0) * 0.5).min(1.0) * m);
@@ -1748,5 +1779,8 @@ mod tests {
         assert!(f[1] > c[1] + 0.1, "far edge not lit: {f:?}");
         // Lighter at the top of the logo than at its bottom.
         assert!(at(&out, 32, 14).0[1] > at(&out, 32, 49).0[1]);
+        // Its shadow, under the right arm, is a deep red, not black.
+        let (s, sa) = at(&out, 46, 39);
+        assert!(sa > 0.0 && s[0] > 0.15 && s[0] > 3.0 * s[1] + 0.05, "shadow {s:?} {sa}");
     }
 }
