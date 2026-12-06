@@ -72,6 +72,33 @@ thread_local! {
     static CHOSEN: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     /// The order you dragged the icons into (stable ids, see `stable_id`).
     static ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Icons whose apps were asked to add them again (see `ask_again`): how often, and when last.
+    /// Ticks of TIMER_FRONT.
+    static FRONT_TICKS: Cell<u32> = const { Cell::new(0) };
+    static ASKED: RefCell<HashMap<String, (u32, std::time::Instant)>> = RefCell::new(HashMap::new());
+}
+
+/// Asks an icon's app to add it again, as Windows does after Explorer restarts. For an icon the
+/// dock only knows from a change: its add went to Windows' taskbar (or came before the dock was
+/// there), so the dock lacks the message clicks are passed on with, and clicks would do nothing.
+/// A few times per icon at most, some seconds apart, for apps that don't answer.
+fn ask_again(key: &str, owner: HWND) {
+    let now = std::time::Instant::now();
+    let due = ASKED.with(|a| {
+        let mut a = a.borrow_mut();
+        let (times, last) = a.get(key).copied().map_or((0, None), |(t, l)| (t, Some(l)));
+        let due = times < 3 && last.is_none_or(|l| now.duration_since(l).as_secs() >= 10);
+        if due {
+            a.insert(key.to_string(), (times + 1, now));
+        }
+        due
+    });
+    if due {
+        unsafe {
+            let created = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let _ = PostMessageW(owner, created, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Opens the tray window. `notify`/`msg` are posted whenever the icons change.
@@ -107,7 +134,10 @@ pub fn start(notify: HWND, msg: u32) {
         };
         HOST.with(|h| h.set(hwnd.0 as isize));
         bring_to_front(hwnd);
-        SetTimer(hwnd, TIMER_FRONT, 1000, None);
+        // Often: apps look for the taskbar window by name and use the first one found, and
+        // Windows' own taskbar steps in front of ours now and then (right after the dock asks apps
+        // to add their icons, for one). Whatever an app sends meanwhile goes to Windows, not us.
+        SetTimer(hwnd, TIMER_FRONT, 100, None);
         SetTimer(hwnd, TIMER_ANNOUNCE, 300, None);
     }
 }
@@ -376,6 +406,9 @@ pub fn click(key: &str, kind: Click, at: POINT) {
     let Some((owner, uid, callback, version)) = ICONS.with(|i| i.borrow().iter().find(|t| t.key == key).map(|t| (t.owner, t.uid, t.callback, t.version))) else {
         return;
     };
+    if kind != Click::Hover {
+        trace(&format!("click {key} owner={:x} uid={uid} callback={callback:#x} version={version} at={},{} window={}", owner.0 as isize, at.x, at.y, unsafe { IsWindow(owner) }.as_bool()));
+    }
     if callback == 0 || !unsafe { IsWindow(owner) }.as_bool() {
         return;
     }
@@ -435,6 +468,27 @@ fn notify() {
     }
 }
 
+/// Asks every app to add its tray icons again ("TaskbarCreated", as Windows does after Explorer
+/// restarts), so the dock hears about them. Not Windows' own taskbar: told this, it steps in
+/// front of ours for a moment, just as the apps answer, and their answers would go to it.
+fn announce() {
+    unsafe extern "system" fn each(hwnd: HWND, msg: LPARAM) -> BOOL {
+        let mut class = [0u16; 32];
+        let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..n]);
+        if class != "Shell_TrayWnd" && class != "Shell_SecondaryTrayWnd" {
+            unsafe {
+                let _ = PostMessageW(hwnd, msg.0 as u32, WPARAM(0), LPARAM(0));
+            }
+        }
+        TRUE
+    }
+    unsafe {
+        let created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let _ = EnumWindows(Some(each), LPARAM(created as isize));
+    }
+}
+
 /// Keeps our window ahead of Windows' taskbar window, so apps find ours first.
 fn bring_to_front(hwnd: HWND) {
     unsafe {
@@ -466,7 +520,12 @@ pub fn windows_taskbar() -> Option<HWND> {
 fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let tb = windows_taskbar()?;
     let mut result = 0usize;
+    let t0 = std::time::Instant::now();
     let ok = unsafe { SendMessageTimeoutW(tb, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, Some(&mut result)) };
+    let ms = t0.elapsed().as_millis();
+    if ms > 50 {
+        trace(&format!("forward {msg:#x} took {ms} ms (ok={})", ok.0 != 0));
+    }
     (ok.0 != 0).then_some(LRESULT(result as isize))
 }
 
@@ -478,13 +537,22 @@ extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 return LRESULT(0);
             }
             let (kind, data, len) = unsafe { ((*cds).dwData, (*cds).lpData as *const u8, (*cds).cbData as usize) };
-            let added = if kind == 1 && !data.is_null() { unsafe { on_icon_message(std::slice::from_raw_parts(data, len)) } } else { false };
+            let (added, refuse) = if kind == 1 && !data.is_null() { unsafe { on_icon_message(std::slice::from_raw_parts(data, len)) } } else { (false, false) };
             if kind == 3 && !data.is_null() {
                 if let Some(r) = unsafe { icon_rect_answer(std::slice::from_raw_parts(data, len)) } {
                     return r;
                 }
             }
             let answer = forward(msg, wp, lp);
+            // Windows' taskbar steps in front of ours as it takes an icon change: step back in
+            // front before the app sends its next one (an add right after a delete, say).
+            bring_to_front(hwnd);
+            if kind == 1 {
+                trace(&format!("  -> ours={added} refuse={refuse} windows={:?}", answer.map(|a| a.0)));
+            }
+            if refuse {
+                return LRESULT(0);
+            }
             // An icon we now show counts as added even if Windows already had it.
             if added {
                 return LRESULT(1);
@@ -497,16 +565,19 @@ extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     let _ = KillTimer(hwnd, TIMER_ANNOUNCE);
                 }
                 bring_to_front(hwnd);
-
-                let created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-                unsafe {
-                    let _ = PostMessageW(HWND_BROADCAST, created, WPARAM(0), LPARAM(0));
-                }
+                announce();
                 return LRESULT(0);
             }
             if wp.0 == TIMER_FRONT {
                 bring_to_front(hwnd);
-                // Drop icons whose apps have gone.
+                // Once a second: drop icons whose apps have gone.
+                let tick = FRONT_TICKS.with(|t| {
+                    t.set(t.get().wrapping_add(1));
+                    t.get()
+                });
+                if tick % 10 != 0 {
+                    return LRESULT(0);
+                }
                 let before = ICONS.with(|i| i.borrow().len());
                 ICONS.with(|i| i.borrow_mut().retain(|t| unsafe { IsWindow(t.owner) }.as_bool()));
                 if ICONS.with(|i| i.borrow().len()) != before {
@@ -543,14 +614,14 @@ fn handle(v: u32) -> isize {
 }
 
 /// Shell_NotifyIcon's message: a signature, the command, then NOTIFYICONDATA with 32-bit handles.
-/// Returns true if an icon was added or kept.
-unsafe fn on_icon_message(b: &[u8]) -> bool {
-    let (Some(0x3475_3423), Some(cmd)) = (read_u32(b, 0), read_u32(b, 4)) else { return false };
+/// Returns whether an icon was added or kept, and whether to tell the app its change failed.
+unsafe fn on_icon_message(b: &[u8]) -> (bool, bool) {
+    let (Some(0x3475_3423), Some(cmd)) = (read_u32(b, 0), read_u32(b, 4)) else { return (false, false) };
     let nid = &b[8.min(b.len())..];
     let size = read_u32(nid, 0).unwrap_or(0) as usize;
     let nid = &nid[..size.min(nid.len())];
     let field = |at: usize| read_u32(nid, at);
-    let (Some(hwnd), Some(uid), Some(flags)) = (field(4), field(8), field(12)) else { return false };
+    let (Some(hwnd), Some(uid), Some(flags)) = (field(4), field(8), field(12)) else { return (false, false) };
     let owner = HWND(handle(hwnd) as *mut _);
     // Icons can be identified by a GUID instead of window + number.
     let guid = (flags & NIF_GUID != 0).then(|| nid.get(936..952)).flatten().filter(|g| g.iter().any(|&x| x != 0));
@@ -558,15 +629,11 @@ unsafe fn on_icon_message(b: &[u8]) -> bool {
         Some(g) => format!("guid:{}", g.iter().map(|x| format!("{x:02x}")).collect::<String>()),
         None => format!("{hwnd:x}:{uid}"),
     };
-    if let Ok(path) = std::env::var("HARBOR_TRAY_LOG") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "cmd={cmd} key={key} flags={flags:#x} state={:?} mask={:?} exe={}", field(280), field(284), crate::apps::window_exe(owner));
-        }
-    }
+    trace(&format!("cmd={cmd} key={key} flags={flags:#x} state={:?} mask={:?} exe={} owner={hwnd:x} callback={:?}", field(280), field(284), crate::apps::window_exe(owner), field(16)));
     let mut changed = false;
     let mut kept = false;
     let mut added = false;
+    let mut no_message = false;
     ICONS.with(|icons| {
         let mut icons = icons.borrow_mut();
         let pos = icons.iter().position(|t| t.key == key);
@@ -615,6 +682,7 @@ unsafe fn on_icon_message(b: &[u8]) -> bool {
                         }
                     }
                 }
+                no_message = t.callback == 0;
                 changed = true;
                 kept = true;
             }
@@ -633,14 +701,21 @@ unsafe fn on_icon_message(b: &[u8]) -> bool {
             _ => {}
         }
     });
+    // A change to an icon the dock lacks the message for: say it failed, so the app adds it
+    // afresh, message and all (Windows Security, for one, answers TaskbarCreated with a change
+    // and adds its icon only when that fails). Apps that don't are asked to add it again.
+    let refuse = no_message && cmd == NIM_MODIFY;
+    if no_message {
+        ask_again(&key, owner);
+    }
     // A new icon: is it one Windows shows next to the clock? (refresh_promotions notifies.)
     if added && refresh_promotions() {
-        return kept;
+        return (kept, refuse);
     }
     if changed {
         notify();
     }
-    kept
+    (kept, refuse)
 }
 
 /// Shell_NotifyIconGetRect: an app asks where its icon is (to place a popup next to it).
@@ -651,9 +726,12 @@ unsafe fn icon_rect_answer(b: &[u8]) -> Option<LRESULT> {
         Some(g) => format!("guid:{}", g.iter().map(|x| format!("{x:02x}")).collect::<String>()),
         None => format!("{hwnd:x}:{uid}"),
     };
-    let r = SPOTS.with(|s| s.borrow().get(&key).copied())?;
+    let found = SPOTS.with(|s| s.borrow().get(&key).copied());
+    trace(&format!("where is {key} (part {part}): {found:?}"));
+    let r = found?;
     let pack = |x: i32, y: i32| LRESULT(((x as u16 as u32) | ((y as u16 as u32) << 16)) as i32 as isize);
-    Some(if part == 1 { pack(r.left, r.top) } else { pack(r.right, r.bottom) })
+    // Asked in two parts: the corner, then the size (Windows adds the two up for the app).
+    Some(if part == 1 { pack(r.left, r.top) } else { pack(r.right - r.left, r.bottom - r.top) })
 }
 
 /// The icon's picture as premultiplied BGRA. An icon smaller than the dock shows it is reloaded
@@ -754,4 +832,14 @@ pub fn promote_own(uid: u32) -> bool {
     }
     refresh_promotions();
     true
+}
+
+/// Notes what the tray host sees, when HARBOR_TRAY_LOG names a file (for testing).
+fn trace(s: &str) {
+    if let Ok(path) = std::env::var("HARBOR_TRAY_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{s}");
+        }
+    }
 }
