@@ -366,7 +366,7 @@ impl Gfx {
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
                 // Soft 3D needs room around the tile for its shadow and highlight.
-                let inset = (px * if style == IconStyle::Soft { 0.10 } else { 0.04 }).round();
+                let inset = (px * if matches!(style, IconStyle::Soft | IconStyle::Clay) { 0.10 } else { 0.04 }).round();
                 let (l, t) = (off.x as f32 + inset, off.y as f32 + inset);
                 let ts = px - inset * 2.0;
                 let factory = ctx.GetFactory()?;
@@ -414,7 +414,7 @@ impl Gfx {
                     _ => from_icon,
                 });
                 let shade = |d: f32| color([bg[0] + d, bg[1] + d, bg[2] + d, bg[3]]);
-                let badge_colours = info.badge && user.is_none() && matches!(style, IconStyle::Flat | IconStyle::GlassColor | IconStyle::Skeuo);
+                let badge_colours = info.badge && user.is_none() && matches!(style, IconStyle::Flat | IconStyle::GlassColor | IconStyle::Clay | IconStyle::Skeuo);
                 let fill = match style {
                     // The dock's own glass (as neumorphism needs the tile made of the surface),
                     // gently convex: a little lighter to the top left, darker to the bottom right.
@@ -434,6 +434,12 @@ impl Gfx {
                         gradient(&[stop(0.0, c(info.badge_top, 0.07)), stop(1.0, c(info.badge_bottom, -0.08))], (l, t), (l, t + ts))?
                     }
                     IconStyle::GlassColor => gradient(&[stop(0.0, shade(0.10)), stop(1.0, shade(-0.10))], (l, t), (l, t + ts))?,
+                    // Soft 3D clay: the app's colour, a little lighter at the top.
+                    IconStyle::Clay if badge_colours => {
+                        let c = |v: [f32; 3], d: f32| color([v[0] + d, v[1] + d, v[2] + d, 1.0]);
+                        gradient(&[stop(0.0, c(info.badge_top, 0.06)), stop(1.0, c(info.badge_bottom, -0.05))], (l, t), (l, t + ts))?
+                    }
+                    IconStyle::Clay => gradient(&[stop(0.0, shade(0.07)), stop(1.0, shade(-0.06))], (l, t), (l, t + ts))?,
                     _ if badge_colours => {
                         // Continue the badge's own top-to-bottom colours across the whole tile.
                         let c = |v: [f32; 3]| color([v[0], v[1], v[2], 1.0]);
@@ -471,7 +477,56 @@ impl Gfx {
                     ctx.FillGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.0]))?, None::<&ID2D1Brush>);
                     ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 }
+                // A blurred copy of a shape in one colour, moved by (dx, dy): soft shadows.
+                let blurred = |shape: &ID2D1Geometry, c: [f32; 4], deviation: f32, dx: f32, dy: f32| -> Result<()> {
+                    let list = ctx.CreateCommandList()?;
+                    let target = ctx.GetTarget()?;
+                    ctx.SetTarget(&list);
+                    ctx.FillGeometry(shape, &solid(color([0.0, 0.0, 0.0, 1.0]))?, None::<&ID2D1Brush>);
+                    ctx.SetTarget(&target);
+                    list.Close()?;
+                    let fx = ctx.CreateEffect(&CLSID_D2D1Shadow)?;
+                    fx.SetInput(0, &list, true);
+                    fx.SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &deviation.to_le_bytes())?;
+                    let bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    fx.SetValue(D2D1_SHADOW_PROP_COLOR.0 as u32, D2D1_PROPERTY_TYPE_VECTOR4, &bytes)?;
+                    ctx.DrawImage(&fx.GetOutput()?, Some(&D2D_POINT_2F { x: dx, y: dy }), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    Ok(())
+                };
+                if style == IconStyle::Clay {
+                    // Soft 3D clay: the cushion's soft shadow on the dock, below it.
+                    blurred(&geom, [0.0, 0.0, 0.0, if dark { 0.55 } else { 0.30 }], ts * 0.035, 0.0, ts * 0.04)?;
+                }
                 ctx.FillGeometry(&geom, &fill, None::<&ID2D1Brush>);
+                if style == IconStyle::Clay {
+                    // Its soft, rounded edges: light gathering inside the top edge and shade inside
+                    // the bottom one (blurred shadows of everything outside the tile, kept inside it).
+                    let around = factory.CreateRectangleGeometry(&D2D_RECT_F { left: l - ts, top: t - ts, right: l + ts * 2.0, bottom: t + ts * 2.0 })?;
+                    let frame = factory.CreatePathGeometry()?;
+                    let sink = frame.Open()?;
+                    around.CombineWithGeometry(&geom, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)?;
+                    sink.Close()?;
+                    let frame: ID2D1Geometry = frame.cast()?;
+                    ctx.PushLayer(
+                        &D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: D2D_RECT_F { left: l, top: t, right: l + ts, bottom: t + ts },
+                            geometricMask: ManuallyDrop::new(Some(geom.clone())),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        },
+                        None::<&ID2D1Layer>,
+                    );
+                    let result = (|| -> Result<()> {
+                        blurred(&frame, [0.0, 0.0, 0.0, 0.42], ts * 0.06, 0.0, -ts * 0.05)?;
+                        blurred(&frame, [1.0, 1.0, 1.0, 0.50], ts * 0.05, 0.0, ts * 0.045)?;
+                        Ok(())
+                    })();
+                    ctx.PopLayer();
+                    result?;
+                }
 
                 let props = D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -496,7 +551,7 @@ impl Gfx {
                         restyled = mono_pixels(pixels, ink, info);
                         &restyled
                     }
-                    IconStyle::Glass | IconStyle::GlassColor | IconStyle::Soft | IconStyle::Skeuo => {
+                    IconStyle::Glass | IconStyle::GlassColor | IconStyle::Soft | IconStyle::Clay | IconStyle::Skeuo => {
                         restyled = restyle_pixels(pixels, w, h, info, style, [bg[0], bg[1], bg[2]], dark);
                         &restyled
                     }
@@ -614,6 +669,8 @@ impl Gfx {
                     // Lit from the top left, so the tile seems pressed out of the surface.
                     // A fine lit edge, so the tile reads even where its shadows are faint.
                     IconStyle::Soft => lit_edges(if dark { 0.14 } else { 0.85 }, if dark { 0.30 } else { 0.12 }, line)?,
+                    // The cushion's own shading is its edge.
+                    IconStyle::Clay => {}
                     // A bevelled edge.
                     IconStyle::Skeuo => {
                         lit_edges(0.45, 0.40, line * 2.0)?;
@@ -1415,6 +1472,8 @@ pub enum IconStyle {
     GlassColor,
     /// Neumorphism: a tile the colour of a soft surface, lit from the top left.
     Soft,
+    /// Soft 3D clay: a soft cushion of a tile in the app's colour, with its logo inflated.
+    Clay,
     /// Every icon as a single-colour glyph on a plain tile.
     Mono,
     /// Skeuomorphic: glossy, lit and shaded like a real object.
@@ -1427,11 +1486,12 @@ pub enum IconStyle {
 
 impl IconStyle {
     /// Every style: (style, its setting, the name shown).
-    pub const ALL: [(IconStyle, &'static str, &'static str); 8] = [
+    pub const ALL: [(IconStyle, &'static str, &'static str); 9] = [
         (IconStyle::Flat, "flat", "Flat (macOS)"),
         (IconStyle::Glass, "glass", "Liquid glass (clear)"),
         (IconStyle::GlassColor, "glass-color", "Liquid glass (colour)"),
         (IconStyle::Soft, "soft", "Soft 3D (neumorphism)"),
+        (IconStyle::Clay, "clay", "Soft 3D (clay)"),
         (IconStyle::Mono, "mono", "Monochrome glyphs"),
         (IconStyle::Skeuo, "3d", "Realistic 3D"),
         (IconStyle::Material, "material", "Material You"),
@@ -1443,6 +1503,7 @@ impl IconStyle {
             "glass" | "liquid" | "liquid glass" | "glassmorphism" | "glass-clear" | "clear glass" => IconStyle::Glass,
             "glass-color" | "glass-colour" | "glass color" | "glass colour" | "colour glass" | "color glass" => IconStyle::GlassColor,
             "soft" | "neumorphism" | "neumorphic" | "soft 3d" => IconStyle::Soft,
+            "clay" | "claymorphism" | "soft 3d clay" | "puffy" | "inflated" => IconStyle::Clay,
             "mono" | "monochrome" | "glyph" | "glyphs" => IconStyle::Mono,
             "3d" | "skeuo" | "skeuomorphic" | "realistic" => IconStyle::Skeuo,
             "material" | "material you" | "android" => IconStyle::Material,
@@ -1517,6 +1578,9 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
     let size = (bx1 - bx0).max(by1 - by0).max(8.0);
     if style == IconStyle::Soft {
         return soft_pixels(&col, &mask, w, h, size, dark);
+    }
+    if style == IconStyle::Clay {
+        return clay_pixels(&col, &alpha, &mask, w, h, size, cut, info.edge);
     }
     if matches!(style, IconStyle::Glass | IconStyle::GlassColor) {
         return glass_pixels(&col, &alpha, &mask, w, h, size, by0, by1 - by0, cut, style == IconStyle::GlassColor, dark);
@@ -1706,8 +1770,8 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
 
 /// Soft 3D (neumorphism): the glyph alone, raised out of its tile like the tile is out of the
 /// dock, lit from the top left. Neumorphism lives on contrast it doesn't have, so the glyph is
-/// clear: light in dark mode, dark in light mode, with a hint of the app's colour and its own
-/// light and dark parts kept; a crisp lit edge on its top-left sides and a shaded one on its
+/// clear: light in dark mode, dark in light mode, plain (no app colour), its own light and dark
+/// parts kept as lighter and darker tones; a crisp lit edge on its top-left sides and a shaded one on its
 /// bottom-right sides; and, outside it, a soft dark shadow to the bottom right and a soft light
 /// one to the top left. Premultiplied BGRA.
 fn soft_pixels(col: &[[f32; 3]], mask: &[f32], w: usize, h: usize, size: f32, dark: bool) -> Vec<u8> {
@@ -1717,7 +1781,7 @@ fn soft_pixels(col: &[[f32; 3]], mask: &[f32], w: usize, h: usize, size: f32, da
     let crisp = blur(mask, w, h, rc);
     let soft = blur(&blur(mask, w, h, rsh), w, h, rsh);
     let k = (2 * rc + 1) as f32 / 2.0;
-    let ink = if dark { 0.86 } else { 0.30 };
+    let ink = if dark { 0.92 } else { 0.30 };
     let (dark_a, light_a) = if dark { (0.60, 0.10) } else { (0.22, 0.85) };
     let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
     let mut out = vec![0u8; n * 4];
@@ -1737,10 +1801,9 @@ fn soft_pixels(col: &[[f32; 3]], mask: &[f32], w: usize, h: usize, size: f32, da
             let gy = (crisp[(y + 1).min(h - 1) * w + x] - crisp[y.saturating_sub(1) * w + x]) * k;
             let face = (gx + gy) * std::f32::consts::FRAC_1_SQRT_2;
             // Its own parts stay apart: lighter parts of the icon a little lighter.
-            let detail = 0.82 + 0.18 * luminance(col[i]);
-            // A hint of the app's colour: its hue only, not its lightness.
-            let (base, y0) = (ink * detail, luminance(col[i]));
-            let mut c = [base + (col[i][0] - y0) * 0.3, base + (col[i][1] - y0) * 0.3, base + (col[i][2] - y0) * 0.3];
+            let detail = 0.7 + 0.3 * luminance(col[i]);
+            // Plain, without the app's colour, as neumorphic icons are.
+            let mut c = [ink * detail; 3];
             c = mix3(c, [1.0; 3], (face.max(0.0) * 0.75).min(1.0) * m);
             c = mix3(c, [0.0; 3], ((-face).max(0.0) * if dark { 0.55 } else { 0.35 }).min(1.0) * m);
             // Glyph over its two shadows (white light over the black shadow where they meet).
@@ -1752,6 +1815,68 @@ fn soft_pixels(col: &[[f32; 3]], mask: &[f32], w: usize, h: usize, size: f32, da
             }
             let u = under_a * (1.0 - m);
             let c = [(c[0] * m + under_c * u) / a, (c[1] * m + under_c * u) / a, (c[2] * m + under_c * u) / a];
+            let a = a.clamp(0.0, 1.0);
+            let o = &mut out[i * 4..i * 4 + 4];
+            o[0] = (c[2].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[1] = (c[1].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[2] = (c[0].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[3] = (a * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+/// Soft 3D (clay): the glyph inflated like a soft cushion of clay, lit from above (a little from the
+/// left). A wide blur of the glyph is its height, so it bulges most in the middle of each stroke;
+/// faces turned to the light are lighter, those turned away shaded, in a deeper tone of its own
+/// colour (a white glyph on a coloured tile picks up a little of the tile's colour, `back`, in its
+/// shade, as light bounces off the tile). It sits on the tile over a soft shadow. A full-square
+/// icon keeps only its glyph (the tile stands in for its background). Premultiplied BGRA.
+#[allow(clippy::too_many_arguments)]
+fn clay_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize, size: f32, cut: bool, back: [f32; 3]) -> Vec<u8> {
+    let n = w * h;
+    let px = |f: f32| (size * f).round().max(1.0) as usize;
+    let (rp, rsh, drop) = (px(0.05), px(0.035), px(0.035));
+    let height = blur(&blur(mask, w, h, rp), w, h, rp);
+    let shadow = blur(&blur(mask, w, h, rsh), w, h, rsh);
+    // Undo the blur's spreading, so the steepest slope is about 1, then puff it up.
+    let k = (2 * rp + 1) as f32 / 2.0 * 1.6;
+    let (lx, ly, lz) = {
+        let (x, y, z) = (-0.3f32, -0.9f32, 1.0f32);
+        let len = (x * x + y * y + z * z).sqrt();
+        (x / len, y / len, z / len)
+    };
+    let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    let mut out = vec![0u8; n * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let m = mask[i];
+            let g = if cut { m } else { alpha[i] };
+            let s = if y >= drop { shadow[(y - drop) * w + x] } else { 0.0 };
+            let sa = s * 0.40 * (1.0 - g);
+            if g <= 0.0 && sa <= 0.0 {
+                continue;
+            }
+            let gx = (height[y * w + (x + 1).min(w - 1)] - height[y * w + x.saturating_sub(1)]) * k;
+            let gy = (height[(y + 1).min(h - 1) * w + x] - height[y.saturating_sub(1) * w + x]) * k;
+            let (nx, ny) = (-gx, -gy);
+            let len = (nx * nx + ny * ny + 1.0).sqrt();
+            // How much more (or less) this spot faces the light than a flat one.
+            let lit = (nx * lx + ny * ly + lz) / len - lz;
+            let mut c = col[i];
+            if lit > 0.0 {
+                c = mix3(c, [1.0; 3], (lit * 1.6).min(0.6) * m);
+            } else {
+                let deep = mix3([c[0] * 0.62, c[1] * 0.62, c[2] * 0.62], back, if cut { 0.30 } else { 0.0 });
+                c = mix3(c, deep, ((-lit) * 1.5).min(1.0) * m);
+            }
+            // Glyph over its shadow (black), which shows only outside it.
+            let a = g + sa * (1.0 - g);
+            if a <= 0.0 {
+                continue;
+            }
+            let c = [c[0] * g / a, c[1] * g / a, c[2] * g / a];
             let a = a.clamp(0.0, 1.0);
             let o = &mut out[i * 4..i * 4 + 4];
             o[0] = (c[2].clamp(0.0, 1.0) * a * 255.0).round() as u8;
@@ -1897,5 +2022,28 @@ mod soft_tests {
         assert!(sa > 0.05 && luminance(s) < 0.2, "shadow {s:?} {sa}");
         let (g, ga) = at(&l, 11, 25);
         assert!(ga > 0.05 && luminance(g) > 0.8, "light {g:?} {ga}");
+    }
+}
+
+#[cfg(test)]
+mod clay_tests {
+    use super::tests_support::*;
+    use super::*;
+
+    #[test]
+    fn clay_glyph_is_puffy_and_keeps_colour() {
+        assert_eq!(IconStyle::from_setting("clay"), IconStyle::Clay);
+        assert_eq!(IconStyle::from_setting("soft"), IconStyle::Soft);
+        let px = plus([200, 60, 60]);
+        let info = analyze(&px, 64, 64).unwrap();
+        let out = restyle_pixels(&px, 64, 64, &info, IconStyle::Clay, [0.0; 3], true);
+        // Keeps its colour in the middle of a stroke.
+        let (c, a) = at(&out, 32, 20);
+        assert!(c[0] > 1.8 * c[1] && a > 0.9, "middle {c:?}");
+        // Lit near its top edge, shaded near its bottom edge.
+        assert!(luminance(at(&out, 32, 13).0) > luminance(at(&out, 32, 50).0) + 0.1);
+        // A soft shadow under it.
+        let (s, sa) = at(&out, 46, 39);
+        assert!(sa > 0.05 && luminance(s) < 0.1, "shadow {s:?} {sa}");
     }
 }

@@ -52,7 +52,7 @@ pub struct Config {
     /// Give every app icon the same outline: "squircle", "rounded", "square", "circle",
     /// "hexagon", "teardrop", "leaf" or "original".
     pub icon_shape: String,
-    /// How icon tiles are drawn: "flat", "glass", "glass-color", "soft", "mono", "3d",
+    /// How icon tiles are drawn: "flat", "glass", "glass-color", "soft", "clay", "mono", "3d",
     /// "material" or "freeform".
     pub icon_style: String,
     /// Tile colour behind icons when icon_shape isn't "original": "auto" (from each icon) or #RRGGBBAA.
@@ -359,7 +359,8 @@ SETTINGS
                        "flat"      smooth tiles in each app's colour (macOS, default)
                        "glass"     liquid glass, clear: logos as white glass on see-through tiles
                        "glass-color" liquid glass, colour: each app's colours, shiny glass edges
-                       "soft"      neumorphism: soft tiles lit from the top left
+                       "soft"      neumorphism: tiles raised out of the dock, plain glyphs
+                       "clay"      soft 3D: cushion tiles in each app's colour, puffy logos
                        "mono"      every icon as a single-colour glyph
                        "3d"        glossy, realistic 3D tiles
                        "material"  Material You: pastel tiles in each app's colour
