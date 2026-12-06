@@ -153,7 +153,50 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choosing_a_tiled_style_replaces_a_legacy_original_shape() {
+        let mut cfg = Config { icon_shape: "original".into(), ..Config::default() };
+        assert_eq!(cfg.effective_icon_style(), crate::gfx::IconStyle::Freeform);
+        cfg.select_icon_style("mono");
+        assert_eq!(cfg.effective_icon_style(), crate::gfx::IconStyle::Mono);
+        assert_eq!(cfg.icon_shape, "squircle");
+    }
+
+    #[test]
+    fn freeform_preserves_the_last_tiled_shape() {
+        let mut cfg = Config { icon_shape: "circle".into(), ..Config::default() };
+        cfg.select_icon_style("freeform");
+        assert_eq!(cfg.effective_icon_style(), crate::gfx::IconStyle::Freeform);
+        cfg.select_icon_style("glass");
+        assert_eq!(cfg.effective_icon_style(), crate::gfx::IconStyle::Glass);
+        assert_eq!(cfg.icon_shape, "circle");
+    }
+}
+
 impl Config {
+    pub fn effective_icon_style(&self) -> crate::gfx::IconStyle {
+        use crate::gfx::{IconShape, IconStyle};
+        if IconShape::from_setting(&self.icon_shape) == IconShape::Original {
+            IconStyle::Freeform
+        } else {
+            IconStyle::from_setting(&self.icon_style)
+        }
+    }
+
+    pub fn select_icon_style(&mut self, style: &str) {
+        use crate::gfx::{IconShape, IconStyle};
+        if IconShape::from_setting(&self.icon_shape) == IconShape::Original
+            && IconStyle::from_setting(style) != IconStyle::Freeform
+        {
+            self.icon_shape = IconShape::Squircle.setting().into();
+        }
+        self.icon_style = style.into();
+    }
+
     /// Loads the config, creating a default one (seeded from the taskbar's pins) on first run.
     /// Returns the config and the raw text it was loaded from.
     pub fn load() -> (Config, String) {
@@ -363,7 +406,7 @@ SETTINGS
                        "clay"      soft 3D: cushion tiles in each app's colour, puffy logos
                        "mono"      every icon as a single-colour glyph
                        "3d"        glossy, realistic 3D tiles
-                       "material"  Material You: pastel tiles in each app's colour
+                       "material"  Material You: tiles and glyphs in the Windows accent colour
                        "freeform"  each app's own shape, no tile
                      (Also in the right-click menu: "Icon style".)
   icon_background    Tile colour behind icons: "auto" picks a colour from each icon,

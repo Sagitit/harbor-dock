@@ -548,7 +548,7 @@ impl Settings {
         match key {
             "icon_shape" => crate::gfx::IconShape::from_setting(&c.icon_shape).setting().into(),
             "icon_style" => {
-                let st = crate::gfx::IconStyle::from_setting(&c.icon_style);
+                let st = c.effective_icon_style();
                 crate::gfx::IconStyle::ALL.iter().find(|s| s.0 == st).map_or("flat", |s| s.1).into()
             }
             "icon_background" => preset(&TILES, if c.icon_background.trim().is_empty() { "auto" } else { &c.icon_background }),
@@ -573,7 +573,7 @@ impl Settings {
     fn set_choice(&mut self, key: &str, v: &str) {
         match key {
             "icon_shape" => self.cfg.icon_shape = v.into(),
-            "icon_style" => self.cfg.icon_style = v.into(),
+            "icon_style" => self.cfg.select_icon_style(v),
             "indicator_style" => self.cfg.indicator_style = v.into(),
             "icon_background" => {
                 let Some(t) = TILES.iter().find(|t| t.0 == v) else { return };
@@ -621,8 +621,7 @@ impl Settings {
                 if self.get_choice("background") == "custom" {
                     backgrounds.push(("custom".into(), "Custom".into()));
                 }
-                let freeform = crate::gfx::IconStyle::from_setting(&self.cfg.icon_style) == crate::gfx::IconStyle::Freeform;
-                let tiles_off = freeform || crate::gfx::IconShape::from_setting(&self.cfg.icon_shape) == crate::gfx::IconShape::Original;
+                let freeform = self.cfg.effective_icon_style() == crate::gfx::IconStyle::Freeform;
                 let mut sections = vec![
                     Section {
                         header: None,
@@ -652,7 +651,7 @@ impl Settings {
                                     Choice(crate::gfx::IconShape::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
                                 )
                             },
-                            Row { enabled: !tiles_off, ..row("icon_background", "\u{E771}", "Tile colour", "The colour behind each icon", Choice(choices(&TILES, &self.get_choice("icon_background")))) },
+                            Row { enabled: !freeform, ..row("icon_background", "\u{E771}", "Tile colour", "The colour behind each icon", Choice(choices(&TILES, &self.get_choice("icon_background")))) },
                             row(
                                 "indicator_style",
                                 "\u{E7C8}",
@@ -893,18 +892,18 @@ impl Settings {
         if x < NAV_W * s {
             return (0..PAGES.len()).find(|&i| inside(&self.nav_rect(i), x, y)).map(Hit::Nav);
         }
-        self.placed.iter().position(|p| {
-            if !p.row.enabled || matches!(p.row.kind, Kind::Note) {
-                return false;
+        self.placed.iter().enumerate().find_map(|(i, p)| {
+            let (entrance_y, opacity) = self.entrance(i + 1);
+            if opacity <= 0.0 || !p.row.enabled || matches!(p.row.kind, Kind::Note) {
+                return None;
             }
-            let mut r = shifted(&p.ctl, -self.scroll);
+            let mut r = shifted(&p.ctl, -self.scroll + entrance_y);
             if matches!(p.row.kind, Kind::Slider { .. }) {
                 r.left -= 8.0 * s;
                 r.right += 8.0 * s;
             }
-            inside(&r, x, y)
+            inside(&r, x, y).then_some(Hit::Row(i))
         })
-        .map(Hit::Row)
     }
 
     // ------------------------------------------------------------------ input
@@ -1012,7 +1011,8 @@ impl Settings {
                             self.start_anim();
                         }
                         Kind::Choice(options) => {
-                            let r = shifted(&ctl, -self.scroll);
+                            let (entrance_y, _) = self.entrance(i + 1);
+                            let r = shifted(&ctl, -self.scroll + entrance_y);
                             let mut at = POINT { x: r.left as i32, y: r.bottom as i32 + (4.0 * self.s) as i32 };
                             let mut top_left = POINT { x: r.left as i32, y: r.top as i32 };
                             unsafe {
@@ -1409,8 +1409,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_FRAME => {
                 with(|s| {
-                    s.frames.arrived();
-                    s.tick();
+                    if s.frames.arrived(hwnd, WM_APP_FRAME, wp.0) {
+                        s.tick();
+                    }
                 });
                 LRESULT(0)
             }

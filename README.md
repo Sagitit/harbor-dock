@@ -111,7 +111,7 @@ Auto-hide that only gets out of the way when a window needs the room, a dock on 
 
 Right-click the dock and choose **Settings…** (or run `HarborDock.exe --settings`). The settings window follows Windows 11's own Settings app: Mica, light and dark themes, your accent colour. It has pages for appearance, behaviour, the clock and tray, animations and displays, and every change applies instantly.
 
-Everything is also in a plain settings file, `%APPDATA%\HarborDock\config.json` (About › Settings file). The **Customization guide** in the right-click menu explains every setting in it.
+Everything is also in a plain settings file, `%APPDATA%\HarborDock\config.json` (About › Settings file). See `HOW-TO-CUSTOMIZE.txt` in the same folder for an explanation of each setting.
 
 ## Light on your PC
 

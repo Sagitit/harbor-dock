@@ -1110,8 +1110,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_FRAME => {
                 with(|c| {
-                    c.frames.arrived();
-                    c.tick();
+                    if c.frames.arrived(hwnd, WM_APP_FRAME, wp.0) {
+                        c.tick();
+                    }
                 });
                 LRESULT(0)
             }
