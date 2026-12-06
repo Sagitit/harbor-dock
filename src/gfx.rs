@@ -463,20 +463,23 @@ impl Gfx {
                     _ if seen > 0.5 => [0.08, 0.08, 0.09],
                     _ => [0.97, 0.97, 0.98],
                 };
-                let mono;
-                let source: &[u8] = if matches!(style, IconStyle::Mono | IconStyle::Material) {
-                    mono = mono_pixels(pixels, ink, info);
-                    &mono
-                } else {
-                    pixels
+                // The styles rebuild the icon art itself from its own shapes (see restyle_pixels).
+                let restyled;
+                let source: &[u8] = match style {
+                    IconStyle::Mono | IconStyle::Material => {
+                        restyled = mono_pixels(pixels, ink, info);
+                        &restyled
+                    }
+                    IconStyle::Glass | IconStyle::Soft | IconStyle::Skeuo => {
+                        restyled = restyle_pixels(pixels, w, h, info, style, [bg[0], bg[1], bg[2]], dark);
+                        &restyled
+                    }
+                    _ => pixels,
                 };
                 let bmp = ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(source.as_ptr() as *const _), w * 4, &props)?;
                 let [bx0, by0, bx1, by1] = info.bbox;
                 let (bw, bh) = (bx1 - bx0, by1 - by0);
                 let square = info.full_bleed || info.badge;
-                // Glass, soft 3D and Material show their tile around every icon: a full-square
-                // icon is shrunk into a smaller copy of the outline instead of covering it.
-                let framed = matches!(style, IconStyle::Glass | IconStyle::Soft);
                 let fill_with_icon = |g: &ID2D1Geometry, gl: f32, gt: f32, gs: f32| -> Result<()> {
                     let s = if info.full_bleed { (gs / bw).max(gs / bh) } else { (gs / bw).min(gs / bh) * 1.02 };
                     let (dx, dy) = (gl + (gs - bw * s) / 2.0 - bx0 * s, gt + (gs - bh * s) / 2.0 - by0 * s);
@@ -505,31 +508,48 @@ impl Gfx {
                         None,
                     );
                 };
-                match (style, square) {
-                    // A glyph cut out of a full-square icon only covers part of it.
-                    (IconStyle::Mono | IconStyle::Material, true) => centred(ts * 0.9),
-                    (_, true) if framed => {
-                        let gs = (ts * if style == IconStyle::Glass { 0.72 } else { 0.66 }).round();
-                        let (gl, gt) = (l + (ts - gs) / 2.0, t + (ts - gs) / 2.0);
-                        fill_with_icon(&outline(gl, gt, gs)?, gl, gt, gs)?;
-                    }
-                    (_, true) => fill_with_icon(&geom, l, t, ts)?,
-                    (_, false) => centred(ts * shape.content()),
-                }
 
                 let line = (px / 128.0).max(1.0);
+                // The tile's own light, under the icon.
                 match style {
                     IconStyle::Glass => {
-                        // Clear glass: a sheen across the top, light gathering along the bottom (as
-                        // glass bends it), a bright rim lit from the top left and a fainter inner edge.
+                        // Clear glass: a sheen across the top and light gathering along the bottom.
                         let sheen = gradient(
-                            &[stop(0.0, color([1.0, 1.0, 1.0, if dark { 0.40 } else { 0.62 }])), stop(0.45, color([1.0, 1.0, 1.0, 0.04])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))],
+                            &[stop(0.0, color([1.0, 1.0, 1.0, if dark { 0.30 } else { 0.50 }])), stop(0.45, color([1.0, 1.0, 1.0, 0.03])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))],
                             (l, t),
                             (l, t + ts),
                         )?;
                         ctx.FillGeometry(&geom, &sheen, None::<&ID2D1Brush>);
-                        let pool = gradient(&[stop(0.7, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, if dark { 0.22 } else { 0.35 }]))], (l, t), (l, t + ts))?;
+                        let pool = gradient(&[stop(0.7, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, if dark { 0.18 } else { 0.30 }]))], (l, t), (l, t + ts))?;
                         ctx.FillGeometry(&geom, &pool, None::<&ID2D1Brush>);
+                    }
+                    IconStyle::Skeuo => {
+                        let gloss = gradient(
+                            &[stop(0.0, color([1.0, 1.0, 1.0, 0.30])), stop(0.46, color([1.0, 1.0, 1.0, 0.06])), stop(0.47, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))],
+                            (l, t),
+                            (l, t + ts),
+                        )?;
+                        ctx.FillGeometry(&geom, &gloss, None::<&ID2D1Brush>);
+                    }
+                    _ => {}
+                }
+                match (style, square) {
+                    // Only the glyph of a full-square icon is kept: the tile is its background now.
+                    (IconStyle::Mono | IconStyle::Material | IconStyle::Glass | IconStyle::Soft, true) => centred(ts * 0.9),
+                    (_, true) => fill_with_icon(&geom, l, t, ts)?,
+                    (_, false) => centred(ts * shape.content()),
+                }
+                // The tile's edges.
+                let lit_edges = |hi: f32, lo: f32, width: f32| -> Result<()> {
+                    let hi = gradient(&[stop(0.0, color([1.0, 1.0, 1.0, hi])), stop(0.55, color([1.0, 1.0, 1.0, 0.0]))], (l, t), (l + ts, t + ts))?;
+                    let lo = gradient(&[stop(0.45, color([0.0, 0.0, 0.0, 0.0])), stop(1.0, color([0.0, 0.0, 0.0, lo]))], (l, t), (l + ts, t + ts))?;
+                    ctx.DrawGeometry(&geom, &hi, width, None::<&ID2D1StrokeStyle>);
+                    ctx.DrawGeometry(&geom, &lo, width, None::<&ID2D1StrokeStyle>);
+                    Ok(())
+                };
+                match style {
+                    IconStyle::Glass => {
+                        // A bright rim lit from the top left and a fainter inner edge.
                         let rim = gradient(
                             &[stop(0.0, color([1.0, 1.0, 1.0, 0.95])), stop(0.5, color([1.0, 1.0, 1.0, 0.30])), stop(1.0, color([1.0, 1.0, 1.0, 0.70]))],
                             (l, t),
@@ -539,29 +559,12 @@ impl Gfx {
                         let d = line * 2.5;
                         ctx.DrawGeometry(&outline(l + d, t + d, ts - d * 2.0)?, &solid(color([1.0, 1.0, 1.0, 0.14]))?, line, None::<&ID2D1StrokeStyle>);
                     }
-                    IconStyle::Soft => {
-                        // Light from the top left: a bright edge there and a soft shadowed edge
-                        // at the bottom right, so the tile seems pressed out of the surface.
-                        let hi = gradient(
-                            &[stop(0.0, color([1.0, 1.0, 1.0, if dark { 0.16 } else { 0.95 }])), stop(0.55, color([1.0, 1.0, 1.0, 0.0]))],
-                            (l, t),
-                            (l + ts, t + ts),
-                        )?;
-                        let lo = gradient(&[stop(0.45, color([0.0, 0.0, 0.0, 0.0])), stop(1.0, color([0.0, 0.0, 0.0, if dark { 0.55 } else { 0.22 }]))], (l, t), (l + ts, t + ts))?;
-                        ctx.DrawGeometry(&geom, &hi, line * 2.0, None::<&ID2D1StrokeStyle>);
-                        ctx.DrawGeometry(&geom, &lo, line * 2.0, None::<&ID2D1StrokeStyle>);
-                    }
+                    // Lit from the top left, so the tile seems pressed out of the surface.
+                    IconStyle::Soft => lit_edges(if dark { 0.16 } else { 0.95 }, if dark { 0.55 } else { 0.22 }, line * 2.0)?,
+                    // A bevelled edge.
                     IconStyle::Skeuo => {
-                        // A glossy top and a shaded bottom, like a rounded, lit object.
-                        let gloss = gradient(
-                            &[stop(0.0, color([1.0, 1.0, 1.0, 0.42])), stop(0.46, color([1.0, 1.0, 1.0, 0.10])), stop(0.47, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))],
-                            (l, t),
-                            (l, t + ts),
-                        )?;
-                        ctx.FillGeometry(&geom, &gloss, None::<&ID2D1Brush>);
-                        let shadow = gradient(&[stop(0.6, color([0.0, 0.0, 0.0, 0.0])), stop(1.0, color([0.0, 0.0, 0.0, 0.25]))], (l, t), (l, t + ts))?;
-                        ctx.FillGeometry(&geom, &shadow, None::<&ID2D1Brush>);
-                        ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.28]))?, line, None::<&ID2D1StrokeStyle>);
+                        lit_edges(0.45, 0.40, line * 2.0)?;
+                        ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.25]))?, line, None::<&ID2D1StrokeStyle>);
                     }
                     _ => {
                         // A faint rim so tiles stay distinct from a similar-coloured dock.
@@ -1413,6 +1416,144 @@ fn mono_pixels(px: &[u8], ink: [f32; 3], info: &IconInfo) -> Vec<u8> {
         o[1] = (ink[1] * k * 255.0).round() as u8;
         o[2] = (ink[0] * k * 255.0).round() as u8;
         o[3] = (k * 255.0).round() as u8;
+    }
+    out
+}
+
+/// Icon art rebuilt in a style from its own shapes. The glyph (a loose icon's own shape, or the
+/// part of a full-square icon that stands out from its background) becomes a height map lit
+/// from the top left:
+/// - glass: the glyph alone, as translucent glass tinted with its colour, with bright edges
+///   where light catches it and darker ones where it bends away;
+/// - soft 3D: the glyph alone, embossed out of the soft surface (`surface`);
+/// - 3D: the whole icon, its glyph raised, shaded and glossy, casting a shadow.
+/// Premultiplied BGRA, the same size as the icon.
+fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, surface: [f32; 3], dark: bool) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    let n = w * h;
+    let cut = info.full_bleed || info.badge;
+    let edge = luminance(info.edge);
+    let mut col = vec![[0.0f32; 3]; n];
+    let mut alpha = vec![0.0f32; n];
+    let mut mask = vec![0.0f32; n];
+    for i in 0..n.min(px.len() / 4) {
+        let p = &px[i * 4..i * 4 + 4];
+        let a = p[3] as f32 / 255.0;
+        if a <= 0.0 {
+            continue;
+        }
+        let c = [(p[2] as f32 / 255.0 / a).min(1.0), (p[1] as f32 / 255.0 / a).min(1.0), (p[0] as f32 / 255.0 / a).min(1.0)];
+        col[i] = c;
+        alpha[i] = a;
+        mask[i] = if cut { a * ((luminance(c) - edge).abs() * 3.5).clamp(0.0, 1.0) } else { a };
+    }
+    // Softness in proportion to the visible icon.
+    let [bx0, by0, bx1, by1] = info.bbox;
+    let size = (bx1 - bx0).max(by1 - by0).max(8.0);
+    let r = (size * 0.03).round().max(1.0) as usize;
+    let height = blur(&blur(&mask, w, h, r), w, h, r);
+    let cast = if style == IconStyle::Skeuo { blur(&blur(&mask, w, h, r * 2), w, h, r * 2) } else { Vec::new() };
+    let shift = (r as f32 * 1.6).round() as usize;
+    // Light from the top left, a little in front.
+    let (lx, ly, lz) = {
+        let (x, y, z) = (-1.0f32, -1.0f32, 1.3f32);
+        let len = (x * x + y * y + z * z).sqrt();
+        (x / len, y / len, z / len)
+    };
+    let slope = r as f32 * 2.2;
+    let white = [1.0, 1.0, 1.0];
+    let black = [0.0, 0.0, 0.0];
+    let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    let mut out = vec![0u8; n * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let at = |xx: usize, yy: usize| height[yy * w + xx];
+            let gx = at((x + 1).min(w - 1), y) - at(x.saturating_sub(1), y);
+            let gy = at(x, (y + 1).min(h - 1)) - at(x, y.saturating_sub(1));
+            let (nx, ny) = (-gx * slope, -gy * slope);
+            let len = (nx * nx + ny * ny + 1.0).sqrt();
+            // How much more (or less) this spot faces the light than a flat one.
+            let lit = (nx * lx + ny * ly + lz) / len - lz;
+            let m = mask[i];
+            let (c, a) = match style {
+                IconStyle::Glass => {
+                    if m <= 0.0 {
+                        continue;
+                    }
+                    let mut c = mix3(col[i], white, 0.5);
+                    let mut a = m * if dark { 0.42 } else { 0.55 };
+                    let hl = (lit.max(0.0) * 2.4).min(1.0) * m;
+                    c = mix3(c, white, hl);
+                    a += hl * (1.0 - a);
+                    let sh = ((-lit).max(0.0) * 1.4).min(1.0) * m * 0.55;
+                    c = mix3(c, black, sh);
+                    a += sh * (1.0 - a);
+                    (c, a)
+                }
+                IconStyle::Soft => {
+                    if m <= 0.0 {
+                        continue;
+                    }
+                    let mut c = mix3(surface, col[i], 0.35);
+                    c = mix3(c, white, (lit.max(0.0) * 1.8).min(1.0) * if dark { 0.35 } else { 0.9 });
+                    c = mix3(c, black, ((-lit).max(0.0) * 1.8).min(1.0) * if dark { 0.75 } else { 0.35 });
+                    (c, m)
+                }
+                IconStyle::Skeuo => {
+                    // The glyph's shadow, cast down and to the right.
+                    let s = if x >= shift && y >= shift { cast[(y - shift) * w + (x - shift)] } else { 0.0 };
+                    let shaded = [col[i][0] * (0.92 + lit * 0.6), col[i][1] * (0.92 + lit * 0.6), col[i][2] * (0.92 + lit * 0.6)];
+                    let glossy = mix3(shaded, white, (lit.max(0.0).powi(2) * 6.0).min(0.6));
+                    let c = mix3(col[i], glossy, m);
+                    if cut {
+                        // Raised off its own background, which it shades.
+                        (mix3(c, black, s * 0.5 * (1.0 - m)), alpha[i])
+                    } else {
+                        // Standing on the tile, over its shadow.
+                        let (a0, sa) = (alpha[i], s * 0.45 * (1.0 - alpha[i]));
+                        let a = a0 + sa;
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        ([c[0] * a0 / a, c[1] * a0 / a, c[2] * a0 / a], a)
+                    }
+                }
+                _ => (col[i], alpha[i]),
+            };
+            let a = a.clamp(0.0, 1.0);
+            let o = &mut out[i * 4..i * 4 + 4];
+            o[0] = (c[2].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[1] = (c[1].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[2] = (c[0].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[3] = (a * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+/// A box blur of radius `r` (rows, then columns).
+fn blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut tmp = vec![0.0f32; src.len()];
+    let mut out = vec![0.0f32; src.len()];
+    let k = (2 * r + 1) as f32;
+    for y in 0..h {
+        let row = &src[y * w..y * w + w];
+        let mut sum: f32 = (0..=r).map(|x| row[x.min(w - 1)]).sum::<f32>() + row[0] * r as f32;
+        for x in 0..w {
+            tmp[y * w + x] = sum / k;
+            let add = row[(x + r + 1).min(w - 1)];
+            let sub = row[x.saturating_sub(r)];
+            sum += add - sub;
+        }
+    }
+    for x in 0..w {
+        let at = |y: usize| tmp[y.min(h - 1) * w + x];
+        let mut sum: f32 = (0..=r).map(at).sum::<f32>() + at(0) * r as f32;
+        for y in 0..h {
+            out[y * w + x] = sum / k;
+            sum += at(y + r + 1) - at(y.saturating_sub(r));
+        }
     }
     out
 }
