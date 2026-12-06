@@ -366,7 +366,7 @@ impl Gfx {
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
                 // Soft 3D needs room around the tile for its shadow and highlight.
-                let inset = (px * if style == IconStyle::Soft { 0.09 } else { 0.04 }).round();
+                let inset = (px * if style == IconStyle::Soft { 0.10 } else { 0.04 }).round();
                 let (l, t) = (off.x as f32 + inset, off.y as f32 + inset);
                 let ts = px - inset * 2.0;
                 let factory = ctx.GetFactory()?;
@@ -416,6 +416,12 @@ impl Gfx {
                 let shade = |d: f32| color([bg[0] + d, bg[1] + d, bg[2] + d, bg[3]]);
                 let badge_colours = info.badge && user.is_none() && matches!(style, IconStyle::Flat | IconStyle::GlassColor | IconStyle::Skeuo);
                 let fill = match style {
+                    // The dock's own glass (as neumorphism needs the tile made of the surface),
+                    // gently convex: a little lighter to the top left, darker to the bottom right.
+                    IconStyle::Soft if user.is_none() => {
+                        let (hi, lo) = if dark { (0.07, 0.10) } else { (0.40, 0.05) };
+                        gradient(&[stop(0.0, color([1.0, 1.0, 1.0, hi])), stop(0.5, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([0.0, 0.0, 0.0, lo]))], (l, t), (l + ts, t + ts))?
+                    }
                     IconStyle::Soft => gradient(&[stop(0.0, shade(0.05)), stop(1.0, shade(-0.06))], (l, t), (l + ts, t + ts))?,
                     IconStyle::Skeuo if badge_colours => {
                         let c = |v: [f32; 3], d: f32| color([v[0] + d, v[1] + d, v[2] + d, 1.0]);
@@ -437,19 +443,33 @@ impl Gfx {
                     _ => gradient(&[stop(0.0, shade(0.05)), stop(1.0, shade(-0.05))], (l, t), (l, t + ts))?,
                 };
                 if style == IconStyle::Soft {
-                    // Neumorphism: a soft dark shadow to the bottom right and a soft light glow to
-                    // the top left, built up from wide faint strokes of the outline (a blur).
-                    let reach = inset * 0.9;
-                    let shadow = solid(color([0.0, 0.0, 0.0, if dark { 0.11 } else { 0.06 }]))?;
-                    let glow = solid(color([1.0, 1.0, 1.0, if dark { 0.035 } else { 0.16 }]))?;
-                    for (brush, dir) in [(&glow, -1.0f32), (&shadow, 1.0f32)] {
-                        let shift = reach * 0.45 * dir;
-                        ctx.SetTransform(&Matrix3x2::translation(shift, shift));
-                        for k in 1..=5 {
-                            ctx.DrawGeometry(&geom, brush, reach * k as f32 / 5.0 * 2.0, None::<&ID2D1StrokeStyle>);
-                        }
-                        ctx.SetTransform(&Matrix3x2::identity());
+                    // Neumorphism: the tile is raised out of the surface it sits on, lit from the
+                    // top left: a soft dark shadow to the bottom right and a soft light one to the
+                    // top left (real blurred shadows of the tile's shape). The tile itself is then
+                    // cleared, as it's made of the dock's own glass (see `fill`).
+                    let dist = ts * 0.05;
+                    let list = ctx.CreateCommandList()?;
+                    let target = ctx.GetTarget()?;
+                    ctx.SetTarget(&list);
+                    ctx.FillGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 1.0]))?, None::<&ID2D1Brush>);
+                    ctx.SetTarget(&target);
+                    list.Close()?;
+                    let shadows: [([f32; 4], f32); 2] = if dark {
+                        [([0.0, 0.0, 0.0, 0.62], dist), ([1.0, 1.0, 1.0, 0.09], -dist)]
+                    } else {
+                        [([0.0, 0.0, 0.0, 0.22], dist), ([1.0, 1.0, 1.0, 0.95], -dist)]
+                    };
+                    for (c, shift) in shadows {
+                        let fx = ctx.CreateEffect(&CLSID_D2D1Shadow)?;
+                        fx.SetInput(0, &list, true);
+                        fx.SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &(dist * 0.9).to_le_bytes())?;
+                        let bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        fx.SetValue(D2D1_SHADOW_PROP_COLOR.0 as u32, D2D1_PROPERTY_TYPE_VECTOR4, &bytes)?;
+                        ctx.DrawImage(&fx.GetOutput()?, Some(&D2D_POINT_2F { x: shift, y: shift }), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                     }
+                    ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    ctx.FillGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.0]))?, None::<&ID2D1Brush>);
+                    ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 }
                 ctx.FillGeometry(&geom, &fill, None::<&ID2D1Brush>);
 
@@ -592,7 +612,8 @@ impl Gfx {
                         ctx.DrawGeometry(&outline(l + d, t + d, ts - d * 2.0)?, &solid(color([1.0, 1.0, 1.0, 0.14]))?, line, None::<&ID2D1StrokeStyle>);
                     }
                     // Lit from the top left, so the tile seems pressed out of the surface.
-                    IconStyle::Soft => lit_edges(if dark { 0.16 } else { 0.95 }, if dark { 0.55 } else { 0.22 }, line * 2.0)?,
+                    // A fine lit edge, so the tile reads even where its shadows are faint.
+                    IconStyle::Soft => lit_edges(if dark { 0.14 } else { 0.85 }, if dark { 0.30 } else { 0.12 }, line)?,
                     // A bevelled edge.
                     IconStyle::Skeuo => {
                         lit_edges(0.45, 0.40, line * 2.0)?;
@@ -1461,10 +1482,10 @@ fn mono_pixels(px: &[u8], ink: [f32; 3], info: &IconInfo) -> Vec<u8> {
 /// part of a full-square icon that stands out from its background) becomes a height map lit
 /// from the top left:
 /// - the two liquid glass styles: see `glass_pixels`;
-/// - soft 3D: the glyph alone, embossed out of the soft surface (`surface`);
+/// - soft 3D: see `soft_pixels`;
 /// - 3D: the whole icon, its glyph raised, shaded and glossy, casting a shadow.
 /// Premultiplied BGRA, the same size as the icon.
-fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, surface: [f32; 3], dark: bool) -> Vec<u8> {
+fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, _surface: [f32; 3], dark: bool) -> Vec<u8> {
     let (w, h) = (w as usize, h as usize);
     let n = w * h;
     let cut = info.full_bleed || info.badge;
@@ -1494,6 +1515,9 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
     }
     // Softness in proportion to the visible icon.
     let size = (bx1 - bx0).max(by1 - by0).max(8.0);
+    if style == IconStyle::Soft {
+        return soft_pixels(&col, &mask, w, h, size, dark);
+    }
     if matches!(style, IconStyle::Glass | IconStyle::GlassColor) {
         return glass_pixels(&col, &alpha, &mask, w, h, size, by0, by1 - by0, cut, style == IconStyle::GlassColor, dark);
     }
@@ -1524,15 +1548,6 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
             let lit = (nx * lx + ny * ly + lz) / len - lz;
             let m = mask[i];
             let (c, a) = match style {
-                IconStyle::Soft => {
-                    if m <= 0.0 {
-                        continue;
-                    }
-                    let mut c = mix3(surface, col[i], 0.35);
-                    c = mix3(c, white, (lit.max(0.0) * 1.8).min(1.0) * if dark { 0.35 } else { 0.9 });
-                    c = mix3(c, black, ((-lit).max(0.0) * 1.8).min(1.0) * if dark { 0.75 } else { 0.35 });
-                    (c, m)
-                }
                 IconStyle::Skeuo => {
                     // The glyph's shadow, cast down and to the right.
                     let s = if x >= shift && y >= shift { cast[(y - shift) * w + (x - shift)] } else { 0.0 };
@@ -1676,6 +1691,65 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
     out
 }
 
+/// Soft 3D (neumorphism): the glyph alone, raised out of its tile like the tile is out of the
+/// dock, lit from the top left. Neumorphism lives on contrast it doesn't have, so the glyph is
+/// clear: light in dark mode, dark in light mode, with a hint of the app's colour and its own
+/// light and dark parts kept; a crisp lit edge on its top-left sides and a shaded one on its
+/// bottom-right sides; and, outside it, a soft dark shadow to the bottom right and a soft light
+/// one to the top left. Premultiplied BGRA.
+fn soft_pixels(col: &[[f32; 3]], mask: &[f32], w: usize, h: usize, size: f32, dark: bool) -> Vec<u8> {
+    let n = w * h;
+    let px = |f: f32| (size * f).round().max(1.0) as usize;
+    let (rc, rsh, off) = (px(0.022), px(0.035), px(0.03));
+    let crisp = blur(mask, w, h, rc);
+    let soft = blur(&blur(mask, w, h, rsh), w, h, rsh);
+    let k = (2 * rc + 1) as f32 / 2.0;
+    let ink = if dark { 0.86 } else { 0.30 };
+    let (dark_a, light_a) = if dark { (0.60, 0.10) } else { (0.22, 0.85) };
+    let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    let mut out = vec![0u8; n * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let m = mask[i];
+            // The shadow lies to the bottom right (its shape moved down-right), the light to
+            // the top left.
+            let sd = if x >= off && y >= off { soft[(y - off) * w + x - off] } else { 0.0 };
+            let sl = if x + off < w && y + off < h { soft[(y + off) * w + x + off] } else { 0.0 };
+            let (sa, la) = (sd * dark_a * (1.0 - m), sl * light_a * (1.0 - m));
+            if m <= 0.0 && sa <= 0.0 && la <= 0.0 {
+                continue;
+            }
+            let gx = (crisp[y * w + (x + 1).min(w - 1)] - crisp[y * w + x.saturating_sub(1)]) * k;
+            let gy = (crisp[(y + 1).min(h - 1) * w + x] - crisp[y.saturating_sub(1) * w + x]) * k;
+            let face = (gx + gy) * std::f32::consts::FRAC_1_SQRT_2;
+            // Its own parts stay apart: lighter parts of the icon a little lighter.
+            let detail = 0.82 + 0.18 * luminance(col[i]);
+            // A hint of the app's colour: its hue only, not its lightness.
+            let (base, y0) = (ink * detail, luminance(col[i]));
+            let mut c = [base + (col[i][0] - y0) * 0.3, base + (col[i][1] - y0) * 0.3, base + (col[i][2] - y0) * 0.3];
+            c = mix3(c, [1.0; 3], (face.max(0.0) * 0.75).min(1.0) * m);
+            c = mix3(c, [0.0; 3], ((-face).max(0.0) * if dark { 0.55 } else { 0.35 }).min(1.0) * m);
+            // Glyph over its two shadows (white light over the black shadow where they meet).
+            let under_a = sa + la * (1.0 - sa);
+            let under_c = if under_a > 0.0 { la / under_a } else { 0.0 };
+            let a = m + under_a * (1.0 - m);
+            if a <= 0.0 {
+                continue;
+            }
+            let u = under_a * (1.0 - m);
+            let c = [(c[0] * m + under_c * u) / a, (c[1] * m + under_c * u) / a, (c[2] * m + under_c * u) / a];
+            let a = a.clamp(0.0, 1.0);
+            let o = &mut out[i * 4..i * 4 + 4];
+            o[0] = (c[2].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[1] = (c[1].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[2] = (c[0].clamp(0.0, 1.0) * a * 255.0).round() as u8;
+            o[3] = (a * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
 /// A box blur of radius `r` (rows, then columns).
 fn blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let mut tmp = vec![0.0f32; src.len()];
@@ -1703,11 +1777,9 @@ fn blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
+mod tests_support {
     /// A 64×64 transparent icon with a plus sign in `c` (premultiplied BGRA).
-    fn plus(c: [u8; 3]) -> Vec<u8> {
+    pub fn plus(c: [u8; 3]) -> Vec<u8> {
         let mut px = vec![0u8; 64 * 64 * 4];
         for y in 0..64 {
             for x in 0..64 {
@@ -1722,7 +1794,7 @@ mod tests {
     }
 
     /// Unpremultiplied (rgb, alpha) at (x, y) of a 64-wide picture.
-    fn at(px: &[u8], x: usize, y: usize) -> ([f32; 3], f32) {
+    pub fn at(px: &[u8], x: usize, y: usize) -> ([f32; 3], f32) {
         let p = &px[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
         let a = p[3] as f32 / 255.0;
         if a <= 0.0 {
@@ -1730,6 +1802,12 @@ mod tests {
         }
         ([p[2] as f32 / 255.0 / a, p[1] as f32 / 255.0 / a, p[0] as f32 / 255.0 / a], a)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tests_support::*;
+    use super::*;
 
     #[test]
     fn from_setting_glass() {
@@ -1784,5 +1862,27 @@ mod tests {
         // Its shadow, under the right arm, is a deep red, not black.
         let (s, sa) = at(&out, 46, 39);
         assert!(sa > 0.0 && s[0] > 0.05 && s[0] < 0.3 && s[0] > 3.0 * s[1] + 0.03, "shadow {s:?} {sa}");
+    }
+}
+
+#[cfg(test)]
+mod soft_tests {
+    use super::tests_support::*;
+    use super::*;
+
+    #[test]
+    fn soft_glyph_reads_and_casts_both_shadows() {
+        let px = plus([0, 0, 0]);
+        let info = analyze(&px, 64, 64).unwrap();
+        let d = restyle_pixels(&px, 64, 64, &info, IconStyle::Soft, [0.2; 3], true);
+        // A light glyph in dark mode, a dark one in light mode.
+        assert!(luminance(at(&d, 32, 32).0) > 0.6);
+        let l = restyle_pixels(&px, 64, 64, &info, IconStyle::Soft, [0.9; 3], false);
+        assert!(luminance(at(&l, 32, 32).0) < 0.45);
+        // Dark shadow just below-right of the right arm; light just above-left of the left arm.
+        let (s, sa) = at(&d, 53, 39);
+        assert!(sa > 0.05 && luminance(s) < 0.2, "shadow {s:?} {sa}");
+        let (g, ga) = at(&l, 11, 25);
+        assert!(ga > 0.05 && luminance(g) > 0.8, "light {g:?} {ga}");
     }
 }
