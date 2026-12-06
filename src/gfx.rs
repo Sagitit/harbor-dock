@@ -422,6 +422,12 @@ impl Gfx {
                         gradient(&[stop(0.0, c(info.badge_top, 0.08)), stop(1.0, c(info.badge_bottom, -0.10))], (l, t), (l, t + ts))?
                     }
                     IconStyle::Skeuo => gradient(&[stop(0.0, shade(0.13)), stop(1.0, shade(-0.15))], (l, t), (l, t + ts))?,
+                    // Apple's glass icons: the colour a little lighter at the top, deeper below.
+                    IconStyle::GlassColor if badge_colours => {
+                        let c = |v: [f32; 3], d: f32| color([v[0] + d, v[1] + d, v[2] + d, 1.0]);
+                        gradient(&[stop(0.0, c(info.badge_top, 0.07)), stop(1.0, c(info.badge_bottom, -0.08))], (l, t), (l, t + ts))?
+                    }
+                    IconStyle::GlassColor => gradient(&[stop(0.0, shade(0.10)), stop(1.0, shade(-0.10))], (l, t), (l, t + ts))?,
                     _ if badge_colours => {
                         // Continue the badge's own top-to-bottom colours across the whole tile.
                         let c = |v: [f32; 3]| color([v[0], v[1], v[2], 1.0]);
@@ -523,6 +529,11 @@ impl Gfx {
                         let pool = gradient(&[stop(0.7, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, if dark { 0.18 } else { 0.30 }]))], (l, t), (l, t + ts))?;
                         ctx.FillGeometry(&geom, &pool, None::<&ID2D1Brush>);
                     }
+                    IconStyle::GlassColor => {
+                        // A soft light across the top of the coloured tile.
+                        let light = gradient(&[stop(0.0, color([1.0, 1.0, 1.0, 0.16])), stop(0.5, color([1.0, 1.0, 1.0, 0.0]))], (l, t), (l, t + ts))?;
+                        ctx.FillGeometry(&geom, &light, None::<&ID2D1Brush>);
+                    }
                     IconStyle::Skeuo => {
                         let gloss = gradient(
                             &[stop(0.0, color([1.0, 1.0, 1.0, 0.30])), stop(0.46, color([1.0, 1.0, 1.0, 0.06])), stop(0.47, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))],
@@ -549,18 +560,25 @@ impl Gfx {
                 };
                 match style {
                     IconStyle::GlassColor => {
-                        // Coloured glass: a soft light across the top (over a full-square icon
-                        // too), a crisp bright rim along the top just inside the edge, and a
-                        // faint darker one along the bottom.
-                        let light = gradient(&[stop(0.0, color([1.0, 1.0, 1.0, 0.22])), stop(0.45, color([1.0, 1.0, 1.0, 0.0]))], (l, t), (l, t + ts))?;
-                        ctx.FillGeometry(&geom, &light, None::<&ID2D1Brush>);
-                        let d = line * 0.9;
+                        // Apple's glass rim: a thin bright line just inside the edge, catching
+                        // the light at the top-left corner and again, fainter, at the bottom
+                        // right, fading out along the sides between; a faint dark outline keeps
+                        // the tile apart from the dock.
+                        let d = line * 0.8;
                         let inner = outline(l + d, t + d, ts - d * 2.0)?;
-                        let top = gradient(&[stop(0.0, color([1.0, 1.0, 1.0, 0.80])), stop(0.4, color([1.0, 1.0, 1.0, 0.0]))], (l, t), (l, t + ts))?;
-                        ctx.DrawGeometry(&inner, &top, line * 1.5, None::<&ID2D1StrokeStyle>);
-                        let bottom = gradient(&[stop(0.6, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, 0.30]))], (l, t), (l, t + ts))?;
-                        ctx.DrawGeometry(&inner, &bottom, line, None::<&ID2D1StrokeStyle>);
-                        ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.22]))?, line, None::<&ID2D1StrokeStyle>);
+                        let rim = gradient(
+                            &[
+                                stop(0.0, color([1.0, 1.0, 1.0, 0.90])),
+                                stop(0.22, color([1.0, 1.0, 1.0, 0.30])),
+                                stop(0.5, color([1.0, 1.0, 1.0, 0.04])),
+                                stop(0.78, color([1.0, 1.0, 1.0, 0.25])),
+                                stop(1.0, color([1.0, 1.0, 1.0, 0.65])),
+                            ],
+                            (l, t),
+                            (l + ts, t + ts),
+                        )?;
+                        ctx.DrawGeometry(&inner, &rim, line * 1.4, None::<&ID2D1StrokeStyle>);
+                        ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.18]))?, line, None::<&ID2D1StrokeStyle>);
                     }
                     IconStyle::Glass => {
                         // A bright rim lit from the top left and a fainter inner edge.
@@ -1477,7 +1495,7 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
     // Softness in proportion to the visible icon.
     let size = (bx1 - bx0).max(by1 - by0).max(8.0);
     if matches!(style, IconStyle::Glass | IconStyle::GlassColor) {
-        return glass_pixels(&col, &alpha, &mask, w, h, size, cut, style == IconStyle::GlassColor, dark);
+        return glass_pixels(&col, &alpha, &mask, w, h, size, by0, by1 - by0, cut, style == IconStyle::GlassColor, dark);
     }
     let r = (size * 0.03).round().max(1.0) as usize;
     let height = blur(&blur(&mask, w, h, r), w, h, r);
@@ -1553,16 +1571,16 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
 /// shadow it casts, so it floats.
 /// - clear (`colour` false): the glyph alone, as nearly white glass with a hint of its colour;
 ///   never shaded dark, it only gets clearer where it curves away;
-/// - colour: the icon keeps its colours (a full-square icon its background too, which the
-///   glyph's shadow falls on), with the same bright edge and shadow.
+/// - colour: the glyph keeps its colours as coloured glass (a full-square icon loses its
+///   background, which the tile, in that colour, stands in for), with bright rims and a shadow.
+/// `top` and `tall`: where the visible icon starts and how tall it is (pixels).
 /// Premultiplied BGRA.
 #[allow(clippy::too_many_arguments)]
-fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize, size: f32, cut: bool, colour: bool, dark: bool) -> Vec<u8> {
+fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize, size: f32, top: f32, tall: f32, cut: bool, colour: bool, dark: bool) -> Vec<u8> {
     let n = w * h;
-    let rc = (size * 0.012).round().max(1.0) as usize;
-    let rs = (size * 0.03).round().max(1.0) as usize;
-    let rsh = (size * 0.04).round().max(1.0) as usize;
-    let drop = (size * 0.03).round().max(1.0) as usize;
+    // Coloured glass needs bolder rims and shadow to read once the icon is shrunk to the dock.
+    let k = |clear: f32, coloured: f32| (size * if colour { coloured } else { clear }).round().max(1.0) as usize;
+    let (rc, rs, rsh, drop) = (k(0.012, 0.028), k(0.03, 0.06), k(0.04, 0.06), k(0.03, 0.045));
     let crisp = blur(mask, w, h, rc);
     let soft = blur(&blur(mask, w, h, rs), w, h, rs);
     let shadow = blur(&blur(mask, w, h, rsh), w, h, rsh);
@@ -1576,7 +1594,12 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
     let (kc, ks) = ((2 * rc + 1) as f32 / 2.0, (2 * rs + 1) as f32 / 2.0);
     let white = [1.0f32; 3];
     let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-    let shade = if dark { 0.40 } else { 0.30 };
+    let shade = match (colour, dark) {
+        (true, true) => 0.55,
+        (true, false) => 0.40,
+        (false, true) => 0.40,
+        (false, false) => 0.30,
+    };
     let mut out = vec![0u8; n * 4];
     for y in 0..h {
         for x in 0..w {
@@ -1591,17 +1614,25 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
             let hl = (face.max(0.0) * 1.2).min(1.0) * m;
             let rim = edge * m * 0.35;
             let (c, a) = if colour {
-                let mut c = mix3(col[i], white, hl.max(rim) * 0.8);
-                c = mix3(c, white, (curve.max(0.0) * 0.25).min(0.25) * m);
-                if cut {
-                    // Floating over its own background, which its shadow darkens.
-                    let k = 1.0 - s * shade * (1.0 - m);
-                    ([c[0] * k, c[1] * k, c[2] * k], alpha[i])
-                } else {
-                    let a0 = alpha[i];
-                    let a = a0 + s * shade * (1.0 - a0);
-                    ([c[0] * a0 / a.max(1e-6), c[1] * a0 / a.max(1e-6), c[2] * a0 / a.max(1e-6)], a)
+                // Coloured glass: lighter towards its top, a little see-through towards its
+                // bottom (the tile's colour shows through), a gentle bulge, and a bright rim all
+                // round, strongest where it faces the light and again on the far (bottom right)
+                // side, where light passing through the glass gathers.
+                let g = if cut { m } else { alpha[i] };
+                let t = ((y as f32 - top) / tall.max(1.0)).clamp(0.0, 1.0);
+                let spec = (face.max(0.0) * 1.3 + (-face).max(0.0) * 0.75).min(1.0) * m;
+                let mut c = mix3(col[i], white, 0.24 * (1.0 - t));
+                c = mix3(c, white, (curve.max(0.0) * 0.35).min(0.35) * m);
+                c = mix3(c, white, spec.max(edge * m * 0.3) * 0.9);
+                let mut a = g * if cut { 0.95 - 0.3 * t } else { 1.0 - 0.12 * t };
+                a += spec * 0.8 * (1.0 - a);
+                // Over its shadow, which shows only outside the glyph.
+                let sa = s * shade * (1.0 - g);
+                let total = a + sa * (1.0 - a);
+                if total <= 0.0 {
+                    continue;
                 }
+                ([c[0] * a / total, c[1] * a / total, c[2] * a / total], total)
             } else {
                 let mut c = mix3(col[i], white, 0.85);
                 c = mix3(c, white, (curve.max(0.0) * 0.5).min(1.0) * m);
@@ -1728,5 +1759,10 @@ mod tests {
         // The top-left edge catches the light.
         let (e, _) = at(&out, 13, 27);
         assert!(e[1] > c[1] + 0.15, "edge not lit: {e:?}");
+        // So does the far (bottom right) edge, more faintly.
+        let (f, _) = at(&out, 50, 36);
+        assert!(f[1] > c[1] + 0.1, "far edge not lit: {f:?}");
+        // Lighter at the top of the logo than at its bottom.
+        assert!(at(&out, 32, 14).0[1] > at(&out, 32, 49).0[1]);
     }
 }
