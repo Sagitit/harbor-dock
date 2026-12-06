@@ -1862,7 +1862,6 @@ impl Dock {
         const UNPIN: usize = 3;
         const CLOSE: usize = 4;
         const CUSTOMIZE: usize = 10;
-        const HELP: usize = 11;
         const STARTUP: usize = 12;
         const QUIT: usize = 13;
         const RESTART: usize = 23;
@@ -1893,7 +1892,6 @@ impl Dock {
             let displays = list_displays();
             let mut e = Vec::new();
             e.push(Entry::item(CUSTOMIZE, "Settings", Some('\u{E713}')));
-            e.push(Entry::item(HELP, "Customization guide", Some('\u{E897}')));
             e.push(Entry::Separator);
             e.push(Entry::switch(AUTOHIDE, "Auto-hide dock", d.cfg.auto_hide));
             e.push(Entry::switch(SMART, "Only when a window is in the way", d.cfg.smart_hide).enabled(d.cfg.auto_hide).indented());
@@ -2087,7 +2085,6 @@ impl Dock {
             }
             (CLOSE, Some(i)) => self.items[i].windows.iter().for_each(|w| apps::close(*w)),
             (CUSTOMIZE, _) => crate::settings::open(&self.gfx.engine()),
-            (HELP, _) => apps::launch("notepad.exe", &format!("\"{}\"", config::config_dir().join("HOW-TO-CUSTOMIZE.txt").display())),
             (k, None) if toggle(self, k) => {}
             (QUIT, _) => unsafe { PostQuitMessage(0) },
             (RESTART, _) => unsafe {

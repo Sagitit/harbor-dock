@@ -775,9 +775,8 @@ impl Settings {
                 Section {
                     header: Some("More"),
                     rows: vec![
-                        row("setup", "{E8FC}", "Run setup again", "The short guide from the first start: look, taskbar and extras", Button("Open")),
+                        row("setup", "\u{E8FC}", "Run setup again", "The short guide from the first start: look, taskbar and extras", Button("Open")),
                         row("open_file", "\u{E8E5}", "Settings file", "Every option, including your pinned apps, is in config.json", Button("Open")),
-                        row("guide", "\u{E897}", "Customization guide", "What each setting in the file does", Button("Open")),
                         row("quit", "\u{E7E8}", "Quit Harbor Dock", "The Windows taskbar comes back", Button("Quit")),
                     ],
                 },
@@ -1362,10 +1361,6 @@ fn run(hwnd: HWND, action: Action) {
             }
         }
         Action::Button("open_file") => crate::apps::launch("notepad.exe", &format!("\"{}\"", crate::config::config_path().display())),
-        Action::Button("guide") => {
-            crate::config::write_help_file();
-            crate::apps::launch("notepad.exe", &format!("\"{}\"", crate::config::config_dir().join("HOW-TO-CUSTOMIZE.txt").display()));
-        }
         Action::Button("setup") => crate::open_setup(),
         Action::Button("quit") => unsafe { PostQuitMessage(0) },
         Action::Button(_) => {}

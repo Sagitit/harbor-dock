@@ -356,7 +356,8 @@ impl Gfx {
     /// trimmed to the tile; others sit centred on it.
     fn tiled_icon(&self, pixels: &[u8], w: u32, h: u32, px: f32, shape: IconShape, tile: Option<(u8, u8, u8, u8)>, style: IconStyle, info: &IconInfo) -> Result<CompositionDrawingSurface> {
         let surface = self.new_surface(px, px)?;
-        let (dark, _) = crate::settings::theme();
+        let (dark, accent) = crate::settings::theme();
+        let accent = [accent.r, accent.g, accent.b];
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
@@ -364,7 +365,8 @@ impl Gfx {
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
-                let inset = (px * 0.04).round();
+                // Soft 3D needs room around the tile for its shadow and highlight.
+                let inset = (px * if style == IconStyle::Soft { 0.09 } else { 0.04 }).round();
                 let (l, t) = (off.x as f32 + inset, off.y as f32 + inset);
                 let ts = px - inset * 2.0;
                 let factory = ctx.GetFactory()?;
@@ -403,11 +405,12 @@ impl Gfx {
                     mix(info.avg, [0.97, 0.97, 0.98], 0.82)
                 };
                 let bg = user.unwrap_or(match style {
-                    IconStyle::Glass => if dark { [1.0, 1.0, 1.0, 0.16] } else { [1.0, 1.0, 1.0, 0.55] },
-                    IconStyle::Soft => if dark { [0.17, 0.18, 0.20, 1.0] } else { [0.89, 0.90, 0.93, 1.0] },
+                    IconStyle::Glass => if dark { [1.0, 1.0, 1.0, 0.10] } else { [1.0, 1.0, 1.0, 0.30] },
+                    IconStyle::Soft => if dark { [0.20, 0.21, 0.24, 1.0] } else { [0.90, 0.91, 0.94, 1.0] },
                     IconStyle::Mono => if dark { [0.11, 0.11, 0.12, 1.0] } else { [0.96, 0.96, 0.97, 1.0] },
-                    // Material You: a pastel (or deep, in dark mode) tone of the app's colour.
-                    IconStyle::Material => if dark { mix(info.avg, [0.10, 0.10, 0.12], 0.70) } else { mix(info.avg, [1.0, 1.0, 1.0], 0.76) },
+                    // Material You (Android's themed icons): a tone of the Windows accent colour,
+                    // pastel in light mode and deep in dark mode.
+                    IconStyle::Material => if dark { mix(accent, [0.06, 0.06, 0.08], 0.62) } else { mix(accent, [1.0, 1.0, 1.0], 0.72) },
                     _ => from_icon,
                 });
                 let shade = |d: f32| color([bg[0] + d, bg[1] + d, bg[2] + d, bg[3]]);
@@ -427,6 +430,21 @@ impl Gfx {
                     IconStyle::Glass | IconStyle::Mono | IconStyle::Material => gradient(&[stop(0.0, shade(0.02)), stop(1.0, shade(-0.02))], (l, t), (l, t + ts))?,
                     _ => gradient(&[stop(0.0, shade(0.05)), stop(1.0, shade(-0.05))], (l, t), (l, t + ts))?,
                 };
+                if style == IconStyle::Soft {
+                    // Neumorphism: a soft dark shadow to the bottom right and a soft light glow to
+                    // the top left, built up from wide faint strokes of the outline (a blur).
+                    let reach = inset * 0.9;
+                    let shadow = solid(color([0.0, 0.0, 0.0, if dark { 0.11 } else { 0.06 }]))?;
+                    let glow = solid(color([1.0, 1.0, 1.0, if dark { 0.035 } else { 0.16 }]))?;
+                    for (brush, dir) in [(&glow, -1.0f32), (&shadow, 1.0f32)] {
+                        let shift = reach * 0.45 * dir;
+                        ctx.SetTransform(&Matrix3x2::translation(shift, shift));
+                        for k in 1..=5 {
+                            ctx.DrawGeometry(&geom, brush, reach * k as f32 / 5.0 * 2.0, None::<&ID2D1StrokeStyle>);
+                        }
+                        ctx.SetTransform(&Matrix3x2::identity());
+                    }
+                }
                 ctx.FillGeometry(&geom, &fill, None::<&ID2D1Brush>);
 
                 let props = D2D1_BITMAP_PROPERTIES1 {
@@ -439,9 +457,14 @@ impl Gfx {
                 // Monochrome: the icon becomes a single-colour glyph, in the ink that reads on the
                 // tile (a see-through tile reads like what's behind it: the dock's glass).
                 let seen = luminance([bg[0], bg[1], bg[2]]) * bg[3] + if dark { 0.0 } else { 1.0 - bg[3] };
-                let ink = if seen > 0.5 { [0.08, 0.08, 0.09] } else { [0.97, 0.97, 0.98] };
+                let ink = match style {
+                    // Material You's glyphs: the accent colour, deep on pastel or light on deep.
+                    IconStyle::Material => if dark { let m = mix(accent, [1.0, 1.0, 1.0], 0.55); [m[0], m[1], m[2]] } else { let m = mix(accent, [0.0, 0.0, 0.0], 0.55); [m[0], m[1], m[2]] },
+                    _ if seen > 0.5 => [0.08, 0.08, 0.09],
+                    _ => [0.97, 0.97, 0.98],
+                };
                 let mono;
-                let source: &[u8] = if style == IconStyle::Mono {
+                let source: &[u8] = if matches!(style, IconStyle::Mono | IconStyle::Material) {
                     mono = mono_pixels(pixels, ink, info);
                     &mono
                 } else {
@@ -453,7 +476,7 @@ impl Gfx {
                 let square = info.full_bleed || info.badge;
                 // Glass, soft 3D and Material show their tile around every icon: a full-square
                 // icon is shrunk into a smaller copy of the outline instead of covering it.
-                let framed = matches!(style, IconStyle::Glass | IconStyle::Soft | IconStyle::Material);
+                let framed = matches!(style, IconStyle::Glass | IconStyle::Soft);
                 let fill_with_icon = |g: &ID2D1Geometry, gl: f32, gt: f32, gs: f32| -> Result<()> {
                     let s = if info.full_bleed { (gs / bw).max(gs / bh) } else { (gs / bw).min(gs / bh) * 1.02 };
                     let (dx, dy) = (gl + (gs - bw * s) / 2.0 - bx0 * s, gt + (gs - bh * s) / 2.0 - by0 * s);
@@ -484,9 +507,9 @@ impl Gfx {
                 };
                 match (style, square) {
                     // A glyph cut out of a full-square icon only covers part of it.
-                    (IconStyle::Mono, true) => centred(ts * 0.9),
+                    (IconStyle::Mono | IconStyle::Material, true) => centred(ts * 0.9),
                     (_, true) if framed => {
-                        let gs = (ts * 0.66).round();
+                        let gs = (ts * if style == IconStyle::Glass { 0.72 } else { 0.66 }).round();
                         let (gl, gt) = (l + (ts - gs) / 2.0, t + (ts - gs) / 2.0);
                         fill_with_icon(&outline(gl, gt, gs)?, gl, gt, gs)?;
                     }
@@ -497,19 +520,24 @@ impl Gfx {
                 let line = (px / 128.0).max(1.0);
                 match style {
                     IconStyle::Glass => {
-                        // A sheen over the top half and a bright rim, like a pane of glass.
+                        // Clear glass: a sheen across the top, light gathering along the bottom (as
+                        // glass bends it), a bright rim lit from the top left and a fainter inner edge.
                         let sheen = gradient(
-                            &[stop(0.0, color([1.0, 1.0, 1.0, if dark { 0.30 } else { 0.55 }])), stop(0.5, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))],
+                            &[stop(0.0, color([1.0, 1.0, 1.0, if dark { 0.40 } else { 0.62 }])), stop(0.45, color([1.0, 1.0, 1.0, 0.04])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))],
                             (l, t),
                             (l, t + ts),
                         )?;
                         ctx.FillGeometry(&geom, &sheen, None::<&ID2D1Brush>);
+                        let pool = gradient(&[stop(0.7, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, if dark { 0.22 } else { 0.35 }]))], (l, t), (l, t + ts))?;
+                        ctx.FillGeometry(&geom, &pool, None::<&ID2D1Brush>);
                         let rim = gradient(
-                            &[stop(0.0, color([1.0, 1.0, 1.0, 0.75])), stop(0.5, color([1.0, 1.0, 1.0, 0.25])), stop(1.0, color([1.0, 1.0, 1.0, 0.45]))],
+                            &[stop(0.0, color([1.0, 1.0, 1.0, 0.95])), stop(0.5, color([1.0, 1.0, 1.0, 0.30])), stop(1.0, color([1.0, 1.0, 1.0, 0.70]))],
                             (l, t),
                             (l + ts, t + ts),
                         )?;
-                        ctx.DrawGeometry(&geom, &rim, line * 1.3, None::<&ID2D1StrokeStyle>);
+                        ctx.DrawGeometry(&geom, &rim, line * 1.8, None::<&ID2D1StrokeStyle>);
+                        let d = line * 2.5;
+                        ctx.DrawGeometry(&outline(l + d, t + d, ts - d * 2.0)?, &solid(color([1.0, 1.0, 1.0, 0.14]))?, line, None::<&ID2D1StrokeStyle>);
                     }
                     IconStyle::Soft => {
                         // Light from the top left: a bright edge there and a soft shadowed edge
