@@ -1622,6 +1622,10 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
         (face, (gx * gx + gy * gy).sqrt().min(1.0))
     };
     let (kc, ks) = ((2 * rc + 1) as f32 / 2.0, (2 * rs + 1) as f32 / 2.0);
+    // The wide glow's map (coloured glass only): about 4 dock pixels across.
+    let rw = k(0.06, 0.06);
+    let wide = if colour { blur(&blur(mask, w, h, rw), w, h, rw) } else { Vec::new() };
+    let kw = (2 * rw + 1) as f32 / 2.0;
     let white = [1.0f32; 3];
     let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
     let shade = match (colour, dark) {
@@ -1648,11 +1652,20 @@ fn glass_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
                 // bottom (the tile's colour shows through), a gentle bulge, and a bright rim all
                 // round, strongest on its top edges and again, fainter, on its bottom ones, where
                 // light passing through the glass gathers.
+                // As Apple's Icon Composer draws it: besides the thin rims, a wide soft glow just
+                // inside the top edges (fainter inside the bottom ones) and slightly darker sides.
                 let g = if cut { m } else { alpha[i] };
                 let t = ((y as f32 - top) / tall.max(1.0)).clamp(0.0, 1.0);
                 let spec = (face.max(0.0) * 1.3 + (-face).max(0.0) * 0.75).min(1.0) * m;
+                let gyw = (wide[(y + 1).min(h - 1) * w + x] - wide[y.saturating_sub(1) * w + x]) * kw;
+                let glow = (gyw.max(0.0) + (-gyw).max(0.0) * 0.5).min(1.0) * m * 0.4;
+                let gxc = (crisp[y * w + (x + 1).min(w - 1)] - crisp[y * w + x.saturating_sub(1)]) * kc;
+                let gyc = (crisp[(y + 1).min(h - 1) * w + x] - crisp[y.saturating_sub(1) * w + x]) * kc;
+                let side = (gxc.abs() - gyc.abs()).max(0.0).min(1.0) * m;
                 let mut c = mix3(col[i], white, 0.24 * (1.0 - t));
                 c = mix3(c, white, (curve.max(0.0) * 0.35).min(0.35) * m);
+                c = mix3(c, white, glow);
+                c = [c[0] * (1.0 - 0.22 * side), c[1] * (1.0 - 0.22 * side), c[2] * (1.0 - 0.22 * side)];
                 c = mix3(c, white, spec.max(edge * m * 0.3) * 0.9);
                 let mut a = g * if cut { 0.95 - 0.3 * t } else { 1.0 - 0.12 * t };
                 a += spec * 0.8 * (1.0 - a);
