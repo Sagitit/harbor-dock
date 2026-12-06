@@ -274,6 +274,12 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             unsafe {
                 let _ = KillTimer(hwnd, id);
             }
+            if matches!(id, TIMER_CONFIG | TIMER_REBUILD) && DOCKS.with(|d| d.try_borrow_mut().is_err()) {
+                // The context menu pumps messages while borrowing the docks. Keep this
+                // notification pending until the menu releases them.
+                unsafe { SetTimer(hwnd, id, 150, None) };
+                return LRESULT(0);
+            }
             match id {
                 TIMER_REFRESH => for_each_dock(|d| d.refresh()),
                 TIMER_CONFIG => {
@@ -283,7 +289,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     } else {
                         tray::stop();
                     }
-                    for_each_dock(|d| d.reload_config());
+                    for_each_dock(Dock::reload_config);
                     sync_docks();
                     taskbar::apply(cfg.hide_taskbar);
                     settings::config_changed();
@@ -384,7 +390,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             sync_docks();
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => unsafe {
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => unsafe {
             SetTimer(hwnd, TIMER_REBUILD, 400, None);
             DefWindowProcW(hwnd, msg, wp, lp)
         },

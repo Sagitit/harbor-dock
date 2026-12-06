@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -137,6 +137,15 @@ struct Row {
     h: f32,
 }
 
+fn scroll_to_row(offset: f32, row: &Row, viewport: f32, content: f32) -> f32 {
+    let max_scroll = (content - viewport).max(0.0);
+    if row.top < offset + PAD {
+        (row.top - PAD).max(0.0)
+    } else {
+        offset.max(row.top + row.h + PAD - viewport).min(max_scroll)
+    }
+}
+
 struct Menu {
     hwnd: HWND,
     gfx: Gfx,
@@ -160,6 +169,8 @@ struct Menu {
     s: f32,
     w: f32,
     h: f32,
+    content_h: f32,
+    scroll: f32,
     open: bool,
     /// Animations: hover highlights fading (row, how lit), switch knobs sliding (item id,
     /// 0 = off .. 1 = on), ticks fading in or out (item id, how visible), and when the group
@@ -215,7 +226,14 @@ pub fn drop_down(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, left: i3
 /// The menu was just closed by a press inside `r` (screen pixels): the press that closed it
 /// shouldn't open it again (clicking a dropdown's box while its menu shows closes it).
 pub fn just_closed_by_press_in(r: RECT) -> bool {
-    LAST_OUTSIDE.lock().ok().and_then(|g| *g).is_some_and(|(x, y, at)| at.elapsed().as_millis() < 500 && x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    let Ok(mut last) = LAST_OUTSIDE.lock() else { return false };
+    let matched = last.is_some_and(|(x, y, at)| {
+        at.elapsed().as_millis() < 500 && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    });
+    if matched {
+        last.take();
+    }
+    matched
 }
 
 /// Shows the menu at `place` and waits until something is picked or it's dismissed. Meanwhile
@@ -242,6 +260,7 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.unfolded = None;
         m.hover = None;
         m.pressed = None;
+        m.scroll = 0.0;
         m.place = place;
         m.glows.clear();
         m.knobs.clear();
@@ -398,6 +417,8 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             s: 1.0,
             w: 0.0,
             h: 0.0,
+            content_h: 0.0,
+            scroll: 0.0,
             open: false,
             glows: Vec::new(),
             knobs: Vec::new(),
@@ -479,12 +500,9 @@ impl Menu {
             Place::Below { min_w, .. } => min_w.max(120.0),
         };
         let w = (INSET * 2.0 + self.lead() + widest + TRAIL_W).max(min_w).min(MAX_W.max(min_w));
-        let h = y + PAD;
-        self.w = w;
-        self.h = h;
+        self.content_h = y + PAD;
         unsafe {
             let s = self.s;
-            let (pw, ph) = ((w * s).round() as i32, (h * s).round() as i32);
             let anchor = match self.place {
                 Place::Above { centre_x, bottom } => POINT { x: centre_x, y: bottom },
                 Place::Below { left, top, .. } => POINT { x: left, y: top },
@@ -492,16 +510,24 @@ impl Menu {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mut mi);
             let margin = (8.0 * s) as i32;
-            let (x, y) = match self.place {
-                Place::Above { centre_x, bottom } => {
-                    let screen = mi.rcMonitor;
-                    ((centre_x - pw / 2).clamp(screen.left + margin, screen.right - pw - margin), (bottom - ph).max(screen.top + margin))
-                }
-                Place::Below { left, top, .. } => {
-                    let screen = mi.rcWork;
-                    (left.clamp(screen.left + margin, (screen.right - pw - margin).max(screen.left + margin)), top.min(screen.bottom - margin - ph).max(screen.top + margin))
-                }
+            let screen = if matches!(self.place, Place::Above { .. }) { mi.rcMonitor } else { mi.rcWork };
+            let top_edge = screen.top + margin;
+            let bottom_edge = (screen.bottom - margin).max(top_edge + 1);
+            let right_edge = (screen.right - margin).max(screen.left + margin + 1);
+            let pw = ((w * s).round() as i32).clamp(1, right_edge - screen.left - margin);
+            let bottom = match self.place {
+                Place::Above { bottom, .. } => bottom.clamp(top_edge + 1, bottom_edge),
+                Place::Below { .. } => bottom_edge,
             };
+            let ph = ((self.content_h * s).round() as i32).clamp(1, bottom - top_edge);
+            let (x, y) = match self.place {
+                Place::Above { centre_x, .. } => (centre_x - pw / 2, bottom - ph),
+                Place::Below { left, top, .. } => (left, top.clamp(top_edge, bottom_edge - ph)),
+            };
+            let x = x.clamp(screen.left + margin, right_edge - pw);
+            self.w = pw as f32 / s;
+            self.h = ph as f32 / s;
+            self.scroll = self.scroll.clamp(0.0, (self.content_h - self.h).max(0.0));
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE);
             let _ = self.surface.Resize(SizeInt32 { Width: pw, Height: ph });
             let (wf, hf, r) = (pw as f32, ph as f32, RADIUS * s);
@@ -544,10 +570,22 @@ impl Menu {
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
         let (x, y) = (x / self.s, y / self.s);
-        if x < INSET || x >= self.w - INSET {
+        if x < INSET || x >= self.w - INSET || !(0.0..self.h).contains(&y) {
             return None;
         }
+        let y = y + self.scroll;
         self.rows.iter().position(|r| y >= r.top && y < r.top + r.h).filter(|&i| self.active(i))
+    }
+
+    fn scroll_wheel(&mut self, delta: i16, x: f32, y: f32) {
+        let max_scroll = (self.content_h - self.h).max(0.0);
+        let scroll = (self.scroll - delta as f32 / 120.0 * ROW_H * 3.0).clamp(0.0, max_scroll);
+        if scroll != self.scroll {
+            self.scroll = scroll;
+            self.pressed = None;
+            self.on_move(x, y);
+            self.draw();
+        }
     }
 
     fn draw(&self) {
@@ -565,6 +603,8 @@ impl Menu {
             ctx.SetDpi(96.0, 96.0);
             ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32));
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let viewport = D2D_RECT_F { left: 0.0, top: 0.0, right: self.w * s, bottom: self.h * s };
+            ctx.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED);
             let result = (|| -> Result<()> {
                 // How visible the row being drawn is (rows fade in as their group unfolds).
                 let fade = Cell::new(1.0f32);
@@ -588,11 +628,12 @@ impl Menu {
                 for (i, row) in self.rows.iter().enumerate() {
                     let Some(e) = self.entry(row.at) else { continue };
                     let (shown, dy) = self.unfold(row.at);
-                    if shown <= 0.0 {
+                    let offset = dy - self.scroll;
+                    if shown <= 0.0 || row.top + offset + row.h <= 0.0 || row.top + offset >= self.h {
                         continue;
                     }
                     fade.set(shown);
-                    ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32 + dy * s));
+                    ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32 + offset * s));
                     let rect = |l: f32, r: f32| D2D_RECT_F { left: l * s, top: row.top * s, right: r * s, bottom: (row.top + row.h) * s };
                     let nested = row.at.1.is_some();
                     let lit = self.glow(row.at);
@@ -693,13 +734,14 @@ impl Menu {
                             let turn = 1.0 - (1.0 - turn).powi(3);
                             let r = rect(w - INSET - 40.0, w - INSET - 8.0);
                             let centre = D2D_POINT_2F { x: (r.left + r.right) / 2.0, y: (r.top + r.bottom) / 2.0 };
-                            ctx.SetTransform(&(Matrix3x2::rotation(180.0 * turn, centre.x, centre.y) * Matrix3x2::translation(off.x as f32, off.y as f32 + dy * s)));
+                            ctx.SetTransform(&(Matrix3x2::rotation(180.0 * turn, centre.x, centre.y) * Matrix3x2::translation(off.x as f32, off.y as f32 + offset * s)));
                             text("\u{E70D}", r, 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.7)?.cast()?, icons)?;
                         }
                     }
                 }
                 Ok(())
             })();
+            ctx.PopAxisAlignedClip();
             interop.EndDraw()?;
             result
         }
@@ -735,6 +777,9 @@ impl Menu {
                 self.unfolding = if opening { Some(std::time::Instant::now()) } else { None };
                 self.layout();
                 self.hover = self.rows.iter().position(|r| r.at == at);
+                if let Some(i) = self.hover {
+                    self.scroll = scroll_to_row(self.scroll, &self.rows[i], self.h, self.content_h);
+                }
                 self.draw();
                 self.start_anim();
                 None
@@ -882,6 +927,7 @@ impl Menu {
             i = (i + by).rem_euclid(n);
             if self.active(i as usize) {
                 self.hover = Some(i as usize);
+                self.scroll = scroll_to_row(self.scroll, &self.rows[i as usize], self.h, self.content_h);
                 self.start_anim();
                 return;
             }
@@ -909,6 +955,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MOUSEMOVE => {
                 let (x, y) = xy(lp);
                 with(|m| m.on_move(x, y));
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let (x, y) = xy(lp);
+                let mut pt = POINT { x: x as i32, y: y as i32 };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
+                with(|m| m.scroll_wheel(delta, pt.x as f32, pt.y as f32));
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
@@ -941,8 +995,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_FRAME => {
                 with(|m| {
-                    m.frames.arrived();
-                    m.tick();
+                    if m.frames.arrived(hwnd, WM_APP_FRAME, wp.0) {
+                        m.tick();
+                    }
                 });
                 LRESULT(0)
             }
@@ -1028,4 +1083,29 @@ unsafe extern "system" fn dismiss_soon(_: HWND, _: u32, id: usize, _: u32) {
         let _ = KillTimer(None, id);
     }
     finish(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dismissal_press_is_consumed_only_once() {
+        let r = RECT { left: 0, top: 0, right: 100, bottom: 100 };
+        *LAST_OUTSIDE.lock().unwrap() = Some((50, 50, std::time::Instant::now()));
+        assert!(just_closed_by_press_in(r));
+        assert!(!just_closed_by_press_in(r));
+    }
+
+    #[test]
+    fn viewport_scrolls_to_reveal_a_row_below_the_fold() {
+        let last = Row { at: (0, None), top: 533.0, h: ROW_H };
+        let viewport = 510.0;
+        let content = 751.0;
+        let offset = scroll_to_row(0.0, &last, viewport, content);
+        assert!(last.top + last.h <= offset + viewport - PAD);
+        assert_eq!(scroll_to_row(offset, &last, viewport, content), offset);
+        let first = Row { at: (0, None), top: PAD, h: ROW_H };
+        assert_eq!(scroll_to_row(offset, &first, viewport, content), 0.0);
+    }
 }

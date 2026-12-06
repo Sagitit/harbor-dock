@@ -365,7 +365,13 @@ impl Dock {
         self.hovering = false;
         let icon_px = (m.base * m.mag).ceil();
         // Icons are drawn again when their look changes (the styles follow light or dark mode too).
-        let icon_style = format!("{}|{}|{}|{}", self.cfg.icon_shape.trim().to_lowercase(), self.cfg.icon_background.trim().to_lowercase(), self.cfg.icon_style.trim().to_lowercase(), crate::settings::theme().0);
+        let (dark, accent) = crate::settings::theme();
+        let accent_key = if self.cfg.effective_icon_style() == IconStyle::Material {
+            [accent.r.to_bits(), accent.g.to_bits(), accent.b.to_bits()]
+        } else {
+            [0; 3]
+        };
+        let icon_style = format!("{}|{}|{}|{dark}|{accent_key:?}", self.cfg.icon_shape.trim().to_lowercase(), self.cfg.icon_background.trim().to_lowercase(), self.cfg.icon_style.trim().to_lowercase());
         if (icon_px - self.icon_cache_px).abs() > 0.5 || icon_style != self.icon_cache_style {
             self.icon_cache.clear();
             self.icon_cache_px = icon_px;
@@ -479,7 +485,7 @@ impl Dock {
                     "" | "auto" => None,
                     c => Some(parse_color(c, (44, 44, 46, 255))),
                 };
-                let style = IconStyle::from_setting(&self.cfg.icon_style);
+                let style = self.cfg.effective_icon_style();
                 if let Ok(s) = self.gfx.icon_surface(&pixels, w, h, px, shape, tile, style) {
                     self.icon_cache.insert(p.clone(), s.clone());
                     return Some(s);
@@ -1901,7 +1907,7 @@ impl Dock {
             e.push(Entry::switch(STATUS, "Clock and tray", d.cfg.status_area));
             e.push(Entry::switch(STARTUP, "Start with Windows", startup_enabled()));
             e.push(Entry::Separator);
-            let style = IconStyle::from_setting(&d.cfg.icon_style);
+            let style = d.cfg.effective_icon_style();
             e.push(Entry::group(
                 "Icon style",
                 Some('\u{E7F7}'),
@@ -1911,7 +1917,7 @@ impl Dock {
             e.push(Entry::group(
                 "Icon shape",
                 Some('\u{E790}'),
-                IconShape::ALL.iter().enumerate().map(|(i, s)| Entry::tick(SHAPE0 + i, s.2, current == s.0)).collect(),
+                IconShape::ALL.iter().enumerate().map(|(i, s)| Entry::tick(SHAPE0 + i, s.2, current == s.0).enabled(style != IconStyle::Freeform)).collect(),
             ));
             let mark = if d.indicator_hidden() { "none" } else if d.indicator_line() { "line" } else { "dot" };
             e.push(Entry::group(
@@ -1945,6 +1951,7 @@ impl Dock {
         /// Applies one of the dock menu's switches or choices that can change while the menu
         /// stays open. False if `k` isn't one (the display choices move the dock, so they close it).
         fn toggle(d: &mut Dock, k: usize) -> bool {
+            d.reload_config();
             match k {
                 STARTUP => set_startup(!startup_enabled()),
                 AUTOHIDE => {
@@ -1985,7 +1992,7 @@ impl Dock {
                 ONLY_HERE => {
                     d.cfg.only_this_display_apps = !d.cfg.only_this_display_apps;
                     d.cfg_text = d.cfg.save();
-                    // The config watcher tells every dock to reload and re-filter its apps.
+                    d.refresh();
                 }
                 k if (SHAPE0..SHAPE_END).contains(&k) => {
                     d.cfg.icon_shape = IconShape::ALL[k - SHAPE0].1.into();
@@ -1993,7 +2000,7 @@ impl Dock {
                     d.rebuild();
                 }
                 k if (STYLE0..STYLE_END).contains(&k) => {
-                    d.cfg.icon_style = IconStyle::ALL[k - STYLE0].1.into();
+                    d.cfg.select_icon_style(IconStyle::ALL[k - STYLE0].1);
                     d.cfg_text = d.cfg.save();
                     d.rebuild();
                 }
@@ -2009,6 +2016,9 @@ impl Dock {
 
         let mut tasks: Vec<crate::jumplist::Task> = Vec::new();
         let displays = list_displays();
+        if item.is_none() {
+            self.reload_config();
+        }
         self.hide_preview();
         self.on_mouse_leave();
         let cmd = {
