@@ -6,8 +6,9 @@
 //! dock opens the app's menu again out of sight and chooses that item in it, so the app gets
 //! the same command as if you had clicked it there.
 //!
-//! Apps that draw their menus some other way (their own windows, owner-drawn items) are left
-//! alone: their menu shows as it always has.
+//! Apps that draw their menus themselves (Chromium/Electron apps, XAML menus like Xbox's) are
+//! read the way screen readers read them, and an item is chosen by asking it to do its action.
+//! A menu that describes nothing readable (Steam's) shows as it always has.
 
 use crate::gfx::Engine;
 use crate::menu::Entry;
@@ -113,8 +114,49 @@ fn ensure_hook() {
             if !hook.is_invalid() {
                 *h.borrow_mut() = Some(hook);
             }
+            // Menus an app draws in a popup window of its own (Xbox's, in XAML) say nothing
+            // about being a menu: watch for the app's windows appearing too.
+            unsafe {
+                let _ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT);
+            }
         }
     });
+}
+
+/// A window appeared. If it's a popup of the app whose icon was just right-clicked (and not a
+/// Windows or Chromium menu, which `on_event` handles), it may be its menu: try reading it.
+unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, obj: i32, child: i32, _thread: u32, _time: u32) {
+    unsafe {
+        if obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return;
+        }
+        let wanted = PENDING.with(|p| p.borrow().as_ref().map(|p| (p.pid, p.since.elapsed() < WAIT)));
+        let Some((want_pid, true)) = wanted else { return };
+        let busy = ACC_POLL.with(|p| p.borrow().is_some()) || READY.with(|r| r.borrow().is_some());
+        if busy {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != want_pid {
+            return;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..n]);
+        if class == "#32768" || class == "Chrome_WidgetWin_1" || class.starts_with("tooltips") {
+            return;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        if style & WS_POPUP.0 == 0 || style & WS_CAPTION.0 == WS_CAPTION.0 || rect.right - rect.left < 60 || rect.bottom - rect.top < 40 {
+            return;
+        }
+        log(&format!("popup window {hwnd:?} class {class} rect {},{},{},{}", rect.left, rect.top, rect.right, rect.bottom));
+        hide(hwnd);
+        start_acc_with(hwnd, Some(rect));
+    }
 }
 
 /// Takes a menu window out of sight (it keeps working, so it can be read and driven).
@@ -143,7 +185,9 @@ fn unhide(menu: HWND, rect: RECT) {
 
 fn key(menu: HWND, vk: u16) {
     unsafe {
-        let _ = PostMessageW(menu, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(0));
+        // A XAML menu takes keys in an input window inside it, not in the menu window.
+        let target = FindWindowExW(menu, None, w!("Windows.UI.Input.InputSite.WindowClass"), None).ok().filter(|h| !h.is_invalid()).unwrap_or(menu);
+        let _ = PostMessageW(target, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(0));
     }
 }
 
@@ -396,6 +440,14 @@ fn to_entries(items: &[Item], path: &mut Vec<usize>, texts: &mut Vec<String>, id
 
 const ROLE_MENUITEM: i32 = 12;
 const ROLE_SEPARATOR: i32 = 21;
+/// XAML menus' items read as buttons.
+const ROLE_PUSHBUTTON: i32 = 43;
+/// A window's own parts, never menu items: title bar, system menu bar, scroll bars, size grip.
+const ROLE_TITLEBAR: i32 = 1;
+const ROLE_MENUBAR: i32 = 2;
+const ROLE_SCROLLBAR: i32 = 3;
+const ROLE_GRIP: i32 = 4;
+const ROLE_WINDOW: i32 = 9;
 const STATE_UNAVAILABLE: i32 = 0x1;
 const STATE_CHECKED: i32 = 0x10;
 const STATE_INVISIBLE: i32 = 0x8000;
@@ -415,6 +467,9 @@ struct AccItem {
 struct AccPoll {
     hwnd: HWND,
     since: Instant,
+    /// For a window only guessed to be the menu (see `on_show`): where it was, to put it back
+    /// if it turns out to have no items.
+    guess: Option<RECT>,
 }
 
 thread_local! {
@@ -430,12 +485,14 @@ fn read_acc(hwnd: HWND) -> Vec<AccItem> {
             return out;
         }
         let acc = IAccessible::from_raw(p);
-        walk(&acc, 0, &mut out);
+        walk(&acc, 0, false, &mut out);
     }
     out
 }
 
-unsafe fn walk(acc: &IAccessible, depth: usize, out: &mut Vec<AccItem>) {
+/// `in_frame`: `acc` is a window's frame, whose title bar, system menu and scroll bars are
+/// skipped (elsewhere a menu bar can hold the menu's own items, as Chromium's does).
+unsafe fn walk(acc: &IAccessible, depth: usize, in_frame: bool, out: &mut Vec<AccItem>) {
     unsafe {
         if depth > 6 {
             return;
@@ -467,11 +524,13 @@ unsafe fn walk(acc: &IAccessible, depth: usize, out: &mut Vec<AccItem>) {
             let id = VARIANT::from(child);
             let role = node.get_accRole(&id).ok().and_then(|r| i32::try_from(&r).ok()).unwrap_or(0);
             let state = node.get_accState(&id).ok().and_then(|r| i32::try_from(&r).ok()).unwrap_or(0);
-            if state & STATE_INVISIBLE != 0 {
-                continue;
-            }
+            // Only items are skipped when invisible: a XAML menu's own inner window reads as
+            // invisible even while it is on screen, and its items are inside it.
+            let hidden = state & STATE_INVISIBLE != 0;
             match role {
-                ROLE_MENUITEM => {
+                ROLE_TITLEBAR | ROLE_MENUBAR | ROLE_SCROLLBAR | ROLE_GRIP if in_frame => {}
+                ROLE_MENUITEM | ROLE_PUSHBUTTON | ROLE_SEPARATOR if hidden => {}
+                ROLE_MENUITEM | ROLE_PUSHBUTTON => {
                     let name = node.get_accName(&id).map(|b| b.to_string()).unwrap_or_default();
                     if name.trim().is_empty() {
                         continue;
@@ -489,17 +548,62 @@ unsafe fn walk(acc: &IAccessible, depth: usize, out: &mut Vec<AccItem>) {
                     item: Item { text: String::new(), enabled: false, checked: false, separator: true, sub: None },
                     popup: false,
                 }),
-                _ if child == 0 => walk(&node, depth + 1, out),
+                _ if child == 0 => walk(&node, depth + 1, role == ROLE_WINDOW, out),
                 _ => {}
             }
         }
     }
 }
 
+/// What a window says about itself to accessibility, briefly (for the test log).
+fn dump_acc(hwnd: HWND) -> String {
+    unsafe fn go(acc: &IAccessible, depth: usize, s: &mut String) {
+        unsafe {
+            let n = acc.accChildCount().unwrap_or(-1);
+            s.push_str(&format!("[{n}"));
+            if n > 0 && depth < 5 {
+                let mut kids = vec![VARIANT::default(); n as usize];
+                let mut got = 0i32;
+                if AccessibleChildren(acc, 0, &mut kids, &mut got).is_ok() {
+                    for v in kids.iter().take(got.max(0) as usize) {
+                        let raw = v.as_raw();
+                        if raw.Anonymous.Anonymous.vt != 9 {
+                            s.push_str(" e");
+                            continue;
+                        }
+                        let ptr = raw.Anonymous.Anonymous.Anonymous.pdispVal;
+                        let Some(unk) = IUnknown::from_raw_borrowed(&ptr) else { continue };
+                        let Ok(a) = unk.cast::<IAccessible>() else { continue };
+                        let id = VARIANT::from(0);
+                        let role = a.get_accRole(&id).ok().and_then(|r| i32::try_from(&r).ok()).unwrap_or(0);
+                        let state = a.get_accState(&id).ok().and_then(|r| i32::try_from(&r).ok()).unwrap_or(0);
+                        s.push_str(&format!(" r{role}/{state:x}"));
+                        go(&a, depth + 1, s);
+                    }
+                }
+            }
+            s.push(']');
+        }
+    }
+    let mut s = String::new();
+    unsafe {
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        if AccessibleObjectFromWindow(hwnd, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut p).is_err() || p.is_null() {
+            return "no accessibility".into();
+        }
+        go(&IAccessible::from_raw(p), 0, &mut s);
+    }
+    s
+}
+
 /// A menu window that isn't a Windows menu appeared: read it through accessibility once it
 /// has laid out its items.
 fn start_acc(hwnd: HWND) {
-    ACC_POLL.with(|p| *p.borrow_mut() = Some(AccPoll { hwnd, since: Instant::now() }));
+    start_acc_with(hwnd, None);
+}
+
+fn start_acc_with(hwnd: HWND, guess: Option<RECT>) {
+    ACC_POLL.with(|p| *p.borrow_mut() = Some(AccPoll { hwnd, since: Instant::now(), guess }));
     unsafe {
         SetTimer(None, 0, 15, Some(poll_acc));
     }
@@ -521,8 +625,16 @@ unsafe extern "system" fn poll_acc(_: HWND, _: u32, id: usize, _: u32) {
             if since.elapsed() < ACC_WAIT {
                 SetTimer(None, 0, 15, Some(poll_acc));
             } else {
-                ACC_POLL.with(|p| p.borrow_mut().take());
-                show_own(hwnd);
+                log(&format!("nothing to read after {} ms: {}", since.elapsed().as_millis(), dump_acc(hwnd)));
+                match ACC_POLL.with(|p| p.borrow_mut().take()).and_then(|p| p.guess) {
+                    // Not a menu after all (or one with nothing to read): back as it was.
+                    Some(rect) => {
+                        log("no items: left as it is");
+                        unhide(hwnd, rect);
+                        PENDING.with(|p| p.borrow_mut().take());
+                    }
+                    None => show_own(hwnd),
+                }
             }
             return;
         }
