@@ -355,7 +355,7 @@ pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT, dock: HWND, glass:
         return true;
     }
     let t0 = Instant::now();
-    let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get(target)) else {
+    let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get_for_restore(target)) else {
         log(&format!("restore: no picture of the window ({})", restored_rect(target).is_some()));
         return false;
     };

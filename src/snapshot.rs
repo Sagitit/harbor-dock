@@ -7,8 +7,9 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -16,13 +17,13 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// The newest snapshots are kept sharp, at full size (the minimize effect starts from it, in
-/// place of the window itself); older ones are halved (they are only shown at preview size).
-const MAX_W: i32 = 3840;
+// Older recovery files and the temporary animation backdrop may still be this large.
+const LEGACY_EDGE: u32 = 3840;
 const CACHE_VERSION: [u8; 4] = *b"HDS2";
-const OLD_W: u32 = 1280;
-/// How many of the newest snapshots are kept sharp.
-const SHARP: usize = 4;
+const ANIMATION_EDGE: u32 = 1920;
+const PREVIEW_EDGE: u32 = 960;
+const CACHE_PIXEL_BUDGET: usize = 24 * 1024 * 1024;
+const WRITER_PIXEL_BUDGET: usize = 24 * 1024 * 1024;
 
 pub struct Snap {
     /// Premultiplied BGRA (fully opaque).
@@ -47,8 +48,63 @@ fn is_dark(hwnd: HWND) -> bool {
     unsafe { DwmGetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut on as *mut _ as *mut _, std::mem::size_of::<BOOL>() as u32) }.is_ok() && on.as_bool()
 }
 
+#[derive(Default)]
+struct FrameCache {
+    frames: HashMap<isize, (u32, Arc<Snap>)>,
+}
+
+impl FrameCache {
+    fn get(&self, key: isize, pid: u32) -> Option<Arc<Snap>> {
+        self.frames.get(&key).filter(|(owner, _)| *owner == pid).map(|(_, frame)| frame.clone())
+    }
+
+    fn demote(&mut self, key: isize, pid: u32) -> Option<Arc<Snap>> {
+        let (_, frame) = self.frames.get_mut(&key).filter(|(owner, _)| *owner == pid)?;
+        if let Some(thumb) = resized(frame, PREVIEW_EDGE) {
+            *frame = Arc::new(thumb);
+        }
+        Some(frame.clone())
+    }
+
+    fn pixel_bytes(&self) -> usize {
+        self.frames.values().map(|(_, frame)| frame.pixels.len()).sum()
+    }
+
+    fn insert(&mut self, key: isize, pid: u32, frame: Arc<Snap>, sharp: bool) -> Arc<Snap> {
+        let limit = if sharp { ANIMATION_EDGE } else { PREVIEW_EDGE };
+        let frame = resized(&frame, limit).map(Arc::new).unwrap_or(frame);
+        if edge(&frame) > PREVIEW_EDGE {
+            for (&previous, (_, current)) in &mut self.frames {
+                if previous != key {
+                    if let Some(thumb) = resized(current, PREVIEW_EDGE) {
+                        *current = Arc::new(thumb);
+                    }
+                }
+            }
+        }
+        self.frames.insert(key, (pid, frame.clone()));
+        let mut bytes = self.pixel_bytes();
+        if bytes > CACHE_PIXEL_BUDGET {
+            let mut older: Vec<_> = self.frames.iter()
+                .filter(|(other, _)| **other != key)
+                .map(|(&other, (_, frame))| (frame.taken, other))
+                .collect();
+            older.sort_unstable();
+            for (_, other) in older {
+                if bytes <= CACHE_PIXEL_BUDGET {
+                    break;
+                }
+                if let Some((_, old)) = self.frames.remove(&other) {
+                    bytes -= old.pixels.len();
+                }
+            }
+        }
+        frame
+    }
+}
+
 thread_local! {
-    static SNAPS: RefCell<HashMap<isize, (u32, Arc<Snap>)>> = RefCell::new(HashMap::new());
+    static SNAPS: RefCell<FrameCache> = RefCell::new(FrameCache::default());
 }
 
 pub fn get(hwnd: HWND) -> Option<Arc<Snap>> {
@@ -56,19 +112,45 @@ pub fn get(hwnd: HWND) -> Option<Arc<Snap>> {
     if let Some(s) = cached(hwnd, pid) {
         return Some(s);
     }
-    // Kept on disk too, so a window minimized before the dock (re)started still has one.
-    let snap = Arc::new(load(hwnd, pid)?);
-    SNAPS.with(|s| s.borrow_mut().insert(hwnd.0 as isize, (pid, snap.clone())));
-    Some(snap)
+    load_preview(hwnd, pid)
+}
+
+pub fn get_preview(hwnd: HWND) -> Option<Arc<Snap>> {
+    let pid = owner_pid(hwnd);
+    let thumb = SNAPS.with(|s| s.borrow_mut().demote(hwnd.0 as isize, pid));
+    thumb.or_else(|| load_preview(hwnd, pid))
+}
+
+pub fn preview_dimensions(hwnd: HWND) -> Option<(u32, u32)> {
+    let pid = owner_pid(hwnd);
+    let (w, h) = cached(hwnd, pid).map(|s| (s.w, s.h)).or_else(|| open_recovery(hwnd, pid).map(|(_, dimensions)| dimensions))?;
+    Some(fit_dimensions(w, h, PREVIEW_EDGE))
+}
+
+fn load_preview(hwnd: HWND, pid: u32) -> Option<Arc<Snap>> {
+    let snap = Arc::new(load_recovery(hwnd, pid, PREVIEW_EDGE, 0)?);
+    Some(SNAPS.with(|s| s.borrow_mut().insert(hwnd.0 as isize, pid, snap, false)))
+}
+
+/// An explicit restore can borrow a sharper recovery image for the animation. It does not
+/// promote the minimized window back into the resident cache.
+pub fn get_for_restore(hwnd: HWND) -> Option<Arc<Snap>> {
+    let pid = owner_pid(hwnd);
+    let current = cached(hwnd, pid);
+    if current.as_ref().is_some_and(|frame| edge(frame) > PREVIEW_EDGE) {
+        return current;
+    }
+    let min_edge = current.as_ref().map_or(0, |frame| edge(frame));
+    load_recovery(hwnd, pid, ANIMATION_EDGE, min_edge).map(Arc::new).or(current)
 }
 
 fn cached(hwnd: HWND, pid: u32) -> Option<Arc<Snap>> {
-    SNAPS.with(|s| s.borrow().get(&(hwnd.0 as isize)).filter(|(owner, _)| *owner == pid).map(|(_, frame)| frame.clone()))
+    SNAPS.with(|s| s.borrow().get(hwnd.0 as isize, pid))
 }
 
 /// Drop snapshots of windows that no longer exist.
 pub fn keep_only(alive: &[HWND]) {
-    SNAPS.with(|s| s.borrow_mut().retain(|k, _| alive.iter().any(|h| h.0 as isize == *k)));
+    SNAPS.with(|s| s.borrow_mut().frames.retain(|k, _| alive.iter().any(|h| h.0 as isize == *k)));
     prune_disk(&folder());
 }
 
@@ -102,6 +184,14 @@ struct SaveJob {
     full: bool,
 }
 
+static WRITER_PIXELS: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for SaveJob {
+    fn drop(&mut self) {
+        WRITER_PIXELS.fetch_sub(self.snap.pixels.len(), Ordering::AcqRel);
+    }
+}
+
 // A single writer owns each staging filename. A slow disk can skip preview updates
 // without blocking the dock or accumulating an unbounded queue of full-size images.
 static WRITER: LazyLock<Option<mpsc::SyncSender<SaveJob>>> = LazyLock::new(|| {
@@ -116,16 +206,22 @@ static WRITER: LazyLock<Option<mpsc::SyncSender<SaveJob>>> = LazyLock::new(|| {
 
 fn save(hwnd: HWND, pid: u32, snap: Arc<Snap>, full: bool) {
     if let Some(writer) = &*WRITER {
-        let _ = writer.try_send(SaveJob { key: hwnd.0 as isize, pid, snap, full });
+        let bytes = snap.pixels.len();
+        let queued_before = WRITER_PIXELS.fetch_add(bytes, Ordering::AcqRel);
+        if queued_before.saturating_add(bytes) <= WRITER_PIXEL_BUDGET {
+            let _ = writer.try_send(SaveJob { key: hwnd.0 as isize, pid, snap, full });
+        } else {
+            WRITER_PIXELS.fetch_sub(bytes, Ordering::AcqRel);
+        }
     }
 }
 
 fn write_snapshot(job: SaveJob) -> std::io::Result<()> {
-    let SaveJob { key, pid, snap, full } = job;
-    if owner_pid(HWND(key as *mut _)) != pid {
+    let SaveJob { key, pid, snap, full } = &job;
+    if owner_pid(HWND(*key as *mut _)) != *pid {
         return Ok(());
     }
-    store_checkpoint(&folder(), key, pid, &snap, full).map(|_| ())
+    store_checkpoint(&folder(), *key, *pid, snap, *full).map(|_| ())
 }
 
 /// Returns true when a recovery image was written.
@@ -142,13 +238,8 @@ fn store_checkpoint(dir: &Path, key: isize, pid: u32, snap: &Snap, full: bool) -
     }
 
     // Seed a new cache at preview size. A minimize saves the sharp image used to restore it.
-    let smaller;
-    let frame = if snap.w > 960 && !full {
-        smaller = halved(snap);
-        &smaller
-    } else {
-        snap
-    };
+    let smaller = if full { None } else { resized(snap, PREVIEW_EDGE) };
+    let frame = smaller.as_ref().unwrap_or(snap);
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{key:x}.{}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -176,7 +267,7 @@ fn same_pixels(file: &mut std::fs::File, pixels: &[u8]) -> bool {
 }
 
 fn cache_pixel_bytes(w: u32, h: u32) -> Option<usize> {
-    if !(1..=MAX_W as u32).contains(&w) || !(1..=MAX_W as u32).contains(&h) {
+    if !(1..=LEGACY_EDGE).contains(&w) || !(1..=LEGACY_EDGE).contains(&h) {
         return None;
     }
     Some(w as usize * h as usize * 4)
@@ -199,14 +290,43 @@ fn read_cache_header(file: &mut std::fs::File, expected_owner: u32) -> Option<(u
     Some((w, h))
 }
 
-fn load(hwnd: HWND, expected_owner: u32) -> Option<Snap> {
-    let mut file = std::fs::File::open(folder().join(format!("{:x}.bin", hwnd.0 as isize))).ok()?;
-    let (w, h) = read_cache_header(&mut file, expected_owner)?;
-    let len = cache_pixel_bytes(w, h)?;
+fn load_recovery(hwnd: HWND, expected_owner: u32, limit: u32, min_edge: u32) -> Option<Snap> {
+    let (mut file, (w, h)) = open_recovery(hwnd, expected_owner)?;
+    if w.max(h).min(limit) <= min_edge {
+        return None;
+    }
+    let (pixels, w, h) = read_frame_pixels(&mut file, w, h, limit).ok()?;
     let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)).unwrap_or_else(std::time::Instant::now);
-    let mut pixels = vec![0u8; len];
-    file.read_exact(&mut pixels).ok()?;
     Some(Snap { pixels, w, h, taken: old, inset: guess_inset(hwnd), dark: is_dark(hwnd), no_border: true })
+}
+
+fn open_recovery(hwnd: HWND, expected_owner: u32) -> Option<(std::fs::File, (u32, u32))> {
+    let mut file = std::fs::File::open(folder().join(format!("{:x}.bin", hwnd.0 as isize))).ok()?;
+    let dimensions = read_cache_header(&mut file, expected_owner)?;
+    Some((file, dimensions))
+}
+
+/// Downsample older recovery files while reading, with one source row as scratch space.
+fn read_frame_pixels(file: &mut (impl Read + Seek), w: u32, h: u32, limit: u32) -> std::io::Result<(Vec<u8>, u32, u32)> {
+    let (tw, th) = fit_dimensions(w, h, limit);
+    let target_stride = tw as usize * 4;
+    let mut pixels = vec![0u8; target_stride * th as usize];
+    if (tw, th) == (w, h) {
+        file.read_exact(&mut pixels)?;
+        return Ok((pixels, tw, th));
+    }
+    let mut row = vec![0u8; w as usize * 4];
+    let mut next = 0;
+    for (y, target) in pixels.chunks_exact_mut(target_stride).enumerate() {
+        let source = y * h as usize / th as usize;
+        if source != next {
+            file.seek_relative(((source - next) * row.len()) as i64)?;
+        }
+        file.read_exact(&mut row)?;
+        next = source + 1;
+        sample_row(&row, target);
+    }
+    Ok((pixels, tw, th))
 }
 
 /// `hwnd` is being minimized: keep its picture sharp on disk too, so it still comes back sharp
@@ -215,6 +335,7 @@ pub fn minimized(hwnd: HWND) {
     let pid = owner_pid(hwnd);
     if let Some(s) = cached(hwnd, pid) {
         save(hwnd, pid, s, true);
+        SNAPS.with(|s| s.borrow_mut().demote(hwnd.0 as isize, pid));
     }
 }
 
@@ -306,21 +427,7 @@ pub fn take_ready() -> Option<(HWND, Purpose, bool)> {
 }
 
 fn keep(hwnd: HWND, pid: u32, snap: Arc<Snap>) {
-    SNAPS.with(|s| {
-        let mut s = s.borrow_mut();
-        s.insert(hwnd.0 as isize, (pid, snap));
-        // Minimized windows and the newest captures stay sharp for the restore animation.
-        let mut by_age: Vec<_> = s.iter().map(|(key, (_, frame))| (*key, frame.taken)).collect();
-        by_age.sort_by(|a, b| b.1.cmp(&a.1));
-        for (key, _) in by_age.into_iter().skip(SHARP) {
-            if unsafe { IsIconic(HWND(key as *mut _)) }.as_bool() {
-                continue;
-            }
-            if let Some((_, old)) = s.get_mut(&key).filter(|(_, frame)| frame.w > OLD_W) {
-                *old = Arc::new(halved(old));
-            }
-        }
-    });
+    SNAPS.with(|s| s.borrow_mut().insert(hwnd.0 as isize, pid, snap, true));
 }
 
 unsafe fn grab(hwnd: HWND, area: Option<RECT>) -> Option<Snap> {
@@ -349,9 +456,9 @@ unsafe fn grab(hwnd: HWND, area: Option<RECT>) -> Option<Snap> {
         }
         let (cx, cy) = ((fr.left - wr.left).max(0), (fr.top - wr.top).max(0));
         let inset = (cx, cy, (wr.right - fr.right).max(0), (wr.bottom - fr.bottom).max(0));
-        let scale = (MAX_W as f32 / cw.max(ch) as f32).min(1.0);
-        let tw = (cw as f32 * scale).round().max(1.0) as i32;
-        let th = (ch as f32 * scale).round().max(1.0) as i32;
+        let limit = if from_screen { LEGACY_EDGE } else { ANIMATION_EDGE };
+        let (tw, th) = fit_dimensions(cw as u32, ch as u32, limit);
+        let (tw, th) = (tw as i32, th as i32);
 
         let screen = GetDC(HWND::default());
         let full_dc = CreateCompatibleDC(screen);
@@ -450,18 +557,40 @@ fn picture_scale(hwnd: HWND) -> f32 {
     }
 }
 
-/// A copy at half the size (every other pixel), for the previews.
-fn halved(s: &Snap) -> Snap {
-    let (w, h) = ((s.w / 2).max(1), (s.h / 2).max(1));
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        let row = (y * 2 * s.w * 4) as usize;
-        for x in 0..w {
-            let i = row + (x * 2 * 4) as usize;
-            pixels.extend_from_slice(&s.pixels[i..i + 4]);
-        }
+fn edge(snap: &Snap) -> u32 {
+    snap.w.max(snap.h)
+}
+
+fn fit_dimensions(w: u32, h: u32, limit: u32) -> (u32, u32) {
+    let edge = w.max(h) as u64;
+    if edge <= limit as u64 {
+        return (w, h);
     }
-    Snap { pixels, w, h, taken: s.taken, inset: s.inset, dark: s.dark, no_border: s.no_border }
+    let scaled = |dimension: u32| ((dimension as u64 * limit as u64 + edge / 2) / edge).max(1) as u32;
+    (scaled(w), scaled(h))
+}
+
+fn sample_row(source: &[u8], target: &mut [u8]) {
+    let tw = target.len() / 4;
+    let sw = source.len() / 4;
+    for (x, pixel) in target.chunks_exact_mut(4).enumerate() {
+        let from = x * sw / tw * 4;
+        pixel.copy_from_slice(&source[from..from + 4]);
+    }
+}
+
+fn resized(s: &Snap, limit: u32) -> Option<Snap> {
+    if edge(s) <= limit {
+        return None;
+    }
+    let (w, h) = fit_dimensions(s.w, s.h, limit);
+    let stride = s.w as usize * 4;
+    let mut pixels = vec![0u8; w as usize * h as usize * 4];
+    for (y, target) in pixels.chunks_exact_mut(w as usize * 4).enumerate() {
+        let from = y * s.h as usize / h as usize * stride;
+        sample_row(&s.pixels[from..from + stride], target);
+    }
+    Some(Snap { pixels, w, h, taken: s.taken, inset: s.inset, dark: s.dark, no_border: s.no_border })
 }
 
 /// The invisible resize borders of a window that can't be asked (minimized): Windows' sizing
@@ -482,6 +611,52 @@ fn guess_inset(hwnd: HWND) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_hd_frames_and_one_4k_frame_keep_one_bounded_animation_image() {
+        let mut cache = FrameCache::default();
+        for key in 1..=4 {
+            cache.insert(key, 1, Arc::new(frame(1920, 1080, 10)), true);
+        }
+        cache.insert(5, 1, Arc::new(frame(3840, 2160, 11)), true);
+
+        let newest = cache.get(5, 1).unwrap();
+        assert_eq!((newest.w, newest.h), (1920, 1080));
+        for key in 1..=4 {
+            let thumb = cache.get(key, 1).unwrap();
+            assert_eq!((thumb.w, thumb.h), (960, 540));
+        }
+        assert_eq!(cache.pixel_bytes(), 16_588_800);
+
+        let thumb = cache.demote(5, 1).unwrap();
+        assert_eq!((thumb.w, thumb.h), (960, 540));
+        assert_eq!(cache.pixel_bytes(), 10_368_000);
+    }
+
+    #[test]
+    fn cached_recovery_thumbnails_cannot_grow_past_the_byte_budget() {
+        let mut cache = FrameCache::default();
+        for key in 1..=20 {
+            cache.insert(key, 1, Arc::new(frame(960, 960, 10)), false);
+            assert!(cache.pixel_bytes() <= CACHE_PIXEL_BUDGET);
+        }
+        assert!(cache.get(1, 1).is_none());
+        assert!(cache.get(20, 1).is_some());
+        assert!(cache.get(20, 2).is_none());
+    }
+
+    #[test]
+    fn recovery_image_downsamples_while_reading() {
+        let mut source = Vec::new();
+        for i in 0..32u8 {
+            source.extend_from_slice(&[i, i, i, 255]);
+        }
+        let mut file = std::io::Cursor::new(source);
+        let (pixels, w, h) = read_frame_pixels(&mut file, 8, 4, 4).unwrap();
+        assert_eq!((w, h), (4, 2));
+        let first_channels: Vec<_> = pixels.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(first_channels, [0, 2, 4, 6, 16, 18, 20, 22]);
+    }
 
     fn frame(w: u32, h: u32, value: u8) -> Snap {
         Snap {
