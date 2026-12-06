@@ -11,7 +11,7 @@
 
 use crate::gfx::{Engine, Gfx, ms, v2, v3};
 use crate::snapshot;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -158,6 +158,39 @@ struct Lamp {
     standby: Option<Standby>,
     /// The window to minimize when TIMER_MINIMIZE fires (see `before_minimize`).
     defer_min: Option<HWND>,
+    /// A window coming back maximized: its picture from when it went (how it should look).
+    /// Browsers and web-based apps (Zen, Steam) draw themselves at their un-maximized size for
+    /// their first moments back, so new pictures of them are only used once they look like this
+    /// again, and the effect's last frame stays over them until then (see `TIMER_DONE`).
+    maxed_look: Option<Rc<snapshot::Snap>>,
+    /// The window coming back maximized has drawn itself as it should look.
+    settled: Cell<bool>,
+    /// Since when the effect's end has been waiting for that.
+    settle_wait: Cell<Option<Instant>>,
+}
+
+/// How long the effect's last frame may wait over a window coming back maximized for it to
+/// draw itself at its full size.
+const SETTLE_MAX_MS: u128 = 600;
+
+/// Roughly the same picture: the same size, and on a grid of points, little difference in
+/// brightness on average. (A window drawn at its un-maximized size is far off.)
+fn looks_like(a: &snapshot::Snap, b: &snapshot::Snap) -> bool {
+    if a.w != b.w || a.h != b.h || a.w < 8 || a.h < 8 {
+        return false;
+    }
+    let (w, h) = (a.w as usize, a.h as usize);
+    let (cols, rows) = (64, 36);
+    let mut sum = 0.0f32;
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let (x, y) = ((gx * 2 + 1) * w / (cols * 2), (gy * 2 + 1) * h / (rows * 2));
+            let i = (y * w + x) * 4;
+            let luma = |p: &[u8]| 0.11 * p[i] as f32 + 0.59 * p[i + 1] as f32 + 0.3 * p[i + 2] as f32;
+            sum += (luma(&a.pixels) - luma(&b.pixels)).abs();
+        }
+    }
+    sum / ((cols * rows) as f32) < 10.0
 }
 
 /// A minimize cover made ready before the minimize: for which window, the window's place and
@@ -387,6 +420,13 @@ pub fn on_build() {
 /// resize borders Windows counts as part of the window (it would land a few pixels off and
 /// stretched, then jump sharp when the window itself takes over).
 fn visible_part(snap: &snapshot::Snap, win: RECT) -> RECT {
+    // A maximized window (its place is the whole work area): its picture is exactly that, with
+    // no invisible borders to take off (they're off the screen). Taking them off anyway put the
+    // picture a few pixels inside the screen's edges, rounded, and the window jumped out to
+    // them when it took over.
+    if !Lamp::framed(win) {
+        return win;
+    }
     let (l, t, r, b) = snap.inset;
     if win.right - win.left > l + r + 40 && win.bottom - win.top > t + b + 40 {
         RECT { left: win.left + l, top: win.top + t, right: win.right - r, bottom: win.bottom - b }
@@ -596,6 +636,9 @@ fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT
             match lamp.run(snap, win, icon, false, None) {
                 Ok(picture) => {
                     lamp.live = Some((target, picture, snap.w, snap.h, win, None));
+                    lamp.maxed_look = (!Lamp::framed(win)).then(|| snap.clone());
+                    lamp.settled.set(false);
+                    lamp.settle_wait.set(None);
                     true
                 }
                 Err(e) => {
@@ -742,10 +785,19 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             let since = (*since)?;
             // The window as it is now, drawn over the picture the strips (and the last sharp
             // frame) show. A picture of another size (the window changed size) can't go there.
+            // A window coming back maximized that still draws itself at its old size: keep the
+            // picture from when it went until it looks like that again.
             if let Some(snap) = snapshot::fresh(*target).filter(|s| s.w == *w && s.h == *h) {
-                let _ = lamp.gfx.draw_pixels(picture, &lamp.shaped(&snap, *win), *w, *h);
+                let usable = match &lamp.maxed_look {
+                    Some(look) => lamp.settled.get() || looks_like(look, &snap),
+                    None => true,
+                };
+                if usable {
+                    lamp.settled.set(true);
+                    let _ = lamp.gfx.draw_pixels(picture, &lamp.shaped(&snap, *win), *w, *h);
+                }
             }
-            Some(since.elapsed().as_millis() < FRESH_FOR_MS)
+            Some(since.elapsed().as_millis() < FRESH_FOR_MS || (lamp.maxed_look.is_some() && !lamp.settled.get()))
         });
         if again == Some(true) {
             unsafe {
@@ -761,6 +813,37 @@ pub fn on_timer(hwnd: HWND, id: usize) {
         // (Fading the backdrop too would let what's behind show through halfway.)
         if covering() {
             bring_back_now();
+            // A window coming back maximized may still be drawing itself at its un-maximized
+            // size (browsers do, for a moment): the last frame (how it looked when it went)
+            // stays over it until it has drawn itself as it should, for a while at most.
+            let wait = LAMP.with(|l| {
+                let l = l.try_borrow().ok()?;
+                let lamp = l.as_ref()?;
+                let look = lamp.maxed_look.as_ref()?;
+                if lamp.settled.get() {
+                    return None;
+                }
+                let started = lamp.settle_wait.get().unwrap_or_else(Instant::now);
+                lamp.settle_wait.set(Some(started));
+                if started.elapsed().as_millis() >= SETTLE_MAX_MS {
+                    log(&format!("restore: window not drawn at its full size after {:?}, handing over anyway", started.elapsed()));
+                    return None;
+                }
+                let (target, picture, w, h, win, _) = lamp.live.as_ref()?;
+                if let Some(snap) = snapshot::fresh(*target).filter(|s| s.w == *w && s.h == *h && looks_like(look, s)) {
+                    lamp.settled.set(true);
+                    let _ = lamp.gfx.draw_pixels(picture, &lamp.shaped(&snap, *win), *w, *h);
+                    log(&format!("restore: window drawn at its full size after waiting {:?}", started.elapsed()));
+                    return None;
+                }
+                Some(())
+            });
+            if wait.is_some() {
+                unsafe {
+                    SetTimer(hwnd, TIMER_DONE, 40, None);
+                }
+                return;
+            }
             LAMP.with(|l| {
                 let Ok(l) = l.try_borrow() else { return };
                 let Some(lamp) = l.as_ref() else { return };
@@ -844,7 +927,24 @@ pub fn on_timer(hwnd: HWND, id: usize) {
 impl Lamp {
     fn new(engine: &Rc<Engine>) -> Option<Lamp> {
         let (hwnd, gfx) = Self::make_window(engine)?;
-        Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), sharp: RefCell::new(None), shadow_made: RefCell::new(None), backdrop: None, early: None, live: None, standby: None, defer_min: None })
+        Some(Lamp {
+            hwnd,
+            gfx,
+            last: None,
+            pending: None,
+            queued: None,
+            shade: RefCell::new(None),
+            sharp: RefCell::new(None),
+            shadow_made: RefCell::new(None),
+            backdrop: None,
+            early: None,
+            live: None,
+            standby: None,
+            defer_min: None,
+            maxed_look: None,
+            settled: Cell::new(false),
+            settle_wait: Cell::new(None),
+        })
     }
 
     /// The effect window itself (hidden), with its graphics.
