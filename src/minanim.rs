@@ -53,11 +53,39 @@ const UNSHOW_MS: u32 = 300;
 /// How long after the window is back new pictures of it are still taken (the effect is
 /// mostly opened out by then).
 const FRESH_FOR_MS: u128 = 340;
-/// The drop shadow drawn under the window during the effect (like Windows' own): blur,
-/// darkness and how far below the window it falls (blur and drop at 100% scale).
-const SHADOW_SIGMA: f32 = 21.0;
-const SHADOW_OPACITY: f32 = 0.4;
-const SHADOW_DROP: f32 = 16.0;
+/// The drop shadow drawn under the window during the effect: Windows 11's own (an active
+/// window's), measured off the screen, so nothing changes when the window takes over from the
+/// effect or hands over to it. It's two blurred boxes a little inside the window's edges: a
+/// near one all round, and a softer far one that falls lower. Sizes in pixels at 100% scale.
+const SHADOW_INSET: f32 = 7.6;
+const SHADOW_NEAR_BLUR: f32 = 16.7;
+const SHADOW_FAR_BLUR: f32 = 21.6;
+const SHADOW_FAR_DROP: f32 = 38.7;
+/// How dark the near and far boxes are: dark-mode windows get a darker shadow.
+const SHADOW_LIGHT: (f32, f32) = (0.327, 0.253);
+const SHADOW_DARK: (f32, f32) = (0.795, 0.51);
+/// Windows' thin border line along a window's edge, as it looks over the window (the picture of
+/// the window doesn't have it): how much of which grey, along the top, the sides and the
+/// bottom (where the shadow under it shows through).
+const BORDER_TOP: (f32, f32) = (0.897, 176.0);
+const BORDER_SIDE: (f32, f32) = (0.87, 160.7);
+const BORDER_BOTTOM: (f32, f32) = (0.784, 125.0);
+
+/// How far a window's shadow reaches past its edges (screen pixels, with a little room).
+fn shadow_reach(win: RECT) -> i32 {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut dx, mut dy) = (96u32, 96u32);
+    unsafe {
+        let _ = GetDpiForMonitor(MonitorFromRect(&win, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    }
+    let s = dx.max(96) as f32 / 96.0;
+    ((SHADOW_FAR_DROP + 3.0 * SHADOW_FAR_BLUR - SHADOW_INSET) * s).ceil() as i32 + 8
+}
+
+/// A shadow picture: the picture, its size in pixels, how much larger than the window it is on
+/// every side and how much lower it sits (see `Lamp::shadow_picture`).
+type Shadow = (CompositionDrawingSurface, u32, u32, f32, f32);
+type ShadowMade = RefCell<Option<((i32, i32, bool, u32), Shadow)>>;
 
 /// Where a genie's strips head: the window's top, how far the funnel reaches, and which way.
 struct Path {
@@ -113,6 +141,11 @@ struct Lamp {
     /// The drop shadow drawn under the effect: switched off once the real window (with its
     /// own) is back under it, so the two never stack.
     shade: RefCell<Option<ContainerVisual>>,
+    /// A restore's last frame: one picture exactly over the window (see `run`).
+    sharp: RefCell<Option<SpriteVisual>>,
+    /// The last shadow picture drawn, for a window of that size (width, height, dark, scale):
+    /// a minimize's cover and its strips use the same one, and windows keep their size.
+    shadow_made: ShadowMade,
     /// The still picture of what's behind a window coming back (see `bring_back_early`).
     backdrop: Option<(HWND, Gfx)>,
     /// A window to bring back as soon as the backdrop covers its spot.
@@ -286,7 +319,7 @@ pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT, dock: HWND, glass:
 
 /// The window's spot with room for its shadow, kept on its display.
 fn cover_area(win: RECT) -> RECT {
-    let m = 72;
+    let m = shadow_reach(win);
     let r = RECT { left: win.left - m, top: win.top - m, right: win.right + m, bottom: win.bottom + m };
     unsafe {
         let mon = MonitorFromRect(&win, MONITOR_DEFAULTTONEAREST);
@@ -715,6 +748,7 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             LAMP.with(|l| {
                 let Ok(l) = l.try_borrow() else { return };
                 let Some(lamp) = l.as_ref() else { return };
+                lamp.show_sharp();
                 if let Some(s) = lamp.shade.borrow().as_ref() {
                     let _ = s.StopAnimation(&HSTRING::from("Opacity"));
                     let _ = s.SetOpacity(0.0);
@@ -744,7 +778,10 @@ pub fn on_timer(hwnd: HWND, id: usize) {
         if let Some(w) = pending {
             // The window draws its own shadow again: put the effect's away at once.
             LAMP.with(|l| {
-                if let Some(s) = l.try_borrow().ok().and_then(|l| l.as_ref().and_then(|lamp| lamp.shade.borrow().clone())) {
+                let Ok(l) = l.try_borrow() else { return };
+                let Some(lamp) = l.as_ref() else { return };
+                lamp.show_sharp();
+                if let Some(s) = lamp.shade.borrow().as_ref() {
                     let _ = s.StopAnimation(&HSTRING::from("Opacity"));
                     let _ = s.SetOpacity(0.0);
                 }
@@ -791,7 +828,7 @@ pub fn on_timer(hwnd: HWND, id: usize) {
 impl Lamp {
     fn new(engine: &Rc<Engine>) -> Option<Lamp> {
         let (hwnd, gfx) = Self::make_window(engine)?;
-        Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), backdrop: None, early: None, live: None, standby: None, defer_min: None })
+        Some(Lamp { hwnd, gfx, last: None, pending: None, queued: None, shade: RefCell::new(None), sharp: RefCell::new(None), shadow_made: RefCell::new(None), backdrop: None, early: None, live: None, standby: None, defer_min: None })
     }
 
     /// The effect window itself (hidden), with its graphics.
@@ -988,14 +1025,52 @@ impl Lamp {
         true
     }
 
+    /// A restore's end: its last frame, exactly over the window and pixel for pixel, is what the
+    /// window takes over from, even when the timer fires a moment before the effect has drawn
+    /// that frame (the effect starts a frame or two after it was set up).
+    fn show_sharp(&self) {
+        if let Some(s) = self.sharp.borrow().as_ref() {
+            let _ = s.StopAnimation(&HSTRING::from("Opacity"));
+            let _ = s.SetOpacity(1.0);
+        }
+    }
+
     /// The window's picture as the effect shows it: with Windows 11's rounded corners cut in
-    /// (smooth-edged) when the window has them.
+    /// (smooth-edged) when the window has them, and the thin border line Windows draws along its
+    /// edge (a picture of the window doesn't have it: without it, the line would pop in the
+    /// moment the window itself takes over).
     fn shaped(&self, snap: &snapshot::Snap, win: RECT) -> Vec<u8> {
         let mut px = snap.pixels.clone();
         if !Self::framed(win) {
             return px;
         }
         let (w, h) = (snap.w as usize, snap.h as usize);
+        if w < 4 || h < 4 {
+            return px;
+        }
+        let border = snap.no_border;
+        // A pixel of the window, `line` of it covered by the border (`look`: how much of which
+        // grey) and `keep` of it there at all (cut away at a rounded corner).
+        let paint = |px: &mut [u8], i: usize, line: f32, keep: f32, look: (f32, f32)| {
+            let (alpha, grey) = look;
+            let inner = (keep - line).max(0.0);
+            for c in 0..3 {
+                let v = snap.pixels[i + c] as f32;
+                px[i + c] = (v * inner + (v * (1.0 - alpha) + grey * alpha) * line).round().clamp(0.0, 255.0) as u8;
+            }
+            px[i + 3] = (snap.pixels[i + 3] as f32 * keep).round() as u8;
+        };
+        if border {
+            for x in 0..w {
+                paint(&mut px, x * 4, 1.0, 1.0, BORDER_TOP);
+                paint(&mut px, ((h - 1) * w + x) * 4, 1.0, 1.0, BORDER_BOTTOM);
+            }
+            for y in 1..h - 1 {
+                for x in [0, w - 1] {
+                    paint(&mut px, (y * w + x) * 4, 1.0, 1.0, BORDER_SIDE);
+                }
+            }
+        }
         let r = (8.0 * self.scale()).round().min(w.min(h) as f32 / 2.0);
         let n = r.ceil() as usize;
         for dy in 0..n.min(h) {
@@ -1005,15 +1080,19 @@ impl Lamp {
                 if fx <= 0.0 || fy <= 0.0 {
                     continue;
                 }
-                let keep = (r - (fx * fx + fy * fy).sqrt() + 0.5).clamp(0.0, 1.0);
-                if keep >= 1.0 {
+                let depth = r - (fx * fx + fy * fy).sqrt();
+                let keep = (depth + 0.5).clamp(0.0, 1.0);
+                // The border follows the curve: the outermost pixel's width inside it.
+                let line = if border { ((depth + 0.5).min(1.0) - (depth - 0.5).max(0.0)).clamp(0.0, 1.0) } else { 0.0 };
+                if keep >= 1.0 && line <= 0.0 {
                     continue;
                 }
-                for (x, y) in [(dx, dy), (w - 1 - dx, dy), (dx, h - 1 - dy), (w - 1 - dx, h - 1 - dy)] {
-                    let i = (y * w + x) * 4;
-                    for ch in &mut px[i..i + 4] {
-                        *ch = (*ch as f32 * keep).round() as u8;
-                    }
+                // Round the corner, the line turns from the side's look to the top's or bottom's.
+                let t = fy / (fx + fy);
+                let mix = |a: (f32, f32), b: (f32, f32)| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                let (top, bottom) = (mix(BORDER_SIDE, BORDER_TOP), mix(BORDER_SIDE, BORDER_BOTTOM));
+                for (x, y, look) in [(dx, dy, top), (w - 1 - dx, dy, top), (dx, h - 1 - dy, bottom), (w - 1 - dx, h - 1 - dy, bottom)] {
+                    paint(&mut px, (y * w + x) * 4, line, keep, look);
                 }
             }
         }
@@ -1038,39 +1117,84 @@ impl Lamp {
         unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0
     }
 
-    /// The window's drop shadow as a picture, like the one Windows gives it (none for a
-    /// maximized window): a soft dark box `m` larger than the window on every side, to be
-    /// shown `off` lower than the window. Drawn at a quarter size (it's all blur) and stretched.
-    /// Returns the picture, its size in pixels, `m` and `off`.
-    fn shadow_picture(&self, win: RECT, ww: f32, wh: f32) -> Result<Option<(CompositionDrawingSurface, u32, u32, f32, f32)>> {
+    /// The window's drop shadow as a picture, the one Windows gives it (none for a maximized
+    /// window): `m` larger than the window on every side, to be shown `off` lower than the
+    /// window. Drawn at half size (it's all blur) and stretched. Returns the picture, its size
+    /// in pixels, `m` and `off`.
+    fn shadow_picture(&self, win: RECT, ww: f32, wh: f32, dark: bool) -> Result<Option<Shadow>> {
         if !Self::framed(win) {
             return Ok(None);
         }
         let s = self.scale();
-        let sigma = SHADOW_SIGMA * s;
-        let m = (sigma * 3.0).ceil();
-        let down = 4.0;
+        let key = (ww.round() as i32, wh.round() as i32, dark, s.to_bits());
+        if let Some((k, made)) = self.shadow_made.borrow().as_ref() {
+            if *k == key {
+                return Ok(Some(made.clone()));
+            }
+        }
+        let t0 = Instant::now();
+        let (near, far) = if dark { SHADOW_DARK } else { SHADOW_LIGHT };
+        // How far the shadow reaches above the window and below it (three blurs out, it's gone).
+        let above = (3.0 * SHADOW_NEAR_BLUR - SHADOW_INSET) * s;
+        let below = (SHADOW_FAR_DROP + 3.0 * SHADOW_FAR_BLUR - SHADOW_INSET) * s;
+        let (m, off) = (((above + below) / 2.0).ceil(), ((below - above) / 2.0).round());
+        // (Any coarser and stretching it back up darkens it next to the window's sides.)
+        let down = 2.0;
         let (w, h) = (((ww + 2.0 * m) / down).ceil() as usize, ((wh + 2.0 * m) / down).ceil() as usize);
-        // A blurred box is a blurred edge across times a blurred edge down.
-        let k = 1.0 / (sigma * std::f32::consts::SQRT_2);
-        let edge = |len: usize, size: f32| -> Vec<f32> {
-            (0..len)
-                .map(|i| {
-                    let x = (i as f32 + 0.5) * down;
-                    0.5 * (erf((x - m) * k) - erf((x - m - size) * k))
-                })
-                .collect()
+        // Where the window is in the picture, and the boxes a little inside its edges. (The
+        // picture is stretched to exactly its full size: each of its pixels is a hair under
+        // `down` wide.)
+        let (left, top) = (m, m - off);
+        let inset = SHADOW_INSET * s;
+        let (step_x, step_y) = ((ww + 2.0 * m) / w as f32, (wh + 2.0 * m) / h as f32);
+        let (bl, br) = (left + inset, (left + ww - inset).max(left + inset + 1.0));
+        let (bt, bb) = (top + inset, (top + wh - inset).max(top + inset + 1.0));
+        let drop = SHADOW_FAR_DROP * s;
+        // How dark a box's shadow is at a distance from it (negative: inside): it fades with the
+        // distance from the box, so round its corners too, as Windows' does (a blurred box's
+        // corners would come out much lighter). Looked up, in quarter pixels.
+        let table = |blur: f32, dark: f32| -> (Vec<f32>, f32) {
+            let reach = 4.0 * blur * s;
+            let k = 1.0 / (blur * s * std::f32::consts::SQRT_2);
+            ((0..=(8.0 * reach) as usize).map(|i| dark * 0.5 * (1.0 - erf((i as f32 / 4.0 - reach) * k))).collect(), reach)
         };
-        let (gx, gy) = (edge(w, ww), edge(h, wh));
-        // Black, premultiplied: only the alpha is set.
+        let ((near_t, near_r), (far_t, far_r)) = (table(SHADOW_NEAR_BLUR, near), table(SHADOW_FAR_BLUR, far));
+        let at = |t: &[f32], reach: f32, dist: f32| -> f32 {
+            // (A float turned into a whole number stops at 0: no check needed below it.)
+            let i = ((dist + reach) * 4.0 + 0.5) as usize;
+            if i < t.len() { t[i] } else { 0.0 }
+        };
+        // Distance from a point to a box, `dx`/`dy` how far it is past the box's nearer edges.
+        let dist = |dx: f32, dy: f32| -> f32 {
+            if dy <= 0.0 {
+                dx.max(dy)
+            } else if dx <= 0.0 {
+                dy
+            } else {
+                (dx * dx + dy * dy).sqrt()
+            }
+        };
+        // The shadow is the same on the left and the right: work out the left half only.
+        let half = w.div_ceil(2);
+        let past_x: Vec<f32> = (0..half).map(|i| { let x = (i as f32 + 0.5) * step_x; (bl - x).max(x - br) }).collect();
+        // Black, premultiplied: only the alpha is set. The two boxes lie over each other.
         let mut px = vec![0u8; w * h * 4];
-        for (y, fy) in gy.iter().enumerate() {
-            for (x, fx) in gx.iter().enumerate() {
-                px[(y * w + x) * 4 + 3] = (SHADOW_OPACITY * fx * fy * 255.0).round() as u8;
+        for y in 0..h {
+            let fy = (y as f32 + 0.5) * step_y;
+            let (near_dy, far_dy) = ((bt - fy).max(fy - bb), (bt + drop - fy).max(fy - bb - drop));
+            let row = &mut px[y * w * 4..(y + 1) * w * 4];
+            for (x, &dx) in past_x.iter().enumerate() {
+                let a = 1.0 - (1.0 - at(&near_t, near_r, dist(dx, near_dy))) * (1.0 - at(&far_t, far_r, dist(dx, far_dy)));
+                let v = (a * 255.0 + 0.5) as u8;
+                row[x * 4 + 3] = v;
+                row[(w - 1 - x) * 4 + 3] = v;
             }
         }
         let picture = self.gfx.image_surface(&px, w as u32, h as u32)?;
-        Ok(Some((picture, w as u32, h as u32, m, (SHADOW_DROP * s).round())))
+        log(&format!("shadow {w}x{h} drawn in {:?}", t0.elapsed()));
+        let made = (picture, w as u32, h as u32, m, off);
+        *self.shadow_made.borrow_mut() = Some((key, made.clone()));
+        Ok(Some(made))
     }
 
     /// Cuts `picture` (`pw` by `ph` pixels) into `n` strips across and sends each along its own
@@ -1081,7 +1205,6 @@ impl Lamp {
         let c = &self.gfx.compositor;
         let ((fx, fy, fw, fh), (tx, ty, tw, th)) = (from, to);
         let (fcx, tcx) = (fx + fw / 2.0, tx + tw / 2.0);
-        let (hs, he) = (fh / n as f32, th / n as f32);
         for i in 0..n {
             // This strip's rows of the picture: the shared picture, shifted up so they show.
             // Each strip keeps its rows' own size and is only scaled, which is cheap for the
@@ -1099,9 +1222,19 @@ impl Lamp {
             // Soft edges: the funnel's sides come out smooth, not stepped.
             strip.SetBorderMode(CompositionBorderMode::Soft)?;
 
-            let (ys, ye) = (fy + i as f32 * hs, ty + i as f32 * he);
-            // Where the strip is and how wide, at progress p (0 = window, 1 = inside the icon).
-            let at = |p: f32| -> (windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector3) {
+            // The bottom strip has none below it to overlap: taller, it would stick out a pixel
+            // past the window's bottom edge.
+            let overlap = if i + 1 == n { 0.0 } else { overlap };
+            // Exactly where its own rows of the picture belong in the boxes (strips can hold a
+            // row more or less than their neighbours): the strips together are the picture, not
+            // a slightly shifted copy of it.
+            let (ys, ye) = (fy + r0 as f32 * fh / ph as f32, ty + r0 as f32 * th / ph as f32);
+            let (hs, he) = (rows * fh / ph as f32, rows * th / ph as f32);
+            // Where the strip is and how wide, at progress p (0 = window, 1 = inside the icon),
+            // and how many rows of the picture it shows: the overlap is more of the picture
+            // below its own rows (the next strip's first ones), not its rows stretched taller,
+            // which would leave the whole picture slightly soft.
+            let at = |p: f32| -> (windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector2) {
                 let bend = (p / BEND).clamp(0.0, 1.0);
                 let slide = ((p - BEND) / (1.0 - BEND)).clamp(0.0, 1.0);
                 let y = ys + (ye - ys) * slide;
@@ -1113,21 +1246,24 @@ impl Lamp {
                 let k = bend * g * g * g * (g * (g * 6.0 - 15.0) + 10.0);
                 let w = fw + (tw - fw) * k;
                 let cx = fcx + (tcx - fcx) * k;
-                (v3(cx - w / 2.0, y, 0.0), v3(w / pw as f32, (h + overlap) / rows, 1.0))
+                let shown = rows + (overlap * rows / h.max(0.05)).min(rows);
+                (v3(cx - w / 2.0, y, 0.0), v3(w / pw as f32, h / rows, 1.0), v2(pw as f32, shown))
             };
             let offset = c.CreateVector3KeyFrameAnimation()?;
             let size = c.CreateVector3KeyFrameAnimation()?;
+            let extent = c.CreateVector2KeyFrameAnimation()?;
             for s in 0..=STEPS {
                 let t = s as f32 / STEPS as f32;
-                let (o, z) = at(if path.minimizing { ease(t) } else { restore_path(t) });
+                let (o, z, e) = at(if path.minimizing { ease(t) } else { restore_path(t) });
                 offset.InsertKeyFrameWithEasingFunction(t, o, linear)?;
                 size.InsertKeyFrameWithEasingFunction(t, z, linear)?;
+                extent.InsertKeyFrameWithEasingFunction(t, e, linear)?;
             }
-            let (o, z) = at(if path.minimizing { 0.0 } else { 1.0 });
+            let (o, z, e) = at(if path.minimizing { 0.0 } else { 1.0 });
             strip.SetOffset(o)?;
-            strip.SetSize(v2(pw as f32, rows))?;
+            strip.SetSize(e)?;
             strip.SetScale(z)?;
-            for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Scale", size.cast::<CompositionAnimation>()?)] {
+            for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Scale", size.cast::<CompositionAnimation>()?), ("Size", extent.cast::<CompositionAnimation>()?)] {
                 anim.cast::<KeyFrameAnimation>()?.SetDuration(ms(DURATION_MS))?;
                 strip.StartAnimation(&HSTRING::from(prop), &anim)?;
             }
@@ -1172,10 +1308,11 @@ impl Lamp {
         let (x, y, w, h) = ((win.left - bx) as f32, (win.top - by) as f32, (win.right - win.left) as f32, (win.bottom - win.top) as f32);
         let shadow_box = self.gfx.compositor.CreateContainerVisual()?;
         kids.InsertAtTop(&shadow_box)?;
-        if let Some((spic, _, _, m, off)) = self.shadow_picture(win, w, h)? {
+        if let Some((spic, _, _, m, off)) = self.shadow_picture(win, w, h, snap.dark)? {
             shadow_box.Children()?.InsertAtTop(&self.framed_picture(&spic, x - m, y - m + off, w + 2.0 * m, h + 2.0 * m)?)?;
         }
         *self.shade.borrow_mut() = Some(shadow_box);
+        *self.sharp.borrow_mut() = None;
         kids.InsertAtTop(&self.framed_picture(&picture, x, y, w, h)?)?;
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1205,7 +1342,7 @@ impl Lamp {
         // it bends and shrinks into the icon with the window, and grows back out with it.
         let shadow_box = c.CreateContainerVisual()?;
         kids.InsertAtTop(&shadow_box)?;
-        if let Some((spic, sw, sh, m, off)) = self.shadow_picture(win, ww, wh)? {
+        if let Some((spic, sw, sh, m, off)) = self.shadow_picture(win, ww, wh, snap.dark)? {
             let (kw, kh) = (iw / ww, ih / wh);
             let from = (wx - m, wy - m + off, ww + 2.0 * m, wh + 2.0 * m);
             let to = (ix - m * kw, iy + (off - m) * kh, (ww + 2.0 * m) * kw, (wh + 2.0 * m) * kh);
@@ -1229,6 +1366,9 @@ impl Lamp {
             show.SetDuration(ms(DURATION_MS))?;
             sharp.StartAnimation(&HSTRING::from("Opacity"), &show)?;
             kids.InsertAtTop(&sharp)?;
+            *self.sharp.borrow_mut() = Some(sharp);
+        } else {
+            *self.sharp.borrow_mut() = None;
         }
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1256,7 +1396,7 @@ impl Lamp {
 /// Where the effect window goes: over both the window and its icon.
 fn bounds(win: RECT, icon: RECT) -> (i32, i32, i32, i32) {
     // With room around the window for its shadow.
-    let m = 72;
+    let m = shadow_reach(win);
     let bx = win.left.min(icon.left) - m;
     let by = win.top.min(icon.top) - m;
     (bx, by, win.right.max(icon.right) + m - bx, win.bottom.max(icon.bottom) + m - by)

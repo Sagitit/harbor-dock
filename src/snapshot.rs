@@ -29,6 +29,17 @@ pub struct Snap {
     /// How far the window's visible edges sit inside its window rectangle (left, top, right,
     /// bottom; screen pixels): Windows counts invisible resize borders as part of the window.
     pub inset: (i32, i32, i32, i32),
+    /// A dark-mode window: Windows gives it a darker drop shadow.
+    pub dark: bool,
+    /// Its outermost pixels are a copy of the ones just inside: Windows' thin border line along
+    /// the window's edge isn't in the picture (see `grab`).
+    pub no_border: bool,
+}
+
+/// Does the window ask Windows for a dark title bar and frame (dark mode)?
+fn is_dark(hwnd: HWND) -> bool {
+    let mut on = BOOL(0);
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut on as *mut _ as *mut _, std::mem::size_of::<BOOL>() as u32) }.is_ok() && on.as_bool()
 }
 
 thread_local! {
@@ -117,7 +128,7 @@ fn load(hwnd: HWND) -> Option<Snap> {
         return None;
     }
     let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)).unwrap_or_else(std::time::Instant::now);
-    Some(Snap { pixels: data[12..].to_vec(), w, h, taken: old, inset: guess_inset(hwnd) })
+    Some(Snap { pixels: data[12..].to_vec(), w, h, taken: old, inset: guess_inset(hwnd), dark: is_dark(hwnd), no_border: true })
 }
 
 /// `hwnd` is being minimized: keep its picture sharp on disk too, so it still comes back sharp
@@ -323,7 +334,7 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
                     }
                 }
                 if lit > pixels.len() / 4 / 4 {
-                    result = Some(Snap { pixels, w: tw as u32, h: th as u32, taken: std::time::Instant::now(), inset });
+                    result = Some(Snap { pixels, w: tw as u32, h: th as u32, taken: std::time::Instant::now(), inset, dark: is_dark(hwnd), no_border: !from_screen });
                 }
             }
             SelectObject(small_dc, old_small);
@@ -361,7 +372,7 @@ fn halved(s: &Snap) -> Snap {
             pixels.extend_from_slice(&s.pixels[i..i + 4]);
         }
     }
-    Snap { pixels, w, h, taken: s.taken, inset: s.inset }
+    Snap { pixels, w, h, taken: s.taken, inset: s.inset, dark: s.dark, no_border: s.no_border }
 }
 
 /// The invisible resize borders of a window that can't be asked (minimized): Windows' sizing
