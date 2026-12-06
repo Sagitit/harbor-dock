@@ -416,13 +416,9 @@ impl Gfx {
                 let shade = |d: f32| color([bg[0] + d, bg[1] + d, bg[2] + d, bg[3]]);
                 let badge_colours = info.badge && user.is_none() && matches!(style, IconStyle::Flat | IconStyle::GlassColor | IconStyle::Clay | IconStyle::Skeuo);
                 let fill = match style {
-                    // The dock's own glass (as neumorphism needs the tile made of the surface),
-                    // gently convex: a little lighter to the top left, darker to the bottom right.
-                    IconStyle::Soft if user.is_none() => {
-                        let (hi, lo) = if dark { (0.07, 0.10) } else { (0.40, 0.05) };
-                        gradient(&[stop(0.0, color([1.0, 1.0, 1.0, hi])), stop(0.5, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([0.0, 0.0, 0.0, lo]))], (l, t), (l + ts, t + ts))?
-                    }
-                    IconStyle::Soft => gradient(&[stop(0.0, shade(0.05)), stop(1.0, shade(-0.06))], (l, t), (l + ts, t + ts))?,
+                    // Neumorphism: a solid, matte soft grey, gently convex: a touch lighter to the
+                    // top left, darker to the bottom right.
+                    IconStyle::Soft => gradient(&[stop(0.0, shade(0.035)), stop(1.0, shade(-0.045))], (l, t), (l + ts, t + ts))?,
                     IconStyle::Skeuo if badge_colours => {
                         let c = |v: [f32; 3], d: f32| color([v[0] + d, v[1] + d, v[2] + d, 1.0]);
                         gradient(&[stop(0.0, c(info.badge_top, 0.08)), stop(1.0, c(info.badge_bottom, -0.10))], (l, t), (l, t + ts))?
@@ -453,8 +449,8 @@ impl Gfx {
                 if style == IconStyle::Soft {
                     // Neumorphism: the tile is raised out of the surface it sits on, lit from the
                     // top left: a soft dark shadow to the bottom right and a soft light one to the
-                    // top left (real blurred shadows of the tile's shape). The tile itself is then
-                    // cleared, as it's made of the dock's own glass (see `fill`).
+                    // top left (real blurred shadows of the tile's shape). The solid tile is drawn
+                    // over them.
                     let dist = ts * 0.05;
                     let list = ctx.CreateCommandList()?;
                     let target = ctx.GetTarget()?;
@@ -475,9 +471,6 @@ impl Gfx {
                         fx.SetValue(D2D1_SHADOW_PROP_COLOR.0 as u32, D2D1_PROPERTY_TYPE_VECTOR4, &bytes)?;
                         ctx.DrawImage(&fx.GetOutput()?, Some(&D2D_POINT_2F { x: shift, y: shift }), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                     }
-                    ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-                    ctx.FillGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.0]))?, None::<&ID2D1Brush>);
-                    ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 }
                 // A blurred copy of a shape in one colour, moved by (dx, dy): soft shadows.
                 let blurred = |shape: &ID2D1Geometry, c: [f32; 4], deviation: f32, dx: f32, dy: f32| -> Result<()> {
