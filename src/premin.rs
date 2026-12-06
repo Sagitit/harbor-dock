@@ -28,6 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 static DOWN: Mutex<Option<(isize, POINT, Instant)>> = Mutex::new(None);
 /// Where presses go to be looked at (off the watcher's thread).
 static ASK: Mutex<Option<Sender<(isize, POINT)>>> = Mutex::new(None);
+/// Let go before the press had been looked at (a busy computer): where, and when.
+static EARLY_UP: Mutex<Option<(POINT, Instant)>> = Mutex::new(None);
 
 /// How far the mouse may move between press and release, in pixels, for it to still count as
 /// a click on the button (a caption button is about this wide).
@@ -47,14 +49,34 @@ pub fn start() {
     std::thread::spawn(move || {
         while let Ok((target, pt)) = rx.recv() {
             unsafe {
-                if hit_test(pt) != Some(HTMINBUTTON) {
+                let t0 = Instant::now();
+                let hit = hit_test(pt);
+                if t0.elapsed().as_millis() > 30 {
+                    crate::minanim::log(&format!("minimize button watcher: press looked at in {:?} ({hit:?})", t0.elapsed()));
+                }
+                if hit != Some(HTMINBUTTON) {
                     continue;
                 }
                 crate::minanim::quiet_windows_animation();
-                if GetAncestor(WindowFromPoint(pt), GA_ROOT).0 as isize == target {
-                    if let Ok(mut d) = DOWN.lock() {
-                        *d = Some((target, pt, Instant::now()));
+                let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+                // No cover waiting over this one (it wasn't the window in front): have one built
+                // now, before the button is let go.
+                if root.0 as isize != target && !root.is_invalid() {
+                    crate::premin_pressed(root);
+                }
+                // Already let go (the look took longer than the click): if it was on the button,
+                // the window is about to go: show its cover now, if it's the one waiting.
+                let up = EARLY_UP.lock().ok().and_then(|mut u| u.take());
+                if let Some((at, when)) = up {
+                    let lamp = LAMP_HWND.load(Ordering::Relaxed);
+                    let on_button = (at.x - pt.x).abs() <= SLOP && (at.y - pt.y).abs() <= SLOP && when.elapsed().as_millis() < 500;
+                    if on_button && lamp != 0 && root.0 as isize == STANDBY_TARGET.load(Ordering::Relaxed) {
+                        preshow(root.0 as isize, lamp);
                     }
+                    continue;
+                }
+                if let Ok(mut d) = DOWN.lock() {
+                    *d = Some((root.0 as isize, pt, Instant::now()));
                 }
             }
         }
@@ -84,7 +106,9 @@ unsafe fn hit_test(pt: POINT) -> Option<u32> {
         let ask = |w: HWND| -> Option<u32> {
             let lp = ((pt.y as u32 & 0xFFFF) << 16) | (pt.x as u32 & 0xFFFF);
             let mut hit = 0usize;
-            let ok = SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), LPARAM(lp as isize), SMTO_ABORTIFHUNG, 60, Some(&mut hit));
+            // A busy window may take a while to answer, but it can't minimize before it has
+            // (the same thread does both), so the answer is worth waiting for.
+            let ok = SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), LPARAM(lp as isize), SMTO_ABORTIFHUNG, 300, Some(&mut hit));
             (ok.0 != 0).then_some(hit as u32)
         };
         let under = WindowFromPoint(pt);
@@ -113,16 +137,32 @@ unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
 }
 
+/// The window `h` is about to minimize: show the cover waiting over it, on the effect window
+/// `lamp`.
+fn preshow(h: isize, lamp: isize) {
+    unsafe {
+        let lamp = HWND(lamp as *mut _);
+        let _ = SetLayeredWindowAttributes(lamp, COLORREF(0), 255, LWA_ALPHA);
+        // The dock's thread takes it from here (and hides the cover again if the window doesn't
+        // go after all).
+        let _ = PostMessageW(lamp, WM_APP_LAMP_PRESHOWN, WPARAM(h as usize), LPARAM(0));
+    }
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if code >= 0 {
             let m = wp.0 as u32;
             if m == WM_LBUTTONDOWN || m == WM_LBUTTONUP {
                 let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
+                // (Read again at the let-go: a cover may have been built since the press.)
                 let target = STANDBY_TARGET.load(Ordering::Relaxed);
                 if m == WM_LBUTTONDOWN {
                     if let Ok(mut d) = DOWN.try_lock() {
                         *d = None;
+                    }
+                    if let Ok(mut u) = EARLY_UP.try_lock() {
+                        *u = None;
                     }
                     if let Ok(a) = ASK.try_lock() {
                         if let Some(tx) = a.as_ref() {
@@ -131,15 +171,20 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                 } else {
                     let down = DOWN.try_lock().ok().and_then(|mut d| d.take());
-                    if let Some((h, at, when)) = down {
-                        let lamp = LAMP_HWND.load(Ordering::Relaxed);
-                        // Let go on the button it was pressed on: the window is about to minimize.
-                        if h == target && lamp != 0 && (pt.x - at.x).abs() <= SLOP && (pt.y - at.y).abs() <= SLOP && when.elapsed().as_secs() < 5 {
-                            let lamp = HWND(lamp as *mut _);
-                            let _ = SetLayeredWindowAttributes(lamp, COLORREF(0), 255, LWA_ALPHA);
-                            // The dock's thread takes it from here (and hides the cover again if
-                            // the window doesn't go after all).
-                            let _ = PostMessageW(lamp, WM_APP_LAMP_PRESHOWN, WPARAM(h as usize), LPARAM(0));
+                    match down {
+                        Some((h, at, when)) => {
+                            let lamp = LAMP_HWND.load(Ordering::Relaxed);
+                            // Let go on the button it was pressed on: the window is about to minimize.
+                            if h == target && lamp != 0 && (pt.x - at.x).abs() <= SLOP && (pt.y - at.y).abs() <= SLOP && when.elapsed().as_secs() < 5 {
+                                preshow(h, lamp);
+                            }
+                        }
+                        // The press is still being looked at (or wasn't on a minimize button):
+                        // the look decides when it's done.
+                        None => {
+                            if let Ok(mut u) = EARLY_UP.try_lock() {
+                                *u = Some((pt, Instant::now()));
+                            }
                         }
                     }
                 }

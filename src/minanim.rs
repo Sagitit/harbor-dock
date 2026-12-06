@@ -64,12 +64,11 @@ const SHADOW_FAR_DROP: f32 = 38.7;
 /// How dark the near and far boxes are: dark-mode windows get a darker shadow.
 const SHADOW_LIGHT: (f32, f32) = (0.327, 0.253);
 const SHADOW_DARK: (f32, f32) = (0.795, 0.51);
-/// Windows' thin border line along a window's edge, as it looks over the window (the picture of
-/// the window doesn't have it): how much of which grey, along the top, the sides and the
-/// bottom (where the shadow under it shows through).
-const BORDER_TOP: (f32, f32) = (0.897, 176.0);
-const BORDER_SIDE: (f32, f32) = (0.87, 160.7);
-const BORDER_BOTTOM: (f32, f32) = (0.784, 125.0);
+/// Windows' thin border line along a window's edge (the picture of the window doesn't have
+/// it): a see-through grey, this much of it over whatever is behind the window (its shadow,
+/// the wallpaper), not over the window itself. Measured the same on light and dark windows.
+const BORDER_ALPHA: f32 = 0.43;
+const BORDER_GREY: f32 = 116.0;
 
 /// How far a window's shadow reaches past its edges (screen pixels, with a little room).
 fn shadow_reach(win: RECT) -> i32 {
@@ -293,7 +292,10 @@ pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT, dock: HWND, glass:
         return true;
     }
     let t0 = Instant::now();
-    let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get(target)) else { return false };
+    let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get(target)) else {
+        log(&format!("restore: no picture of the window ({})", restored_rect(target).is_some()));
+        return false;
+    };
     // What's behind the window's spot (and its shadow), before anything changes there.
     let area = cover_area(win);
     // Not while an effect is still on the screen (the window still pouring into its icon, when
@@ -347,6 +349,19 @@ pub const WM_APP_LAMP_PRESHOWN: u32 = WM_APP + 42;
 /// watcher, which runs on a thread of its own.
 pub static STANDBY_TARGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 pub static LAMP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Posted to the effect window when the graphics have taken the cover a window coming back
+/// is to return under (WPARAM: how long that took, in milliseconds).
+pub const WM_APP_LAMP_COMMITTED: u32 = WM_APP + 43;
+
+/// The cover for a window coming back has reached the graphics: a screen refresh more for it
+/// to be on the screen, then the window comes back under it.
+pub fn on_committed(lamp: HWND, waited_ms: usize) {
+    log(&format!("restore: cover on the screen after {waited_ms} ms"));
+    unsafe {
+        SetTimer(lamp, TIMER_EARLY, 17, None);
+    }
+}
 
 /// The minimize-button watcher showed the waiting cover: if the window hasn't gone shortly
 /// (the click didn't minimize it after all), the cover goes invisible again.
@@ -404,6 +419,7 @@ pub fn stand_by(engine: &Rc<Engine>, target: HWND) {
     let spot = crate::dock::icon_spot(target);
     let snap = snapshot::get(target).filter(|s| s.taken.elapsed().as_millis() < 1000);
     let (true, Some(place), Some(icon), Some(snap)) = (usable, place_now(target), spot, snap) else {
+        log(&format!("stand by: no (usable {usable}, icon {}, picture {})", spot.is_some(), snapshot::get(target).map(|s| format!("{:?} old", s.taken.elapsed())).unwrap_or("none".into())));
         return stand_down_all();
     };
     LAMP.with(|l| {
@@ -905,6 +921,16 @@ impl Lamp {
     fn take_standby(&mut self, target: HWND, place: RECT, icon: RECT) -> bool {
         let fits = self.standby.as_ref().is_some_and(|s| s.target == target.0 as isize && s.place == place && s.icon == icon && s.snap.taken.elapsed().as_millis() < 5000);
         if !fits {
+            log(&match self.standby.as_ref() {
+                None => "minimize: no cover waiting".to_string(),
+                Some(s) => format!(
+                    "minimize: cover waiting doesn't fit (same window {}, place {}, icon {}, picture {:?} old)",
+                    s.target == target.0 as isize,
+                    s.place == place,
+                    s.icon == icon,
+                    s.snap.taken.elapsed()
+                ),
+            });
             return false;
         }
         let Some(s) = self.standby.take() else { return false };
@@ -996,6 +1022,7 @@ impl Lamp {
         for y in y0..y1 {
             px[(y * w + x0) * 4..(y * w + x1) * 4].fill(0);
         }
+        let (lamp, t0) = (self.hwnd.0 as isize, Instant::now());
         let Some((bd, gfx)) = self.backdrop(engine) else { return false };
         let bd = *bd;
         let shown = (|| -> Result<()> {
@@ -1018,8 +1045,23 @@ impl Lamp {
             let _ = SetWindowPos(bd, HWND_TOPMOST, area.left, area.top, w as i32, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             // Under the dock, so the dock stays live (and over everything else).
             let _ = SetWindowPos(bd, dock, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-            // A moment for the cover to reach the screen before the window comes back under it.
-            SetTimer(self.hwnd, TIMER_EARLY, 34, None);
+        }
+        // The window comes back under the cover only once the cover is on the screen: once the
+        // graphics have taken it (then a screen refresh more). A fixed wait wasn't always enough:
+        // with the graphics card busy (a big browser window), the window showed by itself for a
+        // moment, then vanished under the cover as that arrived late, then poured out.
+        let waiting = gfx.compositor.RequestCommitAsync().and_then(|op| {
+            op.SetCompleted(&windows::Foundation::AsyncActionCompletedHandler::new(move |_, _| {
+                unsafe {
+                    let _ = PostMessageW(HWND(lamp as *mut _), WM_APP_LAMP_COMMITTED, WPARAM(t0.elapsed().as_millis() as usize), LPARAM(0));
+                }
+                Ok(())
+            }))
+        });
+        if waiting.is_err() {
+            unsafe {
+                SetTimer(HWND(lamp as *mut _), TIMER_EARLY, 34, None);
+            }
         }
         self.early = self.pending.take();
         true
@@ -1049,25 +1091,25 @@ impl Lamp {
             return px;
         }
         let border = snap.no_border;
-        // A pixel of the window, `line` of it covered by the border (`look`: how much of which
-        // grey) and `keep` of it there at all (cut away at a rounded corner).
-        let paint = |px: &mut [u8], i: usize, line: f32, keep: f32, look: (f32, f32)| {
-            let (alpha, grey) = look;
+        // A pixel of the window: `keep` of it there at all (cut away at a rounded corner), and
+        // `line` of that the see-through border instead of the window (premultiplied).
+        let paint = |px: &mut [u8], i: usize, line: f32, keep: f32| {
             let inner = (keep - line).max(0.0);
             for c in 0..3 {
                 let v = snap.pixels[i + c] as f32;
-                px[i + c] = (v * inner + (v * (1.0 - alpha) + grey * alpha) * line).round().clamp(0.0, 255.0) as u8;
+                px[i + c] = (v * inner + BORDER_GREY * BORDER_ALPHA * line).round().clamp(0.0, 255.0) as u8;
             }
-            px[i + 3] = (snap.pixels[i + 3] as f32 * keep).round() as u8;
+            px[i + 3] = (snap.pixels[i + 3] as f32 * inner + 255.0 * BORDER_ALPHA * line).round().clamp(0.0, 255.0) as u8;
         };
         if border {
             for x in 0..w {
-                paint(&mut px, x * 4, 1.0, 1.0, BORDER_TOP);
-                paint(&mut px, ((h - 1) * w + x) * 4, 1.0, 1.0, BORDER_BOTTOM);
+                for y in [0, h - 1] {
+                    paint(&mut px, (y * w + x) * 4, 1.0, 1.0);
+                }
             }
             for y in 1..h - 1 {
                 for x in [0, w - 1] {
-                    paint(&mut px, (y * w + x) * 4, 1.0, 1.0, BORDER_SIDE);
+                    paint(&mut px, (y * w + x) * 4, 1.0, 1.0);
                 }
             }
         }
@@ -1087,12 +1129,8 @@ impl Lamp {
                 if keep >= 1.0 && line <= 0.0 {
                     continue;
                 }
-                // Round the corner, the line turns from the side's look to the top's or bottom's.
-                let t = fy / (fx + fy);
-                let mix = |a: (f32, f32), b: (f32, f32)| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-                let (top, bottom) = (mix(BORDER_SIDE, BORDER_TOP), mix(BORDER_SIDE, BORDER_BOTTOM));
-                for (x, y, look) in [(dx, dy, top), (w - 1 - dx, dy, top), (dx, h - 1 - dy, bottom), (w - 1 - dx, h - 1 - dy, bottom)] {
-                    paint(&mut px, (y * w + x) * 4, line, keep, look);
+                for (x, y) in [(dx, dy), (w - 1 - dx, dy), (dx, h - 1 - dy), (w - 1 - dx, h - 1 - dy)] {
+                    paint(&mut px, (y * w + x) * 4, line, keep);
                 }
             }
         }

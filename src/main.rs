@@ -109,6 +109,17 @@ fn controller() -> HWND {
     HWND(CONTROLLER_HWND.load(Ordering::Relaxed) as *mut _)
 }
 
+/// Posted to the controller by the minimize-button watcher (from its own thread): the minimize
+/// button of the window in WPARAM is held down, and no cover is waiting over it.
+pub const WM_APP_PREMIN_PRESSED: u32 = WM_APP + 23;
+
+/// The minimize button of `hwnd` was just pressed (see `WM_APP_PREMIN_PRESSED`).
+pub fn premin_pressed(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(controller(), WM_APP_PREMIN_PRESSED, WPARAM(hwnd.0 as usize), LPARAM(0));
+    }
+}
+
 /// Takes a picture of the window in front soon (see TIMER_SNAP), instead of at the next round.
 pub fn snap_soon() {
     unsafe {
@@ -245,6 +256,10 @@ extern "system" fn lamp_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             minanim::on_build();
             LRESULT(0)
         }
+        minanim::WM_APP_LAMP_COMMITTED => {
+            minanim::on_committed(hwnd, wp.0);
+            LRESULT(0)
+        }
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -342,8 +357,25 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // ready over the window with it.
             match (snapshot::take_ready(), ENGINE.with(|e| e.borrow().clone())) {
                 (Some((w, true)), Some(engine)) if unsafe { GetForegroundWindow() } == w => minanim::stand_by(&engine, w),
-                (Some(_), _) => minanim::stand_down_all(),
+                (Some((w, got)), _) => {
+                    minanim::log(&format!("fresh picture of {:x}: {}", w.0 as isize, if got { "no longer in front" } else { "failed" }));
+                    minanim::stand_down_all()
+                }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_PREMIN_PRESSED => {
+            // A minimize button is held down on a window with no cover waiting (it wasn't the
+            // window in front: a click on another window, a recorder's toolbar, a menu had the
+            // focus). Take its picture and build the cover now, while the button is still down:
+            // otherwise the window would start to go, Windows' own fade showing, before a cover
+            // could be built.
+            let w = HWND(wp.0 as *mut _);
+            if minanim::enabled() && unsafe { IsWindow(w).as_bool() && !IsIconic(w).as_bool() } && snapshot::capture(w) {
+                if let Some(engine) = ENGINE.with(|e| e.borrow().clone()) {
+                    minanim::stand_by(&engine, w);
+                }
             }
             LRESULT(0)
         }

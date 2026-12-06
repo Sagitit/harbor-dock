@@ -1674,8 +1674,11 @@ impl Dock {
                 if crate::minanim::restore(&self.gfx.engine(), hwnd, r, self.hwnd, self.glass_rect()) {
                     return;
                 }
+            } else {
+                crate::minanim::log("bring back: no icon for the window");
             }
         }
+        crate::minanim::log(&format!("bring back {:x}: plain (minimized {})", hwnd.0 as isize, unsafe { IsIconic(hwnd) }.as_bool()));
         apps::activate(hwnd);
     }
 
@@ -1715,7 +1718,18 @@ impl Dock {
             let _ = GetCursorPos(&mut pt);
         }
         let dock_top = wr.top + (m.win_h - m.plate_h) as i32;
-        crate::menu::run(&self.gfx.engine(), self.hwnd, entries, centre_x.unwrap_or(pt.x), dock_top)
+        let (engine, hwnd) = (self.gfx.engine(), self.hwnd);
+        // The clock keeps ticking while the menu is open.
+        crate::menu::run_ticking(&engine, hwnd, entries, centre_x.unwrap_or(pt.x), dock_top, &mut |id| {
+            if id != TIMER_STATUS {
+                return false;
+            }
+            unsafe {
+                let _ = KillTimer(hwnd, id);
+            }
+            self.on_status_timer();
+            true
+        })
     }
 
     fn show_menu(&mut self, item: Option<usize>) {

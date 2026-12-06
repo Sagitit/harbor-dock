@@ -153,6 +153,13 @@ pub fn is_open() -> bool {
 /// pixels), and waits until something is picked (its id) or the menu is dismissed (None).
 /// `owner` is the dock's window (for its DPI).
 pub fn run(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre_x: i32, dock_top: i32) -> Option<usize> {
+    run_ticking(engine, owner, entries, centre_x, dock_top, &mut |_| false)
+}
+
+/// Like `run`, but the owner's timers that go off meanwhile are offered to `on_owner_timer`
+/// first (it returns true if it took one): the dock is busy showing the menu and can't take
+/// them the usual way, and its clock would stop.
+pub fn run_ticking(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre_x: i32, dock_top: i32, on_owner_timer: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
     if WIN.with(|w| w.borrow().is_none()) {
         let m = create(engine)?;
         WIN.with(|w| *w.borrow_mut() = Some(m));
@@ -192,6 +199,9 @@ pub fn run(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre_x: i32,
             unsafe { PostQuitMessage(msg.wParam.0 as i32) };
             finish(None);
             break None;
+        }
+        if msg.message == WM_TIMER && msg.hwnd == owner && on_owner_timer(msg.wParam.0) {
+            continue;
         }
         unsafe {
             let _ = TranslateMessage(&msg);
