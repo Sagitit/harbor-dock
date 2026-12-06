@@ -737,3 +737,21 @@ unsafe fn icon_raw(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {
         Some((px, w as u32, h as u32))
     }
 }
+
+/// Shows Harbor Dock's own icon (number `uid`) next to the clock rather than among the hidden
+/// icons, in Windows' list (as if you had dragged it there). False if Windows hasn't listed the
+/// icon yet (it does a moment after the icon first appears).
+pub fn promote_own(uid: u32) -> bool {
+    use windows::Win32::System::Registry::*;
+    let Ok(me) = std::env::current_exe() else { return false };
+    let me = me.to_string_lossy().to_string();
+    let settings = read_settings();
+    let Some(s) = settings.iter().find(|s| s.exe.eq_ignore_ascii_case(&me) && s.uid == Some(uid)) else { return false };
+    unsafe {
+        let path = HSTRING::from(format!("Control Panel\\NotifyIconSettings\\{}", s.sub));
+        let v = 1u32;
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &path, w!("IsPromoted"), REG_DWORD.0, Some(&v as *const _ as *const _), 4);
+    }
+    refresh_promotions();
+    true
+}

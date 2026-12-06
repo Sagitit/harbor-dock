@@ -28,6 +28,7 @@ mod notes;
 mod ghost;
 mod overflow;
 mod quick;
+mod trayicon;
 mod settings;
 mod setup;
 mod status;
@@ -112,6 +113,12 @@ fn controller() -> HWND {
 /// Posted to the controller by the minimize-button watcher (from its own thread): the minimize
 /// button of the window in WPARAM is held down, and no cover is waiting over it.
 pub const WM_APP_PREMIN_PRESSED: u32 = WM_APP + 23;
+/// Sent to the controller window: a click on Harbor Dock's own tray icon.
+const WM_APP_OWN_TRAY: u32 = WM_APP + 24;
+/// Controller timer: put Harbor Dock's own tray icon next to the clock, the first time.
+const TIMER_OWN_TRAY: usize = 40;
+/// How many times we've waited for Windows to list our own tray icon.
+static OWN_TRAY_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The minimize button of `hwnd` was just pressed (see `WM_APP_PREMIN_PRESSED`).
 pub fn premin_pressed(hwnd: HWND) {
@@ -328,6 +335,17 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     SMART_PENDING.store(false, Ordering::Relaxed);
                     for_each_dock(|d| d.update_smart_hide());
                 }
+                TIMER_OWN_TRAY => {
+                    // Once Windows has listed the new icon, show it next to the clock (only the
+                    // first time: after that it stays where you put it).
+                    if tray::promote_own(trayicon::UID) {
+                        let _ = std::fs::write(config::config_dir().join("tray-icon-placed"), "");
+                    } else if OWN_TRAY_TRIES.fetch_add(1, Ordering::Relaxed) < 20 {
+                        unsafe {
+                            SetTimer(hwnd, TIMER_OWN_TRAY, 1500, None);
+                        }
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -344,6 +362,19 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_APP_OPEN_SETTINGS => {
             if let Some(engine) = ENGINE.with(|e| e.borrow().clone()) {
                 settings::open(&engine);
+            }
+            LRESULT(0)
+        }
+        WM_APP_OWN_TRAY => {
+            match trayicon::on_message(hwnd, wp, lp) {
+                Some(trayicon::Action::Settings) => unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                },
+                Some(trayicon::Action::Setup) => unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_OPEN_SETUP, WPARAM(0), LPARAM(0));
+                },
+                Some(trayicon::Action::Quit) => unsafe { PostQuitMessage(0) },
+                None => {}
             }
             LRESULT(0)
         }
@@ -410,6 +441,8 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => unsafe {
             // Explorer restarted and brought a fresh taskbar: hide it again once it's settled.
             SetTimer(hwnd, TIMER_TASKBAR, 500, None);
+            // And put Harbor Dock's own icon back in its tray.
+            trayicon::add(hwnd, WM_APP_OWN_TRAY);
             LRESULT(0)
         },
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -672,6 +705,11 @@ fn main() {
             // Show the tray icons in the dock: apps now tell the dock about them too.
             tray::start(ctl, WM_APP_TRAY);
         }
+        // Harbor Dock's own tray icon: click it for Settings.
+        trayicon::add(ctl, WM_APP_OWN_TRAY);
+        if !config::config_dir().join("tray-icon-placed").exists() {
+            SetTimer(ctl, TIMER_OWN_TRAY, 1500, None);
+        }
         // Keep a fresh picture of the window in front from the start (not only once another
         // window comes to the front): the magic lamp starts from it.
         SetTimer(ctl, TIMER_SNAP, 700, None);
@@ -703,6 +741,7 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        trayicon::remove(ctl);
         DOCKS.with(|d| d.borrow_mut().clear());
         tray::stop();
         // Always give the taskbar back on the way out.

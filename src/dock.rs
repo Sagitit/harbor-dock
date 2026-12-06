@@ -501,6 +501,15 @@ impl Dock {
         sprite.SetSize(v2(m.base, m.base))?;
         if let Some(surface) = self.icon_surface(&spec.icon_paths) {
             sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
+            // A picture with a margin for its shadows (soft 3D) overhangs the icon's spot by it.
+            let px = self.icon_cache_px;
+            let size = surface.Size().map(|s| s.Width).unwrap_or(px);
+            if px > 0.0 && size > px + 0.5 {
+                let k = size / px;
+                let over = m.base * (k - 1.0) / 2.0;
+                sprite.SetSize(v2(m.base * k, m.base * k))?;
+                sprite.SetOffset(v3(-over, -over, 0.0))?;
+            }
         }
         slot.Children()?.InsertAtTop(&sprite)?;
         // The running-app mark: up to three dots (or bars), one per open window, centred under
@@ -1812,9 +1821,11 @@ impl Dock {
             let down = c.CreateCubicBezierEasingFunction(v2(0.45, 0.0), v2(0.75, 0.35))?;
             let h = m.base * 0.38;
             let frames = [(0.18, -h, &up), (0.36, 0.0, &down), (0.54, -h * 0.55, &up), (0.72, 0.0, &down), (0.84, -h * 0.15, &up), (1.0, 0.0, &down)];
-            a.InsertKeyFrame(0.0, v3(0.0, 0.0, 0.0))?;
+            // From where the picture rests (it may overhang its spot: see make_item).
+            let o = self.items[i].sprite.Offset()?;
+            a.InsertKeyFrame(0.0, o)?;
             for (t, y, e) in frames {
-                a.InsertKeyFrameWithEasingFunction(t, v3(0.0, y, 0.0), e)?;
+                a.InsertKeyFrameWithEasingFunction(t, v3(o.X, o.Y + y, o.Z), e)?;
             }
             a.SetDuration(ms(1300))?;
             self.items[i].sprite.StartAnimation(&HSTRING::from("Offset"), &a)?;

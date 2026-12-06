@@ -355,7 +355,11 @@ impl Gfx {
     /// in one of the styles (flat, glass, soft 3D…). Icons that already fill a square are
     /// trimmed to the tile; others sit centred on it.
     fn tiled_icon(&self, pixels: &[u8], w: u32, h: u32, px: f32, shape: IconShape, tile: Option<(u8, u8, u8, u8)>, style: IconStyle, info: &IconInfo) -> Result<CompositionDrawingSurface> {
-        let surface = self.new_surface(px, px)?;
+        // Soft 3D's shadows spill past the tile: the picture gets a margin of its own for them,
+        // so the tile stays as big as in the other styles (the dock sees the bigger picture and
+        // lets it overhang the icon's spot by as much).
+        let spill = (px * if matches!(style, IconStyle::Soft | IconStyle::Clay) { 0.12 } else { 0.0 }).round();
+        let surface = self.new_surface(px + spill * 2.0, px + spill * 2.0)?;
         let (dark, accent) = crate::settings::theme();
         let accent = [accent.r, accent.g, accent.b];
         unsafe {
@@ -365,9 +369,8 @@ impl Gfx {
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
-                // Soft 3D needs room around the tile for its shadow and highlight.
-                let inset = (px * if matches!(style, IconStyle::Soft | IconStyle::Clay) { 0.10 } else { 0.04 }).round();
-                let (l, t) = (off.x as f32 + inset, off.y as f32 + inset);
+                let inset = (px * 0.04).round();
+                let (l, t) = (off.x as f32 + spill + inset, off.y as f32 + spill + inset);
                 let ts = px - inset * 2.0;
                 let factory = ctx.GetFactory()?;
                 let outline = |l: f32, t: f32, ts: f32| -> Result<ID2D1Geometry> {
