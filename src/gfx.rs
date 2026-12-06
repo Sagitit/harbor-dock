@@ -407,7 +407,7 @@ impl Gfx {
                 let bg = user.unwrap_or(match style {
                     IconStyle::Glass => if dark { [1.0, 1.0, 1.0, 0.10] } else { [1.0, 1.0, 1.0, 0.30] },
                     IconStyle::Soft => if dark { [0.20, 0.21, 0.24, 1.0] } else { [0.90, 0.91, 0.94, 1.0] },
-                    IconStyle::Mono => if dark { [0.11, 0.11, 0.12, 1.0] } else { [0.96, 0.96, 0.97, 1.0] },
+                    IconStyle::Mono => if dark { [0.13, 0.13, 0.14, 1.0] } else { [0.97, 0.97, 0.98, 1.0] },
                     // Material You (Android's themed icons): a tone of the Windows accent colour,
                     // pastel in light mode and deep in dark mode.
                     IconStyle::Material => if dark { mix(accent, [0.06, 0.06, 0.08], 0.62) } else { mix(accent, [1.0, 1.0, 1.0], 0.72) },
@@ -445,7 +445,9 @@ impl Gfx {
                         let c = |v: [f32; 3]| color([v[0], v[1], v[2], 1.0]);
                         gradient(&[stop(0.0, c(info.badge_top)), stop(1.0, c(info.badge_bottom))], (l, t), (l, t + ts))?
                     }
-                    IconStyle::Glass | IconStyle::Mono | IconStyle::Material => gradient(&[stop(0.0, shade(0.02)), stop(1.0, shade(-0.02))], (l, t), (l, t + ts))?,
+                    // Monochrome: lit softly from above, like Apple's dark icons.
+                    IconStyle::Mono => if dark { gradient(&[stop(0.0, shade(0.08)), stop(1.0, shade(-0.05))], (l, t), (l, t + ts))? } else { gradient(&[stop(0.0, shade(0.03)), stop(1.0, shade(-0.06))], (l, t), (l, t + ts))? },
+                    IconStyle::Glass | IconStyle::Material => gradient(&[stop(0.0, shade(0.02)), stop(1.0, shade(-0.02))], (l, t), (l, t + ts))?,
                     _ => gradient(&[stop(0.0, shade(0.05)), stop(1.0, shade(-0.05))], (l, t), (l, t + ts))?,
                 };
                 if style == IconStyle::Soft {
@@ -495,7 +497,9 @@ impl Gfx {
                 };
                 if style == IconStyle::Clay {
                     // Soft 3D clay: the cushion's soft shadow on the dock, below it.
-                    blurred(&geom, [0.0, 0.0, 0.0, if dark { 0.55 } else { 0.30 }], ts * 0.035, 0.0, ts * 0.04)?;
+                    // In a deep tone of its own colour, as clay's shadows are.
+                    let d = |v: f32| v * 0.25;
+                    blurred(&geom, [d(bg[0]), d(bg[1]), d(bg[2]), if dark { 0.75 } else { 0.45 }], ts * 0.045, 0.0, ts * 0.05)?;
                 }
                 ctx.FillGeometry(&geom, &fill, None::<&ID2D1Brush>);
                 if style == IconStyle::Clay {
@@ -520,8 +524,24 @@ impl Gfx {
                         None::<&ID2D1Layer>,
                     );
                     let result = (|| -> Result<()> {
-                        blurred(&frame, [0.0, 0.0, 0.0, 0.42], ts * 0.06, 0.0, -ts * 0.05)?;
-                        blurred(&frame, [1.0, 1.0, 1.0, 0.50], ts * 0.05, 0.0, ts * 0.045)?;
+                        // Shade up from the bottom edge, in a deeper tone of the tile's colour.
+                        let d = |v: f32| v * 0.35;
+                        blurred(&frame, [d(bg[0]), d(bg[1]), d(bg[2]), 0.60], ts * 0.07, -ts * 0.015, -ts * 0.06)?;
+                        // Light down from the top edge: a wide glow and a crisper rim.
+                        blurred(&frame, [1.0, 1.0, 1.0, 0.55], ts * 0.06, ts * 0.015, ts * 0.05)?;
+                        blurred(&frame, [1.0, 1.0, 1.0, 0.45], ts * 0.015, ts * 0.008, ts * 0.018)?;
+                        // A soft glow where the light falls, toward the top left.
+                        let glow = ctx.CreateRadialGradientBrush(
+                            &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                                center: D2D_POINT_2F { x: l + ts * 0.32, y: t + ts * 0.24 },
+                                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                                radiusX: ts * 0.5,
+                                radiusY: ts * 0.4,
+                            },
+                            None,
+                            &rt.CreateGradientStopCollection(&[stop(0.0, color([1.0, 1.0, 1.0, 0.22])), stop(1.0, color([1.0, 1.0, 1.0, 0.0]))], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?,
+                        )?;
+                        ctx.FillGeometry(&geom, &glow, None::<&ID2D1Brush>);
                         Ok(())
                     })();
                     ctx.PopLayer();
@@ -548,7 +568,7 @@ impl Gfx {
                 let restyled;
                 let source: &[u8] = match style {
                     IconStyle::Mono | IconStyle::Material => {
-                        restyled = mono_pixels(pixels, ink, info);
+                        restyled = mono_pixels(pixels, w, ink, info, style == IconStyle::Mono, seen <= 0.5);
                         &restyled
                     }
                     IconStyle::Glass | IconStyle::GlassColor | IconStyle::Soft | IconStyle::Clay | IconStyle::Skeuo => {
@@ -671,6 +691,21 @@ impl Gfx {
                     IconStyle::Soft => lit_edges(if dark { 0.14 } else { 0.85 }, if dark { 0.30 } else { 0.12 }, line)?,
                     // The cushion's own shading is its edge.
                     IconStyle::Clay => {}
+                    IconStyle::Mono => {
+                        // Like Apple's dark and tinted icons: a fine rim catching the light along
+                        // the top, fading down the sides, with a faint outline to keep the tile
+                        // apart from the dock.
+                        let (top, low) = if luminance([bg[0], bg[1], bg[2]]) > 0.5 { (0.9, 0.0) } else { (0.24, 0.05) };
+                        let d = line * 0.5;
+                        let rim = gradient(
+                            &[stop(0.0, color([1.0, 1.0, 1.0, top])), stop(0.35, color([1.0, 1.0, 1.0, top * 0.25])), stop(0.7, color([1.0, 1.0, 1.0, 0.0])), stop(1.0, color([1.0, 1.0, 1.0, low]))],
+                            (l, t),
+                            (l, t + ts),
+                        )?;
+                        ctx.DrawGeometry(&outline(l + d, t + d, ts - d * 2.0)?, &rim, line, None::<&ID2D1StrokeStyle>);
+                        let edge = if luminance([bg[0], bg[1], bg[2]]) > 0.5 { color([0.0, 0.0, 0.0, 0.12]) } else { color([0.0, 0.0, 0.0, 0.35]) };
+                        ctx.DrawGeometry(&geom, &solid(edge)?, line * 0.75, None::<&ID2D1StrokeStyle>);
+                    }
                     // A bevelled edge.
                     IconStyle::Skeuo => {
                         lit_edges(0.45, 0.40, line * 2.0)?;
@@ -1515,25 +1550,52 @@ impl IconStyle {
 
 /// An icon turned into a single-colour glyph (premultiplied BGRA): its own shape for a loose
 /// icon, or for a full-square one (or a badge) the part that stands out from its background.
-fn mono_pixels(px: &[u8], ink: [f32; 3], info: &IconInfo) -> Vec<u8> {
+/// With `tones` (monochrome, like Apple's tinted icons) it keeps its inner detail: a loose
+/// icon's parts get stronger or fainter ink by how light they are (lighter parts stronger on a
+/// dark tile, darker parts on a light one), and the ink fades a little toward the bottom.
+fn mono_pixels(px: &[u8], w: u32, ink: [f32; 3], info: &IconInfo, tones: bool, dark: bool) -> Vec<u8> {
+    let w = w as usize;
     let cut = info.full_bleed || info.badge;
     let edge = luminance(info.edge);
+    let [_, by0, _, by1] = info.bbox;
+    let unmul = |p: &[u8], a: f32| [p[2] as f32 / 255.0 / a, p[1] as f32 / 255.0 / a, p[0] as f32 / 255.0 / a];
+    // How light the icon's solid parts range, so its tones can be spread over it.
+    let (mut lo, mut hi) = (1.0f32, 0.0f32);
+    if tones && !cut {
+        for p in px.chunks_exact(4) {
+            let a = p[3] as f32 / 255.0;
+            if a > 0.5 {
+                let l = luminance(unmul(p, a));
+                lo = lo.min(l);
+                hi = hi.max(l);
+            }
+        }
+    }
+    let spread = hi - lo > 0.15;
+    let bottom = if dark { [ink[0] * 0.80, ink[1] * 0.80, ink[2] * 0.80] } else { [ink[0] + 0.14, ink[1] + 0.14, ink[2] + 0.14] };
     let mut out = vec![0u8; px.len()];
-    for (o, p) in out.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+    for (i, (o, p)) in out.chunks_exact_mut(4).zip(px.chunks_exact(4)).enumerate() {
         let a = p[3] as f32 / 255.0;
         if a <= 0.0 {
             continue;
         }
+        let f = (((i / w.max(1)) as f32 - by0) / (by1 - by0).max(1.0)).clamp(0.0, 1.0);
         let k = if cut {
-            // Unpremultiply to compare its colour with the background's.
-            let c = [p[2] as f32 / 255.0 / a, p[1] as f32 / 255.0 / a, p[0] as f32 / 255.0 / a];
-            a * ((luminance(c) - edge).abs() * 3.5).clamp(0.0, 1.0)
+            // A badge's background may fade from top to bottom (Steam's): compare with it at
+            // this height, or part of the fade would count as glyph.
+            let back = if info.badge { luminance(info.badge_top) + (luminance(info.badge_bottom) - luminance(info.badge_top)) * f } else { edge };
+            // Ignoring slight differences, the last trace of a fading background.
+            a * (((luminance(unmul(p, a)) - back).abs() - 0.06) * 3.8).clamp(0.0, 1.0)
+        } else if spread {
+            let t = ((luminance(unmul(p, a)) - lo) / (hi - lo)).clamp(0.0, 1.0);
+            a * (0.5 + 0.5 * if dark { t } else { 1.0 - t })
         } else {
             a
         };
-        o[0] = (ink[2] * k * 255.0).round() as u8;
-        o[1] = (ink[1] * k * 255.0).round() as u8;
-        o[2] = (ink[0] * k * 255.0).round() as u8;
+        let ink = if tones { [ink[0] + (bottom[0] - ink[0]) * f, ink[1] + (bottom[1] - ink[1]) * f, ink[2] + (bottom[2] - ink[2]) * f] } else { ink };
+        o[0] = (ink[2].clamp(0.0, 1.0) * k * 255.0).round() as u8;
+        o[1] = (ink[1].clamp(0.0, 1.0) * k * 255.0).round() as u8;
+        o[2] = (ink[0].clamp(0.0, 1.0) * k * 255.0).round() as u8;
         o[3] = (k * 255.0).round() as u8;
     }
     out
@@ -1546,7 +1608,7 @@ fn mono_pixels(px: &[u8], ink: [f32; 3], info: &IconInfo) -> Vec<u8> {
 /// - soft 3D: see `soft_pixels`;
 /// - 3D: the whole icon, its glyph raised, shaded and glossy, casting a shadow.
 /// Premultiplied BGRA, the same size as the icon.
-fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, _surface: [f32; 3], dark: bool) -> Vec<u8> {
+fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, surface: [f32; 3], dark: bool) -> Vec<u8> {
     let (w, h) = (w as usize, h as usize);
     let n = w * h;
     let cut = info.full_bleed || info.badge;
@@ -1580,7 +1642,7 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
         return soft_pixels(&col, &mask, w, h, size, dark);
     }
     if style == IconStyle::Clay {
-        return clay_pixels(&col, &alpha, &mask, w, h, size, cut, info.edge);
+        return clay_pixels(&col, &alpha, &mask, w, h, size, cut, surface);
     }
     if matches!(style, IconStyle::Glass | IconStyle::GlassColor) {
         return glass_pixels(&col, &alpha, &mask, w, h, size, by0, by1 - by0, cut, style == IconStyle::GlassColor, dark);
@@ -1827,26 +1889,32 @@ fn soft_pixels(col: &[[f32; 3]], mask: &[f32], w: usize, h: usize, size: f32, da
 }
 
 /// Soft 3D (clay): the glyph inflated like a soft cushion of clay, lit from above (a little from the
-/// left). A wide blur of the glyph is its height, so it bulges most in the middle of each stroke;
-/// faces turned to the light are lighter, those turned away shaded, in a deeper tone of its own
-/// colour (a white glyph on a coloured tile picks up a little of the tile's colour, `back`, in its
-/// shade, as light bounces off the tile). It sits on the tile over a soft shadow. A full-square
-/// icon keeps only its glyph (the tile stands in for its background). Premultiplied BGRA.
+/// left). A wide blur of the glyph is its height, so it bulges most in the middle of each stroke:
+/// - faces turned to the light are lighter, with a soft sheen where they face it squarely;
+/// - those turned away are shaded in a deeper tone of its own colour (a full-square icon's glyph
+///   picks up some of the tile's colour, `back`, there, as light bounces off the tile);
+/// - its edges, where it curves down onto the tile, a little darker all round.
+/// It sits on the tile over a soft shadow in a deep tone of the tile's colour. A full-square icon
+/// keeps only its glyph (the tile stands in for its background). Premultiplied BGRA.
 #[allow(clippy::too_many_arguments)]
 fn clay_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize, size: f32, cut: bool, back: [f32; 3]) -> Vec<u8> {
     let n = w * h;
     let px = |f: f32| (size * f).round().max(1.0) as usize;
-    let (rp, rsh, drop) = (px(0.05), px(0.035), px(0.035));
+    // Big enough to still show once the icon is shrunk to dock size.
+    let (rp, rsh, drop) = (px(0.075), px(0.05), px(0.05));
     let height = blur(&blur(mask, w, h, rp), w, h, rp);
     let shadow = blur(&blur(mask, w, h, rsh), w, h, rsh);
     // Undo the blur's spreading, so the steepest slope is about 1, then puff it up.
-    let k = (2 * rp + 1) as f32 / 2.0 * 1.6;
-    let (lx, ly, lz) = {
-        let (x, y, z) = (-0.3f32, -0.9f32, 1.0f32);
+    let k = (2 * rp + 1) as f32 / 2.0 * 1.8;
+    let norm = |x: f32, y: f32, z: f32| {
         let len = (x * x + y * y + z * z).sqrt();
         (x / len, y / len, z / len)
     };
+    let (lx, ly, lz) = norm(-0.35, -0.9, 1.0);
+    // Half way between the light and the eye: where the sheen is brightest.
+    let (hx, hy, hz) = norm(lx, ly, lz + 1.0);
     let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    let shade = [back[0] * 0.30, back[1] * 0.30, back[2] * 0.30];
     let mut out = vec![0u8; n * 4];
     for y in 0..h {
         for x in 0..w {
@@ -1854,29 +1922,34 @@ fn clay_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize
             let m = mask[i];
             let g = if cut { m } else { alpha[i] };
             let s = if y >= drop { shadow[(y - drop) * w + x] } else { 0.0 };
-            let sa = s * 0.40 * (1.0 - g);
+            let sa = s * 0.55 * (1.0 - g);
             if g <= 0.0 && sa <= 0.0 {
                 continue;
             }
             let gx = (height[y * w + (x + 1).min(w - 1)] - height[y * w + x.saturating_sub(1)]) * k;
             let gy = (height[(y + 1).min(h - 1) * w + x] - height[y.saturating_sub(1) * w + x]) * k;
-            let (nx, ny) = (-gx, -gy);
-            let len = (nx * nx + ny * ny + 1.0).sqrt();
+            let (nx, ny, nz) = norm(-gx, -gy, 1.0);
             // How much more (or less) this spot faces the light than a flat one.
-            let lit = (nx * lx + ny * ly + lz) / len - lz;
+            let lit = nx * lx + ny * ly + nz * lz - lz;
             let mut c = col[i];
             if lit > 0.0 {
-                c = mix3(c, [1.0; 3], (lit * 1.6).min(0.6) * m);
+                c = mix3(c, [1.0; 3], (lit * 2.0).min(0.7) * m);
             } else {
-                let deep = mix3([c[0] * 0.62, c[1] * 0.62, c[2] * 0.62], back, if cut { 0.30 } else { 0.0 });
-                c = mix3(c, deep, ((-lit) * 1.5).min(1.0) * m);
+                let deep = mix3([c[0] * 0.55, c[1] * 0.55, c[2] * 0.55], back, if cut { 0.35 } else { 0.0 });
+                c = mix3(c, deep, ((-lit) * 1.8).min(1.0) * m);
             }
-            // Glyph over its shadow (black), which shows only outside it.
+            // Darker where it curves down onto the tile.
+            let edge = (1.0 - height[i] * 1.6).clamp(0.0, 1.0) * m;
+            c = mix3(c, [c[0] * 0.7, c[1] * 0.7, c[2] * 0.7], edge * 0.5);
+            // A soft sheen, only on the faces turned up to the light.
+            let sheen = (nx * hx + ny * hy + nz * hz).max(0.0).powi(16) * (1.0 - nz).min(0.25) * 4.0;
+            c = mix3(c, [1.0; 3], (sheen * 0.45).min(0.45) * m);
+            // Glyph over its shadow, which shows only outside it.
             let a = g + sa * (1.0 - g);
             if a <= 0.0 {
                 continue;
             }
-            let c = [c[0] * g / a, c[1] * g / a, c[2] * g / a];
+            let c = mix3(shade, c, g / a);
             let a = a.clamp(0.0, 1.0);
             let o = &mut out[i * 4..i * 4 + 4];
             o[0] = (c[2].clamp(0.0, 1.0) * a * 255.0).round() as u8;
@@ -2045,5 +2118,41 @@ mod clay_tests {
         // A soft shadow under it.
         let (s, sa) = at(&out, 46, 39);
         assert!(sa > 0.05 && luminance(s) < 0.1, "shadow {s:?} {sa}");
+        // On a blue tile its shadow is a deep blue, not grey.
+        let out = restyle_pixels(&px, 64, 64, &info, IconStyle::Clay, [0.2, 0.3, 0.9], true);
+        let (s, sa) = at(&out, 46, 39);
+        assert!(sa > 0.05 && s[2] > 2.0 * s[0] + 0.03, "blue shadow {s:?} {sa}");
+    }
+}
+
+#[cfg(test)]
+mod mono_tests {
+    use super::tests_support::*;
+    use super::*;
+
+    #[test]
+    fn mono_keeps_inner_detail_as_tones() {
+        assert_eq!(IconStyle::from_setting("mono"), IconStyle::Mono);
+        // A plus whose upper arm is dark blue and the rest light yellow, like a folder's tab.
+        let mut px = plus([240, 200, 60]);
+        for y in 12..26 {
+            for x in 26..38 {
+                let i = (y * 64 + x) * 4;
+                px[i..i + 4].copy_from_slice(&[150, 60, 30, 255]);
+            }
+        }
+        let info = analyze(&px, 64, 64).unwrap();
+        let ink = [0.97, 0.97, 0.98];
+        // On a dark tile the light part gets the strongest ink, the dark part fainter.
+        let out = mono_pixels(&px, 64, ink, &info, true, true);
+        let (light, la) = at(&out, 32, 32);
+        let (_, da) = at(&out, 32, 18);
+        assert!(la > 0.9 && da < 0.75 && da > 0.4, "tones {la} {da}");
+        assert!(luminance(light) > 0.7, "ink {light:?}");
+        // Fading a little toward the bottom.
+        assert!(luminance(at(&out, 32, 50).0) < luminance(at(&out, 32, 30).0));
+        // Material keeps a flat single tone.
+        let flat = mono_pixels(&px, 64, ink, &info, false, true);
+        assert!((at(&flat, 32, 18).1 - at(&flat, 32, 32).1).abs() < 0.01);
     }
 }
