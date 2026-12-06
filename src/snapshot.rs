@@ -309,8 +309,9 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
             if !bits.is_null() {
                 let len = (tw * th * 4) as usize;
                 let mut pixels = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
-                // GDI leaves alpha at 0; make it opaque. Also reject blank (nearly all black) captures:
-                // an app that hands back a black picture often still has its title bar drawn.
+                // GDI leaves alpha at 0; make it opaque. Also reject blank (nearly all black) pictures
+                // from the window itself: an app that hands back a black picture often still has its
+                // title bar drawn.
                 let mut lit = 0usize;
                 for p in pixels.chunks_exact_mut(4) {
                     p[3] = 255;
@@ -333,7 +334,11 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
                         pixels.copy_within(s..s + wu * 4, d);
                     }
                 }
-                if lit > pixels.len() / 4 / 4 {
+                // Only the window's own picture can be a blank stand-in. What's copied off the
+                // screen is what's there, however dark: a page in a pure-black dark mode (X)
+                // was turned down every time, and the effect kept playing an old picture of
+                // the window (another page) instead.
+                if from_screen || lit > pixels.len() / 4 / 4 {
                     result = Some(Snap { pixels, w: tw as u32, h: th as u32, taken: std::time::Instant::now(), inset, dark: is_dark(hwnd), no_border: !from_screen });
                 }
             }
