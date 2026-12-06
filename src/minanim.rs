@@ -13,6 +13,7 @@ use crate::gfx::{Engine, Gfx, ms, v2, v3};
 use crate::snapshot;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use windows::UI::Composition::*;
@@ -136,7 +137,7 @@ struct Lamp {
     /// A minimized window the effect is pouring back out: it's restored when the effect ends.
     pending: Option<HWND>,
     /// A minimize that's covered by its plain picture, waiting for its strips.
-    queued: Option<(Rc<snapshot::Snap>, RECT, RECT, CompositionDrawingSurface)>,
+    queued: Option<(Arc<snapshot::Snap>, RECT, RECT, CompositionDrawingSurface)>,
     /// The drop shadow drawn under the effect: switched off once the real window (with its
     /// own) is back under it, so the two never stack.
     shade: RefCell<Option<ContainerVisual>>,
@@ -162,7 +163,7 @@ struct Lamp {
     /// Browsers and web-based apps (Zen, Steam) draw themselves at their un-maximized size for
     /// their first moments back, so new pictures of them are only used once they look like this
     /// again, and the effect's last frame stays over them until then (see `TIMER_DONE`).
-    maxed_look: Option<Rc<snapshot::Snap>>,
+    maxed_look: Option<Arc<snapshot::Snap>>,
     /// The window coming back maximized has drawn itself as it should look.
     settled: Cell<bool>,
     /// Since when the effect's end has been waiting for that.
@@ -199,7 +200,7 @@ struct Standby {
     target: isize,
     place: RECT,
     icon: RECT,
-    snap: Rc<snapshot::Snap>,
+    snap: Arc<snapshot::Snap>,
     win: RECT,
     picture: CompositionDrawingSurface,
     /// When it was built (not just repainted).
@@ -562,8 +563,8 @@ pub fn before_minimize(engine: &Rc<Engine>, hwnd: HWND) -> Option<bool> {
     if waiting_cover_shown(hwnd) {
         return Some(true);
     }
-    // The dock has just taken a picture of it.
-    let snap = snapshot::get(hwnd).filter(|s| s.taken.elapsed().as_millis() < 1000);
+    // A foreground capture runs every two seconds. Use a recent frame without waiting.
+    let snap = snapshot::get(hwnd).filter(|s| s.taken.elapsed().as_millis() < 3000);
     let (Some(place), Some(icon), Some(snap)) = (place_now(hwnd), crate::dock::icon_spot(hwnd), snap) else { return Some(false) };
     if unsafe { IsIconic(hwnd) }.as_bool() || !start(engine, hwnd, &snap, place, icon, true) {
         return Some(false);
@@ -635,7 +636,7 @@ pub fn stand_down_all() {
     });
 }
 
-fn start(engine: &Rc<Engine>, target: HWND, snap: &Rc<snapshot::Snap>, win: RECT, icon: RECT, minimizing: bool) -> bool {
+fn start(engine: &Rc<Engine>, target: HWND, snap: &Arc<snapshot::Snap>, win: RECT, icon: RECT, minimizing: bool) -> bool {
     let win = visible_part(snap, win);
     let finish = LAMP.with(|l| {
         let mut l = l.borrow_mut();
@@ -817,7 +818,7 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             // frame) show. A picture of another size (the window changed size) can't go there.
             // A window coming back maximized that still draws itself at its old size: keep the
             // picture from when it went until it looks like that again.
-            if let Some(snap) = snapshot::fresh(*target).filter(|s| s.w == *w && s.h == *h) {
+            if let Some(snap) = snapshot::get(*target).filter(|s| s.taken >= since && s.w == *w && s.h == *h) {
                 let usable = match &lamp.maxed_look {
                     Some(look) => lamp.settled.get() || looks_like(look, &snap),
                     None => true,
@@ -827,7 +828,11 @@ pub fn on_timer(hwnd: HWND, id: usize) {
                     let _ = lamp.gfx.draw_pixels(picture, &lamp.shaped(&snap, *win), *w, *h);
                 }
             }
-            Some(since.elapsed().as_millis() < FRESH_FOR_MS || (lamp.maxed_look.is_some() && !lamp.settled.get()))
+            let again = since.elapsed().as_millis() < FRESH_FOR_MS || (lamp.maxed_look.is_some() && !lamp.settled.get());
+            if again {
+                crate::request_window_snapshot(*target);
+            }
+            Some(again)
         });
         if again == Some(true) {
             unsafe {
@@ -859,13 +864,15 @@ pub fn on_timer(hwnd: HWND, id: usize) {
                     log(&format!("restore: window not drawn at its full size after {:?}, handing over anyway", started.elapsed()));
                     return None;
                 }
-                let (target, picture, w, h, win, _) = lamp.live.as_ref()?;
-                if let Some(snap) = snapshot::fresh(*target).filter(|s| s.w == *w && s.h == *h && looks_like(look, s)) {
+                let (target, picture, w, h, win, since) = lamp.live.as_ref()?;
+                let since = (*since).unwrap_or(started);
+                if let Some(snap) = snapshot::get(*target).filter(|s| s.taken >= since && s.w == *w && s.h == *h && looks_like(look, s)) {
                     lamp.settled.set(true);
                     let _ = lamp.gfx.draw_pixels(picture, &lamp.shaped(&snap, *win), *w, *h);
                     log(&format!("restore: window drawn at its full size after waiting {:?}", started.elapsed()));
                     return None;
                 }
+                crate::request_window_snapshot(*target);
                 Some(())
             });
             if wait.is_some() {

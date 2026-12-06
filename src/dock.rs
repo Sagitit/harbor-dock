@@ -1281,8 +1281,9 @@ impl Dock {
     }
 
     fn set_auto_hide(&mut self, on: bool) {
-        self.cfg.auto_hide = on;
-        self.cfg_text = self.cfg.save();
+        if !self.edit_config(|cfg| cfg.auto_hide = on) {
+            return;
+        }
         if on {
             self.set_rest_region();
             self.schedule_tuck();
@@ -1703,27 +1704,28 @@ impl Dock {
     fn finish_drag(&mut self, d: Drag) {
         self.end_drag_visuals(d.item);
         let it = &self.items[d.item];
+        let mut pinned = self.cfg.pinned.clone();
         let changed = match (it.pin_index, d.target, d.remove) {
-            (Some(p), _, true) if p < self.cfg.pinned.len() => {
-                self.cfg.pinned.remove(p);
+            (Some(p), _, true) if p < pinned.len() => {
+                pinned.remove(p);
                 true
             }
-            (Some(p), Some(k), false) if p < self.cfg.pinned.len() && k != p => {
-                let entry = self.cfg.pinned.remove(p);
-                let k = k.min(self.cfg.pinned.len());
-                self.cfg.pinned.insert(k, entry);
+            (Some(p), Some(k), false) if p < pinned.len() && k != p => {
+                let entry = pinned.remove(p);
+                let k = k.min(pinned.len());
+                pinned.insert(k, entry);
                 true
             }
             (None, Some(k), false) => {
                 let entry = PinnedApp { name: it.name.clone(), path: it.launch.clone(), args: it.args.clone() };
-                let k = k.min(self.cfg.pinned.len());
-                self.cfg.pinned.insert(k, entry);
+                let k = k.min(pinned.len());
+                pinned.insert(k, entry);
                 true
             }
             _ => false,
         };
-        if changed {
-            self.save_and_apply();
+        if changed && self.edit_config(|cfg| cfg.pinned = pinned) {
+            self.refresh();
         } else {
             self.apply(None);
         }
@@ -1777,7 +1779,7 @@ impl Dock {
                 self.bring_back(*windows.last().unwrap());
             } else {
                 // Keep its last look for the previews while it's minimized.
-                crate::snapshot::capture(fg);
+                crate::request_window_snapshot(fg);
                 apps::minimize(&self.gfx.engine(), fg);
             }
         } else {
@@ -1988,8 +1990,9 @@ impl Dock {
                     d.set_auto_hide(on);
                 }
                 SMART => {
-                    d.cfg.smart_hide = !d.cfg.smart_hide;
-                    d.cfg_text = d.cfg.save();
+                    if !d.edit_config(|cfg| cfg.smart_hide = !cfg.smart_hide) {
+                        return true;
+                    }
                     if d.cfg.smart_hide {
                         d.update_smart_hide();
                     } else if !d.hovering {
@@ -1997,46 +2000,46 @@ impl Dock {
                     }
                 }
                 HIDE_TASKBAR => {
-                    d.cfg.hide_taskbar = !d.cfg.hide_taskbar;
-                    d.cfg_text = d.cfg.save();
-                    crate::taskbar::apply(d.cfg.hide_taskbar);
+                    if d.edit_config(|cfg| cfg.hide_taskbar = !cfg.hide_taskbar) {
+                        crate::taskbar::apply(d.cfg.hide_taskbar);
+                    }
                 }
                 PREVIEWS => {
-                    d.cfg.window_previews = !d.cfg.window_previews;
-                    d.cfg_text = d.cfg.save();
+                    d.edit_config(|cfg| cfg.window_previews = !cfg.window_previews);
                 }
                 STATUS => {
-                    d.cfg.status_area = !d.cfg.status_area;
-                    d.cfg_text = d.cfg.save();
+                    if !d.edit_config(|cfg| cfg.status_area = !cfg.status_area) {
+                        return true;
+                    }
                     if d.cfg.status_area {
                         crate::tray::start(HWND(CONTROLLER_HWND.load(std::sync::atomic::Ordering::Relaxed) as *mut _), WM_APP_TRAY);
                     }
                     d.rebuild();
                 }
                 LAMP => {
-                    d.cfg.magic_lamp = !d.cfg.magic_lamp;
-                    d.cfg_text = d.cfg.save();
-                    crate::minanim::set_enabled(d.cfg.magic_lamp);
+                    if d.edit_config(|cfg| cfg.magic_lamp = !cfg.magic_lamp) {
+                        crate::minanim::set_enabled(d.cfg.magic_lamp);
+                    }
                 }
                 ONLY_HERE => {
-                    d.cfg.only_this_display_apps = !d.cfg.only_this_display_apps;
-                    d.cfg_text = d.cfg.save();
-                    d.refresh();
+                    if d.edit_config(|cfg| cfg.only_this_display_apps = !cfg.only_this_display_apps) {
+                        d.refresh();
+                    }
                 }
                 k if (SHAPE0..SHAPE_END).contains(&k) => {
-                    d.cfg.icon_shape = IconShape::ALL[k - SHAPE0].1.into();
-                    d.cfg_text = d.cfg.save();
-                    d.rebuild();
+                    if d.edit_config(|cfg| cfg.icon_shape = IconShape::ALL[k - SHAPE0].1.into()) {
+                        d.rebuild();
+                    }
                 }
                 k if (STYLE0..STYLE_END).contains(&k) => {
-                    d.cfg.select_icon_style(IconStyle::ALL[k - STYLE0].1);
-                    d.cfg_text = d.cfg.save();
-                    d.rebuild();
+                    if d.edit_config(|cfg| cfg.select_icon_style(IconStyle::ALL[k - STYLE0].1)) {
+                        d.rebuild();
+                    }
                 }
                 k if (MARK0..MARK0 + MARKS.len()).contains(&k) => {
-                    d.cfg.indicator_style = MARKS[k - MARK0].0.into();
-                    d.cfg_text = d.cfg.save();
-                    d.rebuild();
+                    if d.edit_config(|cfg| cfg.indicator_style = MARKS[k - MARK0].0.into()) {
+                        d.rebuild();
+                    }
                 }
                 _ => return false,
             }
@@ -2111,16 +2114,17 @@ impl Dock {
             (OPEN, Some(i)) => self.launch(i),
             (PIN, Some(i)) => {
                 let it = &self.items[i];
-                self.cfg.pinned.push(PinnedApp { name: it.name.clone(), path: it.launch.clone(), args: it.args.clone() });
-                self.save_and_apply();
+                let entry = PinnedApp { name: it.name.clone(), path: it.launch.clone(), args: it.args.clone() };
+                if self.edit_config(|cfg| cfg.pinned.push(entry)) {
+                    self.refresh();
+                }
             }
             (UNPIN, Some(i)) => {
                 if let Some(p) = self.items[i].pin_index {
-                    if p < self.cfg.pinned.len() {
-                        self.cfg.pinned.remove(p);
+                    if p < self.cfg.pinned.len() && self.edit_config(|cfg| { cfg.pinned.remove(p); }) {
+                        self.refresh();
                     }
                 }
-                self.save_and_apply();
             }
             (CLOSE, Some(i)) => self.items[i].windows.iter().for_each(|w| apps::close(*w)),
             (CUSTOMIZE, _) => crate::settings::open(&self.gfx.engine()),
@@ -2137,10 +2141,21 @@ impl Dock {
         }
     }
 
-    /// Saves pin changes and updates the dock in place, so icons glide to their new spots.
-    fn save_and_apply(&mut self) {
-        self.cfg_text = self.cfg.save();
-        self.refresh();
+    /// Applies an edit only after it has reached disk.
+    fn edit_config(&mut self, edit: impl FnOnce(&mut Config)) -> bool {
+        let mut next = self.cfg.clone();
+        edit(&mut next);
+        match next.save() {
+            Ok(text) => {
+                self.cfg = next;
+                self.cfg_text = text;
+                true
+            }
+            Err(error) => {
+                config::report_save_error(self.hwnd, &error);
+                false
+            }
+        }
     }
 
     /// Called (debounced) when config.json changes on disk.
@@ -2164,8 +2179,9 @@ impl Dock {
 
     /// Saves which display(s) get a dock and asks the controller to add/remove docks.
     fn set_display(&mut self, value: String) {
-        self.cfg.display = value;
-        self.cfg_text = self.cfg.save();
+        if !self.edit_config(|cfg| cfg.display = value) {
+            return;
+        }
         let ctl = HWND(CONTROLLER_HWND.load(std::sync::atomic::Ordering::Relaxed) as _);
         unsafe {
             let _ = PostMessageW(ctl, WM_APP_SYNC_DOCKS, WPARAM(0), LPARAM(0));

@@ -2,6 +2,7 @@
 //! The file is watched while the dock runs: saving it applies changes instantly.
 
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -158,6 +159,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn save_to_reports_a_blocked_settings_directory() {
+        let occupied = std::env::temp_dir().join(format!("harbor-config-failure-{}.fixture", std::process::id()));
+        std::fs::write(&occupied, b"file").unwrap();
+        let path = occupied.join("config.json");
+        let result = Config::default().save_to(&path);
+        std::fs::remove_file(occupied).unwrap();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn replacement_failure_keeps_the_last_valid_configuration() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("harbor-config-replace-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let first = Config { icon_size: 64.0, ..Config::default() };
+        let second = Config { icon_size: 68.0, ..Config::default() };
+        let third = Config { icon_size: 78.0, ..Config::default() };
+        let original = first.save_to(&path).unwrap();
+        let last = second.save_to(&path).unwrap();
+        let backup = path.with_extension("json.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(third.save_to(&path).is_err());
+        drop(open);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), last);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(backup).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn choosing_a_tiled_style_replaces_a_legacy_original_shape() {
         let mut cfg = Config { icon_shape: "original".into(), ..Config::default() };
         assert_eq!(cfg.effective_icon_style(), crate::gfx::IconStyle::Freeform);
@@ -212,20 +245,29 @@ impl Config {
                     None => (Config { pinned: default_pins(), ..Config::default() }, text),
                 },
             },
-            Err(_) => {
+            Err(error) => {
                 let cfg = backup().map(Config::sanitized).unwrap_or_else(|| Config { pinned: default_pins(), ..Config::default() });
-                let text = cfg.save();
-                write_help_file();
+                let text = if error.kind() == io::ErrorKind::NotFound {
+                    cfg.save().ok().inspect(|_| write_help_file()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 (cfg, text)
             }
         }
     }
 
-    pub fn save(&self) -> String {
-        let _ = std::fs::create_dir_all(config_dir());
-        let text = serde_json::to_string_pretty(self).unwrap_or_default();
-        write_safely(&config_path(), &text);
-        text
+    pub fn save(&self) -> io::Result<String> {
+        self.save_to(&config_path())
+    }
+
+    fn save_to(&self, path: &Path) -> io::Result<String> {
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        write_safely(path, &text)?;
+        Ok(text)
     }
 
     fn sanitized(mut self) -> Config {
@@ -250,23 +292,41 @@ impl Config {
 
 /// Writes the settings so a power cut can't lose or damage them: to a new file, forced onto
 /// the disk, then swapped in. The copy it replaces is kept as config.json.bak.
-fn write_safely(path: &Path, text: &str) {
-    use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
-    let ok = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(text.as_bytes())?;
-        f.sync_all()
-    });
-    if ok.is_err() {
-        let _ = std::fs::write(path, text);
-        return;
-    }
+fn write_safely(path: &Path, text: &str) -> io::Result<()> {
     // Only a file that reads back as settings becomes the backup.
-    if std::fs::read_to_string(path).is_ok_and(|t| serde_json::from_str::<Config>(t.trim_start_matches('\u{feff}')).is_ok()) {
-        let _ = std::fs::copy(path, path.with_extension("json.bak"));
+    if let Ok(previous) = std::fs::read_to_string(path) {
+        if serde_json::from_str::<Config>(previous.trim_start_matches('\u{feff}')).is_ok() {
+            write_atomic(&path.with_extension("json.bak"), &previous)?;
+        }
     }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::write(path, text);
+    write_atomic(path, text)
+}
+
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    let mut staging = path.as_os_str().to_os_string();
+    static NEXT_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    staging.push(format!(".{}.{sequence}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staging)?;
+    let written = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&staging, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    result
+}
+
+pub fn report_save_error(owner: windows::Win32::Foundation::HWND, error: &io::Error) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+    use windows::core::{HSTRING, w};
+    let message = HSTRING::from(format!("Harbor Dock couldn't save the settings.\n\n{}\n{error}", config_path().display()));
+    unsafe {
+        MessageBoxW(owner, &message, w!("Harbor Dock"), MB_ICONERROR);
     }
 }
 

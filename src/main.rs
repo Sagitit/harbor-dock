@@ -68,16 +68,6 @@ pub static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static SMART_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Broadcast when Explorer (and so the taskbar) restarts.
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// The shell-hook message: Windows asks shell windows things such as where a window minimizes to.
-static SHELLHOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-const HSHELL_GETMINRECT_ID: usize = 5;
-/// SHELLHOOKINFO as Windows actually sends it for HSHELL_GETMINRECT: the window, then the
-/// rectangle its minimize animation heads for as four 16-bit numbers (a RECTS), not a RECT.
-#[repr(C)]
-struct ShellHookInfo {
-    hwnd: HWND,
-    rc: [i16; 4],
-}
 
 thread_local! {
     static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
@@ -134,6 +124,10 @@ pub fn snap_soon() {
     unsafe {
         SetTimer(controller(), TIMER_SNAP, 30, None);
     }
+}
+
+pub fn request_window_snapshot(hwnd: HWND) {
+    snapshot::capture_soon(hwnd, controller(), WM_APP_SNAP_READY, snapshot::Purpose::Preview);
 }
 
 /// Opens the setup screen once the current message is handled (from Settings).
@@ -315,7 +309,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     if !IsIconic(fg).as_bool() && (IsZoomed(fg).as_bool() || !apps::foreground_is_fullscreen(mi.rcMonitor)) {
                         // With the fresh picture, the minimize cover waits ready over it.
                         // Taken on a thread of its own (see WM_APP_SNAP_READY).
-                        snapshot::capture_soon(fg, hwnd, WM_APP_SNAP_READY);
+                        snapshot::capture_soon(fg, hwnd, WM_APP_SNAP_READY, snapshot::Purpose::Foreground);
                     } else {
                         minanim::stand_down_all();
                     }
@@ -406,15 +400,17 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_APP_SNAP_READY => {
-            // A fresh picture of the window in front: keep it, and have the minimize cover wait
-            // ready over the window with it.
-            match (snapshot::take_ready(), ENGINE.with(|e| e.borrow().clone())) {
-                (Some((w, true)), Some(engine)) if unsafe { GetForegroundWindow() } == w => minanim::stand_by(&engine, w),
-                (Some((w, got)), _) => {
-                    minanim::log(&format!("fresh picture of {:x}: {}", w.0 as isize, if got { "no longer in front" } else { "failed" }));
-                    minanim::stand_down_all()
+            while let Some((w, purpose, got)) = snapshot::take_ready() {
+                let foreground = unsafe { GetForegroundWindow() } == w;
+                let for_cover = purpose == snapshot::Purpose::PreMinimize
+                    || (purpose == snapshot::Purpose::Foreground && foreground);
+                if for_cover {
+                    if let Some(engine) = ENGINE.with(|e| e.borrow().clone()).filter(|_| got) {
+                        minanim::stand_by(&engine, w);
+                    } else {
+                        minanim::stand_down(w, false);
+                    }
                 }
-                _ => {}
             }
             LRESULT(0)
         }
@@ -425,10 +421,8 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // otherwise the window would start to go, Windows' own fade showing, before a cover
             // could be built.
             let w = HWND(wp.0 as *mut _);
-            if minanim::enabled() && unsafe { IsWindow(w).as_bool() && !IsIconic(w).as_bool() } && snapshot::capture(w) {
-                if let Some(engine) = ENGINE.with(|e| e.borrow().clone()) {
-                    minanim::stand_by(&engine, w);
-                }
+            if minanim::enabled() && unsafe { IsWindow(w).as_bool() && !IsIconic(w).as_bool() } {
+                snapshot::capture_soon(w, hwnd, WM_APP_SNAP_READY, snapshot::Purpose::PreMinimize);
             }
             LRESULT(0)
         }
@@ -440,25 +434,6 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetTimer(hwnd, TIMER_REBUILD, 400, None);
             DefWindowProcW(hwnd, msg, wp, lp)
         },
-        _ if msg != 0 && msg == SHELLHOOK.load(Ordering::Relaxed) && (wp.0 & 0x7FFF) == HSHELL_GETMINRECT_ID => {
-            // A window is minimizing or restoring: point the animation at its app's dock icon.
-            let info = lp.0 as *mut ShellHookInfo;
-            if info.is_null() {
-                return LRESULT(0);
-            }
-            let target = unsafe { (*info).hwnd };
-            // (With the magic lamp on, Windows' own animation is off for the minimizes the dock
-            // sees coming; restores Windows does itself, Alt+Tab say, still ask.)
-            let rect = dock::icon_spot(target);
-            match rect {
-                Some(r) => {
-                    let s = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                    unsafe { (*info).rc = [s(r.left), s(r.top), s(r.right), s(r.bottom)] };
-                    LRESULT(1)
-                }
-                None => LRESULT(0),
-            }
-        }
         _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => unsafe {
             // Explorer restarted and brought a fresh taskbar: hide it again once it's settled.
             SetTimer(hwnd, TIMER_TASKBAR, 500, None);
@@ -582,9 +557,9 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
                 _ => false,
             };
             if !played {
-                // No recent picture: take one now if it's still showing (also for the previews);
-                // if it's already gone, the last picture there is will do.
-                snapshot::capture(hwnd);
+                // Keep a picture for the preview when the window is still drawable. Start any
+                // fallback animation from its previous frame without waiting on the target app.
+                request_window_snapshot(hwnd);
                 if let (Some(r), Some(engine)) = spot {
                     minanim::play(&engine, hwnd, r, true);
                 }
@@ -718,9 +693,6 @@ fn main() {
             taskbar::ensure_visible();
         }
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
-        // Become a shell-hook window so Windows asks us where minimized windows go.
-        SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
-        let _ = RegisterShellHookWindow(ctl);
         SetTimer(ctl, TIMER_OLED, 500, None);
         if cfg.status_area {
             // Show the tray icons in the dock: apps now tell the dock about them too.

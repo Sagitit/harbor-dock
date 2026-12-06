@@ -73,8 +73,8 @@ pub enum Reply {
 pub enum Place {
     /// Rising out of the dock: centred over `centre_x`, its bottom at `bottom` (screen pixels).
     Above { centre_x: i32, bottom: i32 },
-    /// Dropping down from a box: its top-left at (`left`, `top`), at least `min_w` DIPs wide.
-    Below { left: i32, top: i32, min_w: f32 },
+    /// Next to a control (screen pixels), at least `min_w` DIPs wide.
+    Dropdown { anchor: RECT, min_w: f32 },
 }
 
 /// What to put after an item's text.
@@ -146,6 +146,19 @@ fn scroll_to_row(offset: f32, row: &Row, viewport: f32, content: f32) -> f32 {
     }
 }
 
+fn dropdown_vertical(anchor: RECT, top: i32, bottom: i32, gap: i32, desired: i32) -> Option<(i32, i32, bool)> {
+    let below = (anchor.bottom + gap).max(top);
+    let above = (anchor.top - gap).min(bottom);
+    let room_below = (bottom - below).max(0);
+    let room_above = (above - top).max(0);
+    if room_below >= desired || room_below >= room_above {
+        (room_below > 0).then_some((below, desired.min(room_below), true))
+    } else {
+        let height = desired.min(room_above);
+        Some((above - height, height, false))
+    }
+}
+
 struct Menu {
     hwnd: HWND,
     gfx: Gfx,
@@ -171,6 +184,7 @@ struct Menu {
     h: f32,
     content_h: f32,
     scroll: f32,
+    drops_down: bool,
     open: bool,
     /// Animations: hover highlights fading (row, how lit), switch knobs sliding (item id,
     /// 0 = off .. 1 = on), ticks fading in or out (item id, how visible), and when the group
@@ -217,10 +231,9 @@ pub fn run(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre_x: i32,
     run_with(engine, owner, entries, Place::Above { centre_x, bottom: dock_top - (10.0 * s) as i32 }, &mut |_| Reply::Pass)
 }
 
-/// Shows the menu dropping down from a box whose bottom-left corner is (`left`, `top`) (screen
-/// pixels), at least `min_w` DIPs wide, and waits like `run`.
-pub fn drop_down(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, left: i32, top: i32, min_w: f32) -> Option<usize> {
-    run_with(engine, owner, entries, Place::Below { left, top, min_w }, &mut |_| Reply::Pass)
+/// Shows a menu beside a box, leaving the box available to dismiss it.
+pub fn drop_down(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, anchor: RECT, min_w: f32) -> Option<usize> {
+    run_with(engine, owner, entries, Place::Dropdown { anchor, min_w }, &mut |_| Reply::Pass)
 }
 
 /// The menu was just closed by a press inside `r` (screen pixels): the press that closed it
@@ -266,15 +279,17 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.knobs.clear();
         m.ticks.clear();
         m.unfolding = None;
+        if !m.layout() {
+            return None;
+        }
         m.open = true;
-        m.layout();
         m.draw();
         unsafe {
             let _ = KillTimer(m.hwnd, TIMER_HIDE);
         }
         m.animate(true);
-        m.hwnd
-    })?;
+        Some(m.hwnd)
+    }).flatten()?;
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -419,6 +434,7 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             h: 0.0,
             content_h: 0.0,
             scroll: 0.0,
+            drops_down: false,
             open: false,
             glows: Vec::new(),
             knobs: Vec::new(),
@@ -455,11 +471,11 @@ impl Menu {
     /// Room before an item's text: its glyph's column, or (dropping down from a box, whose
     /// choices have no glyphs) a small inset that lines the text up with the box's own.
     fn lead(&self) -> f32 {
-        if matches!(self.place, Place::Below { .. }) { 8.0 } else { GLYPH_W }
+        if matches!(self.place, Place::Dropdown { .. }) { 8.0 } else { GLYPH_W }
     }
 
     /// Works out the rows, the size, and puts the window in place.
-    fn layout(&mut self) {
+    fn layout(&mut self) -> bool {
         let mut rows = Vec::new();
         let mut y = PAD;
         let mut widest: f32 = 0.0;
@@ -497,7 +513,7 @@ impl Menu {
         self.rows = rows;
         let min_w = match self.place {
             Place::Above { .. } => MIN_W,
-            Place::Below { min_w, .. } => min_w.max(120.0),
+            Place::Dropdown { min_w, .. } => min_w.max(120.0),
         };
         let w = (INSET * 2.0 + self.lead() + widest + TRAIL_W).max(min_w).min(MAX_W.max(min_w));
         self.content_h = y + PAD;
@@ -505,26 +521,34 @@ impl Menu {
             let s = self.s;
             let anchor = match self.place {
                 Place::Above { centre_x, bottom } => POINT { x: centre_x, y: bottom },
-                Place::Below { left, top, .. } => POINT { x: left, y: top },
+                Place::Dropdown { anchor, .. } => POINT { x: anchor.left + (anchor.right - anchor.left) / 2, y: anchor.top + (anchor.bottom - anchor.top) / 2 },
             };
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mut mi);
+            if !GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                return false;
+            }
             let margin = (8.0 * s) as i32;
             let screen = if matches!(self.place, Place::Above { .. }) { mi.rcMonitor } else { mi.rcWork };
             let top_edge = screen.top + margin;
             let bottom_edge = (screen.bottom - margin).max(top_edge + 1);
             let right_edge = (screen.right - margin).max(screen.left + margin + 1);
             let pw = ((w * s).round() as i32).clamp(1, right_edge - screen.left - margin);
-            let bottom = match self.place {
-                Place::Above { bottom, .. } => bottom.clamp(top_edge + 1, bottom_edge),
-                Place::Below { .. } => bottom_edge,
-            };
-            let ph = ((self.content_h * s).round() as i32).clamp(1, bottom - top_edge);
-            let (x, y) = match self.place {
-                Place::Above { centre_x, .. } => (centre_x - pw / 2, bottom - ph),
-                Place::Below { left, top, .. } => (left, top.clamp(top_edge, bottom_edge - ph)),
+            let desired = ((self.content_h * s).round() as i32).max(1);
+            let (x, y, ph, drops_down) = match self.place {
+                Place::Above { centre_x, bottom } => {
+                    let bottom = bottom.clamp(top_edge + 1, bottom_edge);
+                    let height = desired.min(bottom - top_edge);
+                    (centre_x - pw / 2, bottom - height, height, false)
+                }
+                Place::Dropdown { anchor, .. } => {
+                    let Some((y, height, below)) = dropdown_vertical(anchor, top_edge, bottom_edge, (4.0 * s).round() as i32, desired) else {
+                        return false;
+                    };
+                    (anchor.left, y, height, below)
+                }
             };
             let x = x.clamp(screen.left + margin, right_edge - pw);
+            self.drops_down = drops_down;
             self.w = pw as f32 / s;
             self.h = ph as f32 / s;
             self.scroll = self.scroll.clamp(0.0, (self.content_h - self.h).max(0.0));
@@ -536,12 +560,13 @@ impl Menu {
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
             let _ = self.round.fit(&self.gfx, &self.panel, r, self.s.max(1.0).round(), edge);
         }
+        true
     }
 
     fn animate(&self, up: bool) {
         let c = &self.gfx.compositor;
         // Out of the dock it rises; out of a box it drops down.
-        let by = RISE_BY * self.s * if matches!(self.place, Place::Below { .. }) { -0.7 } else { 1.0 };
+        let by = RISE_BY * self.s * if self.drops_down { -0.7 } else { 1.0 };
         let run = || -> Result<()> {
             let (from, to, ease, dur) = if up { (by, 0.0, &self.ease_out, RISE_MS) } else { (0.0, by, &self.ease_in, SINK_MS) };
             let a = c.CreateVector3KeyFrameAnimation()?;
@@ -1088,6 +1113,49 @@ unsafe extern "system" fn dismiss_soon(_: HWND, _: u32, id: usize, _: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropdown_flips_above_its_trigger_when_the_lower_space_is_too_short() {
+        let anchor = RECT { top: 868, bottom: 900, ..RECT::default() };
+        let (y, h, below) = dropdown_vertical(anchor, 8, 1032, 4, 316).unwrap();
+        assert!(!below);
+        assert_eq!((y + h, h), (864, 316));
+    }
+
+    #[test]
+    fn oversized_dropdown_scrolls_on_the_side_with_more_room() {
+        let anchor = RECT { top: 60, bottom: 92, ..RECT::default() };
+        let (y, h, below) = dropdown_vertical(anchor, 8, 230, 4, 316).unwrap();
+        assert!(below);
+        assert_eq!((y, h), (96, 134));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop compositor"]
+    fn hidden_dropdown_leaves_its_anchor_clickable() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let engine = Engine::new().unwrap();
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        assert!(unsafe { GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool());
+        let anchor = RECT {
+            left: mi.rcWork.left + 100,
+            top: mi.rcWork.bottom - 122,
+            right: mi.rcWork.left + 340,
+            bottom: mi.rcWork.bottom - 90,
+        };
+        let mut menu = create(&engine).unwrap();
+        menu.place = Place::Dropdown { anchor, min_w: 240.0 };
+        menu.entries = (1..=9).map(|id| Entry::tick(id, "Option", false)).collect();
+        let layout = menu.layout();
+        let mut actual = RECT::default();
+        let measured = unsafe { GetWindowRect(menu.hwnd, &mut actual) };
+        let _ = unsafe { DestroyWindow(menu.hwnd) };
+        assert!(layout);
+        measured.unwrap();
+        assert!(actual.bottom <= anchor.top);
+        assert!(actual.top >= mi.rcWork.top);
+    }
 
     #[test]
     fn dismissal_press_is_consumed_only_once() {

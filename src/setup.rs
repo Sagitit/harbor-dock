@@ -255,7 +255,8 @@ impl Setup {
     }
 
     fn set_bool(&mut self, key: &str, v: bool) {
-        let c = &mut self.cfg;
+        let mut next = self.cfg.clone();
+        let c = &mut next;
         match key {
             "hide_taskbar" => c.hide_taskbar = v,
             "status_area" => c.status_area = v,
@@ -270,7 +271,7 @@ impl Setup {
             }
             _ => return,
         }
-        self.cfg.save();
+        self.save_config(next);
     }
 
     /// The look (background) chosen now, as an index into LOOKS.
@@ -281,9 +282,17 @@ impl Setup {
 
     fn set_look(&mut self, i: usize) {
         let Some(b) = BACKGROUNDS.iter().find(|b| b.0 == LOOKS[i].0) else { return };
-        self.cfg.background_color = b.2.into();
-        self.cfg.background_blur = b.3;
-        self.cfg.save();
+        let mut next = self.cfg.clone();
+        next.background_color = b.2.into();
+        next.background_blur = b.3;
+        self.save_config(next);
+    }
+
+    fn save_config(&mut self, next: Config) {
+        match next.save() {
+            Ok(_) => self.cfg = next,
+            Err(error) => crate::config::report_save_error(self.hwnd, &error),
+        }
     }
 
     fn knob(&self, key: &str) -> f32 {

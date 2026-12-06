@@ -4,8 +4,10 @@
 //! last look: taken shortly after it comes to the front, and again just as it is minimized.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -15,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// The newest snapshots are kept sharp, at full size (the minimize effect starts from it, in
 /// place of the window itself); older ones are halved (they are only shown at preview size).
 const MAX_W: i32 = 3840;
+const CACHE_VERSION: [u8; 4] = *b"HDS2";
 const OLD_W: u32 = 1280;
 /// How many of the newest snapshots are kept sharp.
 const SHARP: usize = 4;
@@ -43,32 +46,37 @@ fn is_dark(hwnd: HWND) -> bool {
 }
 
 thread_local! {
-    static SNAPS: RefCell<HashMap<isize, Rc<Snap>>> = RefCell::new(HashMap::new());
+    static SNAPS: RefCell<HashMap<isize, (u32, Arc<Snap>)>> = RefCell::new(HashMap::new());
 }
 
-pub fn get(hwnd: HWND) -> Option<Rc<Snap>> {
-    if let Some(s) = SNAPS.with(|s| s.borrow().get(&(hwnd.0 as isize)).cloned()) {
+pub fn get(hwnd: HWND) -> Option<Arc<Snap>> {
+    let pid = owner_pid(hwnd);
+    if let Some(s) = cached(hwnd, pid) {
         return Some(s);
     }
     // Kept on disk too, so a window minimized before the dock (re)started still has one.
-    let snap = Rc::new(load(hwnd)?);
-    SNAPS.with(|s| s.borrow_mut().insert(hwnd.0 as isize, snap.clone()));
+    let snap = Arc::new(load(hwnd, pid)?);
+    SNAPS.with(|s| s.borrow_mut().insert(hwnd.0 as isize, (pid, snap.clone())));
     Some(snap)
+}
+
+fn cached(hwnd: HWND, pid: u32) -> Option<Arc<Snap>> {
+    SNAPS.with(|s| s.borrow().get(&(hwnd.0 as isize)).filter(|(owner, _)| *owner == pid).map(|(_, frame)| frame.clone()))
 }
 
 /// Drop snapshots of windows that no longer exist.
 pub fn keep_only(alive: &[HWND]) {
     SNAPS.with(|s| s.borrow_mut().retain(|k, _| alive.iter().any(|h| h.0 as isize == *k)));
-    // And the saved copies of windows that are gone.
-    if let Ok(dir) = std::fs::read_dir(folder()) {
+    prune_disk(&folder());
+}
+
+fn prune_disk(folder: &Path) {
+    if let Ok(dir) = std::fs::read_dir(folder) {
         for f in dir.flatten() {
             let name = f.file_name().to_string_lossy().to_string();
-            let key = name.strip_suffix(".bin").and_then(|k| isize::from_str_radix(k, 16).ok());
-            let gone = match key {
-                Some(k) => !unsafe { IsWindow(HWND(k as *mut _)) }.as_bool(),
-                None => true,
-            };
-            if gone {
+            // Only the writer owns staging files.
+            let Some(key) = name.strip_suffix(".bin").and_then(|k| isize::from_str_radix(k, 16).ok()) else { continue };
+            if !unsafe { IsWindow(HWND(key as *mut _)) }.as_bool() {
                 let _ = std::fs::remove_file(f.path());
             }
         }
@@ -85,164 +93,209 @@ fn owner_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-/// Saves a snapshot to disk in the background: [pid, w, h] then the pixels.
-fn save(hwnd: HWND, snap: &Snap, full: bool) {
-    // On disk at preview size (every other pixel of a large one), unless it's a minimized
-    // window's: that one is what the window grows back out of, so it stays sharp.
-    let (pid, key) = (owner_pid(hwnd), hwnd.0 as isize);
-    let (w, h, pixels) = if snap.w > 960 && !full {
-        let (w2, h2) = (snap.w / 2, snap.h / 2);
-        let mut px = Vec::with_capacity((w2 * h2 * 4) as usize);
-        for y in 0..h2 {
-            let row = (y * 2 * snap.w * 4) as usize;
-            for x in 0..w2 {
-                let i = row + (x * 2 * 4) as usize;
-                px.extend_from_slice(&snap.pixels[i..i + 4]);
-            }
-        }
-        (w2, h2, px)
-    } else {
-        (snap.w, snap.h, snap.pixels.clone())
-    };
-    std::thread::spawn(move || {
-        let dir = folder();
-        let _ = std::fs::create_dir_all(&dir);
-        let mut data = Vec::with_capacity(12 + pixels.len());
-        for v in [pid, w, h] {
-            data.extend_from_slice(&v.to_le_bytes());
-        }
-        data.extend_from_slice(&pixels);
-        let tmp = dir.join(format!("{key:x}.tmp"));
-        if std::fs::write(&tmp, &data).is_ok() {
-            let _ = std::fs::rename(&tmp, dir.join(format!("{key:x}.bin")));
-        }
-    });
+struct SaveJob {
+    key: isize,
+    pid: u32,
+    snap: Arc<Snap>,
+    full: bool,
 }
 
-fn load(hwnd: HWND) -> Option<Snap> {
-    let data = std::fs::read(folder().join(format!("{:x}.bin", hwnd.0 as isize))).ok()?;
-    let word = |i: usize| data.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let (pid, w, h) = (word(0)?, word(1)?, word(2)?);
+// A single writer owns each staging filename. A slow disk can skip preview updates
+// without blocking the dock or accumulating an unbounded queue of full-size images.
+static WRITER: LazyLock<Option<mpsc::SyncSender<SaveJob>>> = LazyLock::new(|| {
+    let (send, recv) = mpsc::sync_channel(8);
+    std::thread::Builder::new().name("Harbor snapshot cache".into()).spawn(move || {
+        while let Ok(job) = recv.recv() {
+            let _ = write_snapshot(job);
+        }
+    }).ok()?;
+    Some(send)
+});
+
+fn save(hwnd: HWND, pid: u32, snap: Arc<Snap>, full: bool) {
+    if let Some(writer) = &*WRITER {
+        let _ = writer.try_send(SaveJob { key: hwnd.0 as isize, pid, snap, full });
+    }
+}
+
+fn write_snapshot(job: SaveJob) -> std::io::Result<()> {
+    let SaveJob { key, pid, snap, full } = job;
+    if owner_pid(HWND(key as *mut _)) != pid {
+        return Ok(());
+    }
+    // On disk at preview size (every other pixel of a large one), unless it's a minimized
+    // window's: that one is what the window grows back out of, so it stays sharp.
+    let smaller;
+    let frame = if snap.w > 960 && !full {
+        smaller = halved(&snap);
+        &smaller
+    } else {
+        &snap
+    };
+    let dir = folder();
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!("{key:x}.{}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = (|| {
+        file.write_all(&CACHE_VERSION)?;
+        for v in [pid, frame.w, frame.h] {
+            file.write_all(&v.to_le_bytes())?;
+        }
+        file.write_all(&frame.pixels)
+    })();
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&tmp, dir.join(format!("{key:x}.bin"))));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+fn cache_pixel_bytes(w: u32, h: u32) -> Option<usize> {
+    if !(1..=MAX_W as u32).contains(&w) || !(1..=MAX_W as u32).contains(&h) {
+        return None;
+    }
+    Some(w as usize * h as usize * 4)
+}
+
+fn load(hwnd: HWND, expected_owner: u32) -> Option<Snap> {
+    let mut file = std::fs::File::open(folder().join(format!("{:x}.bin", hwnd.0 as isize))).ok()?;
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).ok()?;
+    // Older caches may contain a desktop-region fallback. Use only window-only captures.
+    if header[..4] != CACHE_VERSION {
+        return None;
+    }
+    let word = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+    let (pid, w, h) = (word(4), word(8), word(12));
+    let len = cache_pixel_bytes(w, h)?;
     // The same window (a handle is reused once its window is gone).
-    if pid != owner_pid(hwnd) || data.len() != 12 + (w * h * 4) as usize {
+    if pid == 0 || pid != expected_owner || file.metadata().ok()?.len() != (header.len() + len) as u64 {
         return None;
     }
     let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)).unwrap_or_else(std::time::Instant::now);
-    Some(Snap { pixels: data[12..].to_vec(), w, h, taken: old, inset: guess_inset(hwnd), dark: is_dark(hwnd), no_border: true })
+    let mut pixels = vec![0u8; len];
+    file.read_exact(&mut pixels).ok()?;
+    Some(Snap { pixels, w, h, taken: old, inset: guess_inset(hwnd), dark: is_dark(hwnd), no_border: true })
 }
 
 /// `hwnd` is being minimized: keep its picture sharp on disk too, so it still comes back sharp
 /// after the dock restarts.
 pub fn minimized(hwnd: HWND) {
-    if let Some(s) = SNAPS.with(|s| s.borrow().get(&(hwnd.0 as isize)).cloned()) {
-        save(hwnd, &s, true);
+    let pid = owner_pid(hwnd);
+    if let Some(s) = cached(hwnd, pid) {
+        save(hwnd, pid, s, true);
     }
-}
-
-/// Takes a snapshot of `hwnd` if it's showing on screen. Returns true if one was saved.
-pub fn capture(hwnd: HWND) -> bool {
-    let snap = unsafe { grab(hwnd, false, None) }.or_else(|| {
-        // Some apps (Steam and other web-based ones) hand back a black picture: if the window
-        // is in front, copy it off the screen instead.
-        // Not while a window coming back from the dock is hidden under the effect's cover.
-        if unsafe { GetForegroundWindow() } == hwnd && !crate::minanim::covering() { unsafe { grab(hwnd, true, None) } } else { None }
-    });
-    store(hwnd, snap)
-}
-
-/// A new picture of a window from the window itself, never copied off the screen (something
-/// may be covering it): for a window coming back from the dock while the effect covers it.
-pub fn fresh(hwnd: HWND) -> Option<Rc<Snap>> {
-    let snap = unsafe { grab(hwnd, false, None) }?;
-    store(hwnd, Some(snap));
-    get(hwnd)
 }
 
 /// What's on the screen in `area`, as it is now (top-down BGRA, opaque).
+/// Used only for a temporary compositor backdrop.
 pub fn screen(area: RECT) -> Option<Snap> {
-    unsafe { grab(GetDesktopWindow(), true, Some(area)) }
+    unsafe { grab(GetDesktopWindow(), Some(area)) }
 }
 
-/// A picture `capture_soon` took on its own thread, waiting for the main thread to keep it.
-static READY: std::sync::Mutex<Option<(isize, Option<Snap>)>> = std::sync::Mutex::new(None);
-/// `capture_soon` is taking one.
-static TAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Preview,
+    Foreground,
+    PreMinimize,
+}
 
-/// Like `capture`, but the picture is taken on a thread of its own, so the dock never stops for
-/// it (a window minimizing just then would have to wait, and flash). `notify` is sent `msg`
-/// when it's ready: then `take_ready` keeps it.
-pub fn capture_soon(hwnd: HWND, notify: HWND, msg: u32) {
-    use std::sync::atomic::Ordering;
-    if TAKING.swap(true, Ordering::AcqRel) {
+#[derive(Default)]
+struct CaptureQueue {
+    in_flight: HashMap<isize, Purpose>,
+    ready: VecDeque<(isize, u32, Option<Snap>)>,
+}
+
+static CAPTURES: LazyLock<Mutex<CaptureQueue>> = LazyLock::new(|| Mutex::new(CaptureQueue::default()));
+const CAPTURE_LIMIT: usize = 2;
+
+impl CaptureQueue {
+    fn begin(&mut self, window: isize, purpose: Purpose) -> bool {
+        if let Some(current) = self.in_flight.get_mut(&window) {
+            if purpose == Purpose::PreMinimize || *current == Purpose::Preview {
+                *current = purpose;
+            }
+            return false;
+        }
+        if self.in_flight.len() >= CAPTURE_LIMIT {
+            return false;
+        }
+        self.in_flight.insert(window, purpose);
+        true
+    }
+}
+
+/// PrintWindow can wait for the target's UI thread. Keep at most one worker per target
+/// and bound the total so a stalled window can't block Harbor Dock's own UI or spawn workers indefinitely.
+pub fn capture_soon(hwnd: HWND, notify: HWND, msg: u32, purpose: Purpose) {
+    let pid = owner_pid(hwnd);
+    if pid == 0 || unsafe { IsIconic(hwnd).as_bool() } {
         return;
     }
-    // As in `capture`: off the screen only for the window in front, and not while a window
-    // coming back from the dock is hidden under the effect's cover.
-    let screen_ok = unsafe { GetForegroundWindow() } == hwnd && !crate::minanim::covering();
     let (h, n) = (hwnd.0 as isize, notify.0 as isize);
-    std::thread::spawn(move || {
+    if !CAPTURES.lock().unwrap().begin(h, purpose) {
+        return;
+    }
+    let worker = std::thread::Builder::new().name("Harbor window capture".into()).spawn(move || {
         let hwnd = HWND(h as *mut _);
-        let snap = unsafe { grab(hwnd, false, None) }.or_else(|| if screen_ok { unsafe { grab(hwnd, true, None) } } else { None });
-        // A window that minimized meanwhile: its picture may be of it going.
-        let snap = snap.filter(|_| !unsafe { IsIconic(hwnd) }.as_bool());
-        if let Some(s) = &snap {
-            save(hwnd, s, false);
+        let started = std::time::Instant::now();
+        let mut snap = (owner_pid(hwnd) == pid).then(|| unsafe { grab(hwnd, None) }).flatten();
+        if let Some(s) = &mut snap {
+            s.taken = started;
         }
-        if let Ok(mut r) = READY.lock() {
-            *r = Some((h, snap));
+        let mut pending = CAPTURES.lock().unwrap();
+        if unsafe { PostMessageW(HWND(n as *mut _), msg, WPARAM(0), LPARAM(0)) }.is_ok() {
+            // The message handler takes the same lock before reading the completion.
+            pending.ready.push_back((h, pid, snap));
+        } else {
+            pending.in_flight.remove(&h);
         }
-        TAKING.store(false, Ordering::Release);
-        unsafe {
-            let _ = PostMessageW(HWND(n as *mut _), msg, WPARAM(0), LPARAM(0));
+    });
+    if worker.is_err() {
+        CAPTURES.lock().unwrap().in_flight.remove(&h);
+    }
+}
+
+/// Keeps a finished window-only capture on the main thread.
+pub fn take_ready() -> Option<(HWND, Purpose, bool)> {
+    let (h, pid, snap, purpose) = {
+        let mut pending = CAPTURES.lock().ok()?;
+        let (h, pid, snap) = pending.ready.pop_front()?;
+        let purpose = pending.in_flight.remove(&h)?;
+        (h, pid, snap, purpose)
+    };
+    let hwnd = HWND(h as *mut _);
+    if let Some(frame) = snap.filter(|_| owner_pid(hwnd) == pid && !unsafe { IsIconic(hwnd) }.as_bool()) {
+        let frame = Arc::new(frame);
+        save(hwnd, pid, frame.clone(), false);
+        keep(hwnd, pid, frame);
+        return Some((hwnd, purpose, true));
+    }
+    Some((hwnd, purpose, false))
+}
+
+fn keep(hwnd: HWND, pid: u32, snap: Arc<Snap>) {
+    SNAPS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.insert(hwnd.0 as isize, (pid, snap));
+        // Minimized windows and the newest captures stay sharp for the restore animation.
+        let mut by_age: Vec<_> = s.iter().map(|(key, (_, frame))| (*key, frame.taken)).collect();
+        by_age.sort_by(|a, b| b.1.cmp(&a.1));
+        for (key, _) in by_age.into_iter().skip(SHARP) {
+            if unsafe { IsIconic(HWND(key as *mut _)) }.as_bool() {
+                continue;
+            }
+            if let Some((_, old)) = s.get_mut(&key).filter(|(_, frame)| frame.w > OLD_W) {
+                *old = Arc::new(halved(old));
+            }
         }
     });
 }
 
-/// Keeps the picture `capture_soon` took. Returns its window, and whether there was a picture.
-pub fn take_ready() -> Option<(HWND, bool)> {
-    let (h, snap) = READY.lock().ok()?.take()?;
-    let hwnd = HWND(h as *mut _);
-    let snap = snap.filter(|_| !unsafe { IsIconic(hwnd) }.as_bool());
-    Some((hwnd, keep(hwnd, snap)))
-}
-
-fn store(hwnd: HWND, snap: Option<Snap>) -> bool {
-    if let Some(s) = &snap {
-        save(hwnd, s, false);
-    }
-    keep(hwnd, snap)
-}
-
-fn keep(hwnd: HWND, snap: Option<Snap>) -> bool {
-    match snap {
-        Some(snap) => {
-            SNAPS.with(|s| {
-                let mut s = s.borrow_mut();
-                s.insert(hwnd.0 as isize, Rc::new(snap));
-                // Minimized windows' pictures, and the few newest, stay sharp: a window brought back
-                // from the dock grows out of its picture, then hands over to the window itself, and a
-                // blurry picture would pop. The others are only shown at preview size.
-                let mut by_age: Vec<(isize, std::time::Instant)> = s.iter().map(|(k, v)| (*k, v.taken)).collect();
-                by_age.sort_by(|a, b| b.1.cmp(&a.1));
-                for (k, _) in by_age.into_iter().skip(SHARP) {
-                    if unsafe { IsIconic(HWND(k as *mut _)) }.as_bool() {
-                        continue;
-                    }
-                    if let Some(old) = s.get_mut(&k) {
-                        if old.w > OLD_W {
-                            *old = Rc::new(halved(old));
-                        }
-                    }
-                }
-            });
-            true
-        }
-        None => false,
-    }
-}
-
-unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap> {
+unsafe fn grab(hwnd: HWND, area: Option<RECT>) -> Option<Snap> {
     unsafe {
+        let from_screen = area.is_some();
         if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
             return None;
         }
@@ -266,8 +319,9 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
         }
         let (cx, cy) = ((fr.left - wr.left).max(0), (fr.top - wr.top).max(0));
         let inset = (cx, cy, (wr.right - fr.right).max(0), (wr.bottom - fr.bottom).max(0));
-        let tw = cw.min(MAX_W);
-        let th = ((ch as f32) * tw as f32 / cw as f32).round().max(1.0) as i32;
+        let scale = (MAX_W as f32 / cw.max(ch) as f32).min(1.0);
+        let tw = (cw as f32 * scale).round().max(1.0) as i32;
+        let th = (ch as f32 * scale).round().max(1.0) as i32;
 
         let screen = GetDC(HWND::default());
         let full_dc = CreateCompatibleDC(screen);
@@ -294,9 +348,9 @@ unsafe fn grab(hwnd: HWND, from_screen: bool, area: Option<RECT>) -> Option<Snap
             ..Default::default()
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let small = CreateDIBSection(small_dc, &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0);
+        let small = ok.then(|| CreateDIBSection(small_dc, &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).ok()).flatten();
         let mut result = None;
-        if let (true, Ok(small)) = (ok, small) {
+        if let Some(small) = small {
             let old_small = SelectObject(small_dc, small);
             SetStretchBltMode(small_dc, HALFTONE);
             let _ = SetBrushOrgEx(small_dc, 0, 0, None);
@@ -392,5 +446,44 @@ fn guess_inset(hwnd: HWND) -> (i32, i32, i32, i32) {
         let dpi = GetDpiForWindow(hwnd).max(96);
         let b = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
         (b, 0, b, b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_queue_deduplicates_targets_and_bounds_worker_count() {
+        let mut queue = CaptureQueue::default();
+        assert!(queue.begin(1, Purpose::Preview));
+        assert!(!queue.begin(1, Purpose::PreMinimize));
+        assert!(queue.in_flight[&1] == Purpose::PreMinimize);
+        assert!(queue.begin(2, Purpose::Foreground));
+        assert!(!queue.begin(3, Purpose::Foreground));
+        queue.in_flight.remove(&1);
+        assert!(queue.begin(3, Purpose::Foreground));
+    }
+
+    #[test]
+    fn cache_dimensions_are_bounded_before_allocating_image_bytes() {
+        assert_eq!(cache_pixel_bytes(1920, 1080), Some(8_294_400));
+        assert_eq!(cache_pixel_bytes(1, 0), None);
+        assert_eq!(cache_pixel_bytes(3840, 3841), None);
+    }
+
+    #[test]
+    fn pruning_keeps_a_staged_snapshot_until_its_writer_finishes() {
+        let dir = std::env::temp_dir().join(format!("harbor-snapshot-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let staging = dir.join("1234.tmp");
+        std::fs::write(&staging, b"staged image").unwrap();
+        prune_disk(&dir);
+        let existed = staging.exists();
+        if existed {
+            std::fs::remove_file(staging).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+        assert!(existed);
     }
 }
