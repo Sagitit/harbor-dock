@@ -135,7 +135,7 @@ enum Hit {
 
 /// What a click asks for that must happen outside the window's own state (menus run their own loop).
 enum Action {
-    Choose { key: &'static str, options: Vec<(String, String)>, current: String, at: POINT, min_w: f32 },
+    Choose { key: &'static str, options: Vec<(String, String)>, current: String, anchor: RECT, min_w: f32 },
     Button(&'static str),
 }
 
@@ -258,6 +258,7 @@ struct Settings {
     dwrite: IDWriteFactory,
     fonts: Option<Fonts>,
     cfg: Config,
+    saved_cfg: Config,
     startup: bool,
     displays: Vec<String>,
     page: usize,
@@ -338,6 +339,7 @@ pub fn config_changed() {
             return;
         }
         s.cfg = Config::load().0;
+        s.saved_cfg = s.cfg.clone();
         s.startup = crate::dock::startup_enabled();
         s.displays = display_names();
         s.draw();
@@ -404,6 +406,7 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
         let _ = sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0));
         gfx.root.Children().ok()?.InsertAtTop(&sprite).ok()?;
         let dwrite = gfx.dwrite();
+        let cfg = Config::load().0;
         Some(Settings {
             hwnd,
             _gfx: gfx,
@@ -411,7 +414,8 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             _sprite: sprite,
             dwrite,
             fonts: None,
-            cfg: Config::load().0,
+            saved_cfg: cfg.clone(),
+            cfg,
             startup: crate::dock::startup_enabled(),
             displays: display_names(),
             page: 0,
@@ -606,8 +610,15 @@ impl Settings {
             return;
         }
         self.save_pending = false;
-        self.cfg.save();
         self.last_save = Instant::now();
+        match self.cfg.save() {
+            Ok(_) => self.saved_cfg = self.cfg.clone(),
+            Err(error) if !throttle && self.dragging.is_none() => {
+                self.cfg = self.saved_cfg.clone();
+                crate::config::report_save_error(self.hwnd, &error);
+            }
+            Err(_) => {}
+        }
     }
 
     // ------------------------------------------------------------------ pages
@@ -1013,18 +1024,18 @@ impl Settings {
                         Kind::Choice(options) => {
                             let (entrance_y, _) = self.entrance(i + 1);
                             let r = shifted(&ctl, -self.scroll + entrance_y);
-                            let mut at = POINT { x: r.left as i32, y: r.bottom as i32 + (4.0 * self.s) as i32 };
+                            let mut bottom_right = POINT { x: r.right as i32, y: r.bottom as i32 };
                             let mut top_left = POINT { x: r.left as i32, y: r.top as i32 };
                             unsafe {
-                                let _ = ClientToScreen(self.hwnd, &mut at);
+                                let _ = ClientToScreen(self.hwnd, &mut bottom_right);
                                 let _ = ClientToScreen(self.hwnd, &mut top_left);
                             }
                             // A click on the box while its menu shows closes the menu (the
                             // press already did): don't open it again.
-                            let screen_box = RECT { left: top_left.x, top: top_left.y, right: top_left.x + (r.right - r.left) as i32, bottom: at.y };
+                            let screen_box = RECT { left: top_left.x, top: top_left.y, right: bottom_right.x, bottom: bottom_right.y };
                             if !crate::menu::just_closed_by_press_in(screen_box) {
                                 let min_w = (r.right - r.left) / self.s;
-                                action = Some(Action::Choose { key, options, current: self.get_choice(key), at, min_w });
+                                action = Some(Action::Choose { key, options, current: self.get_choice(key), anchor: screen_box, min_w });
                             }
                         }
                         Kind::Button(_) => action = Some(Action::Button(key)),
@@ -1343,17 +1354,17 @@ impl Settings {
 
 /// Shows a drop-down's choices in the dock's own glass menu, dropping down from the box;
 /// returns the one picked.
-fn choose(hwnd: HWND, options: &[(String, String)], current: &str, at: POINT, min_w: f32) -> Option<String> {
+fn choose(hwnd: HWND, options: &[(String, String)], current: &str, anchor: RECT, min_w: f32) -> Option<String> {
     let engine = with(|s| s._gfx.engine())?;
     let entries = options.iter().enumerate().map(|(k, (value, label))| crate::menu::Entry::tick(k + 1, label, value == current)).collect();
-    let picked = crate::menu::drop_down(&engine, hwnd, entries, at.x, at.y, min_w)?;
+    let picked = crate::menu::drop_down(&engine, hwnd, entries, anchor, min_w)?;
     picked.checked_sub(1).and_then(|k| options.get(k)).map(|o| o.0.clone())
 }
 
 fn run(hwnd: HWND, action: Action) {
     match action {
-        Action::Choose { key, options, current, at, min_w } => {
-            if let Some(v) = choose(hwnd, &options, &current, at, min_w) {
+        Action::Choose { key, options, current, anchor, min_w } => {
+            if let Some(v) = choose(hwnd, &options, &current, anchor, min_w) {
                 with(|s| {
                     s.set_choice(key, &v);
                     s.draw();

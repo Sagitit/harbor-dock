@@ -85,9 +85,9 @@ Auto-hide that only gets out of the way when a window needs the room, a dock on 
 
 <br>
 
-**Window previews.** Rest the mouse on an open app and a live picture of each of its windows pops up above it. Click a picture to switch to that window, or its × to close it. Turn off with "Show window previews" in the right-click menu.
+**Window previews.** Rest the mouse on an open app and a live picture of each of its windows pops up above it. A minimized window uses its last available picture. Click a picture to switch to that window, or its × to close it. Turn off with "Show window previews" in the right-click menu.
 
-**Magic-lamp minimize.** A minimizing window bends into a funnel and pours into its dock icon; click the icon and it pours back out. While it's on, Windows' own animations stay on for maximizing, opening and closing windows; Windows' minimize animation is only switched off for a moment around each minimize the dock sees coming (a dock icon click, a minimize button, Win+D, Win+M or Win+Down), so the two never play on top of each other. Turn off with "Magic-lamp minimize effect" to get Windows' own shrink into the icon.
+**Magic-lamp minimize.** A minimizing window bends into a funnel and pours into its dock icon; click the icon and it pours back out. While it's on, Windows' own animations stay on for maximizing, opening and closing windows; Windows' minimize animation is only switched off for a moment around each minimize the dock sees coming (a dock icon click, a minimize button, Win+D, Win+M or Win+Down), so the two never play on top of each other. Turn off with "Magic-lamp minimize effect" to use Windows' own minimize animation.
 
 **Clock and tray.** The apps stay centred on screen; the clock and tray sit beside them on a glass island of their own. It shows the tray icons you chose to show in Windows' taskbar settings. The rest wait behind the ^ button, in a small popup like Windows' (click, right-click and tooltips go to the app). Drag an icon out of the popup onto the dock to keep it next to the clock, or drag one off the island to hide it again; Windows' taskbar settings follow. Right-click a tray icon and its app's menu opens as a glass menu. This works for apps that use Windows' standard menus and for apps such as Discord that draw their own; Steam's can't be read, so it keeps its own look.
 
