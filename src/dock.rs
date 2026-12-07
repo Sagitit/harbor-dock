@@ -5,6 +5,7 @@ use crate::config::{self, Config, PinnedApp, parse_color};
 use crate::gfx::{Gfx, IconShape, IconStyle, color, ms, v2, v3};
 use crate::preview::{Preview, PreviewClick};
 use std::collections::HashMap;
+use std::rc::Rc;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -1638,6 +1639,9 @@ impl Dock {
     /// Capture lost mid-drag (e.g. Alt+Tab): put everything back.
     pub fn cancel_drag(&mut self) {
         if let Some((_, _, true)) = self.status.as_mut().and_then(|s| s.tray_drag.take()) {
+            if let Some(st) = self.status.as_mut() {
+                st.tray_gap = None;
+            }
             crate::ghost::drop(false);
             self.redraw_status();
         }
@@ -2347,12 +2351,25 @@ pub fn register_app() {
 // -------------------------------------------------------------------- status area
 
 /// The clock-and-tray island right of the apps: overflow button, tray icons,
-/// network/sound/battery and the clock, drawn as one picture on its own piece of glass and
-/// redrawn when something in it changes.
+/// network/sound/battery and the clock, on its own piece of glass. The back layer (hover
+/// highlight, overflow button) is one picture; each tray icon and the system icons with the
+/// clock are pieces of their own that slide to their places, like the apps' icons, when tray
+/// icons come, go or are dragged around. Each is drawn again only when what it shows changes.
 pub struct StatusArea {
-    island: ContainerVisual,
     sprite: SpriteVisual,
     surface: CompositionDrawingSurface,
+    /// The network, sound and battery icons and the clock, and what they were last drawn with.
+    tail: SpriteVisual,
+    tail_surface: CompositionDrawingSurface,
+    tail_drawn: String,
+    /// Where the tail piece and the glass's width are heading (as last given to the compositor).
+    tx: f32,
+    tw: f32,
+    /// The tray icons next to the clock, by key.
+    icons: HashMap<String, TrayPiece>,
+    /// While a tray icon is dragged: the place among the others where it would land (the gap
+    /// they open for it).
+    tray_gap: Option<usize>,
     width: f32,
     /// Each zone's [left, right] within the area: the overflow button (if shown), tray icons,
     /// then system icons, then the clock.
@@ -2372,6 +2389,66 @@ pub struct StatusArea {
     dot: bool,
     /// A tray icon held down: its key, where it was pressed, and whether it is being dragged.
     tray_drag: Option<(String, (f32, f32), bool)>,
+}
+
+/// The status island's left edge in the dock window, worked out by the compositor: resting,
+/// blended into its magnified place by the hover amount.
+const STATUS_LEFT: &str = "(g.TL + g.H * (g.TM - g.TL))";
+
+/// One tray icon next to the clock: its picture and where it is heading.
+struct TrayPiece {
+    visual: SpriteVisual,
+    surface: CompositionDrawingSurface,
+    /// Its own live values: X, its left edge in the island.
+    props: CompositionPropertySet,
+    x: f32,
+    /// The picture it was drawn from, and at what size.
+    img: Option<Rc<(Vec<u8>, u32, u32)>>,
+    size: f32,
+    /// Not placed yet: it appears where it belongs instead of sliding in from nowhere.
+    fresh: bool,
+    /// Hidden while dragged (the ghost under the mouse stands in for it).
+    hidden: bool,
+}
+
+/// A tray icon's piece on the island, just above its back layer `base`, at height `y` in the
+/// dock window; its left edge follows its own X (see `Dock::place_tray_icons`).
+fn new_tray_piece(gfx: &Gfx, c: &Compositor, base: &SpriteVisual, g: Option<&CompositionPropertySet>, size: f32, y: f32) -> Option<TrayPiece> {
+    let g = g?;
+    let make = || -> Result<TrayPiece> {
+        let surface = gfx.new_surface(size, size)?;
+        let visual = c.CreateSpriteVisual()?;
+        visual.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
+        visual.SetSize(v2(size, size))?;
+        let props = c.CreatePropertySet()?;
+        props.InsertScalar(&HSTRING::from("X"), 0.0)?;
+        let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector3({STATUS_LEFT} + p.X, {y}, 0)")))?;
+        ex.SetReferenceParameter(&HSTRING::from("g"), g)?;
+        ex.SetReferenceParameter(&HSTRING::from("p"), &props)?;
+        visual.StartAnimation(&HSTRING::from("Offset"), &ex)?;
+        // Not shown until it has been placed.
+        visual.SetOpacity(0.0)?;
+        gfx.root.Children()?.InsertAbove(&visual, base)?;
+        Ok(TrayPiece { visual, surface, props, x: 0.0, img: None, size: 0.0, fresh: true, hidden: false })
+    };
+    make().ok()
+}
+
+/// Fades a visual in over `dur` milliseconds (at once if animations are off).
+fn fade_in(c: &Compositor, v: &SpriteVisual, dur: u32) {
+    let run = || -> Result<()> {
+        if dur == 0 {
+            return v.SetOpacity(1.0);
+        }
+        v.SetOpacity(0.0)?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(1.0, 1.0)?;
+        a.SetDuration(ms(dur))?;
+        v.StartAnimation(&HSTRING::from("Opacity"), &a)
+    };
+    if run().is_err() {
+        let _ = v.SetOpacity(1.0);
+    }
 }
 
 /// What a status-area zone is.
@@ -2496,24 +2573,39 @@ impl Dock {
         let m = self.metrics();
         let c = self.gfx.compositor.clone();
         let g = self.g.clone().expect("scene built");
-        let offset = format!("Vector3(g.TL + g.H * (g.TM - g.TL), {}, 0)", m.win_h - m.plate_h);
-        // Its own piece of glass, so the apps keep the middle of the screen.
+        let offset = format!("Vector3({STATUS_LEFT}, {}, 0)", m.win_h - m.plate_h);
+        g.InsertScalar(&HSTRING::from("TW"), 1.0)?;
+        g.InsertScalar(&HSTRING::from("TX"), 0.0)?;
+        // Its own piece of glass, so the apps keep the middle of the screen. Its width glides
+        // with what's on it.
         let island = self.glass()?;
-        island.SetSize(v2(1.0, m.plate_h))?;
+        bind(&c, &island, "Size", &format!("Vector2(g.TW, {})", m.plate_h), &[("g", &g)])?;
         bind(&c, &island, "Offset", &offset, &[("g", &g)])?;
         let surface = self.gfx.new_surface(1.0, m.plate_h)?;
         let sprite = c.CreateSpriteVisual()?;
         sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
         sprite.SetSize(v2(1.0, m.plate_h))?;
         bind(&c, &sprite, "Offset", &offset, &[("g", &g)])?;
+        let tail_surface = self.gfx.new_surface(1.0, m.plate_h)?;
+        let tail = c.CreateSpriteVisual()?;
+        tail.SetBrush(&c.CreateSurfaceBrushWithSurface(&tail_surface)?)?;
+        tail.SetSize(v2(1.0, m.plate_h))?;
+        bind(&c, &tail, "Offset", &format!("Vector3({STATUS_LEFT} + g.TX, {}, 0)", m.win_h - m.plate_h), &[("g", &g)])?;
         if let Some(label) = &self.label {
             self.gfx.root.Children()?.InsertBelow(&island, label)?;
             self.gfx.root.Children()?.InsertBelow(&sprite, label)?;
+            self.gfx.root.Children()?.InsertBelow(&tail, label)?;
         }
         self.status = Some(StatusArea {
-            island,
             sprite,
             surface,
+            tail,
+            tail_surface,
+            tail_drawn: String::new(),
+            tx: f32::NAN,
+            tw: f32::NAN,
+            icons: HashMap::new(),
+            tray_gap: None,
             width: 0.0,
             zones: Vec::new(),
             overflow: false,
@@ -2564,14 +2656,69 @@ impl Dock {
         let look_dot = look.dot;
         // The clock and tray grow and shrink with the dock (sized for the default 52 px icons).
         let k = ((self.cfg.icon_size + 2.0 * self.cfg.padding) / (52.0 + 2.0 * 9.0)).clamp(0.6, 1.4);
-        let Ok((w, zones)) = self.gfx.draw_status(&st.surface, &look, m.plate_h, m.s * k) else { return };
+        let s = m.s * k;
+        let Ok((w, zones)) = self.gfx.draw_status(&st.surface, &look, m.plate_h, s) else { return };
         let _ = st.sprite.SetSize(v2(w, m.plate_h));
-        let _ = st.island.SetSize(v2(w, m.plate_h));
+        // The system icons and the clock: drawn again only when what they show changes.
+        let (tail_left, tail_w) = crate::gfx::Gfx::status_tail_span(&look, &zones);
+        let tail_zones: Vec<[f32; 2]> = zones.iter().map(|z| [z[0] - tail_left, z[1] - tail_left]).collect();
+        let tail_now = format!("{}|{}|{:?}|{}|{}|{s}|{:?}", look.time, look.date, look.glyphs, look.dot, look.ink, &tail_zones[look.overflow as usize + look.tray.len()..]);
+        if tail_now != st.tail_drawn && self.gfx.draw_status_tail(&st.tail_surface, &look, &zones, m.plate_h, s).is_ok() {
+            st.tail_drawn = tail_now;
+            let _ = st.tail.SetSize(v2(tail_w, m.plate_h));
+        }
+        drop(look);
+        // The tray icons: a piece each, drawn again only when its picture changes.
+        st.icons.retain(|key, p| {
+            let keep = tray.iter().any(|t| t.key == *key);
+            if !keep {
+                if let Ok(children) = self.gfx.root.Children() {
+                    let _ = children.Remove(&p.visual);
+                }
+            }
+            keep
+        });
+        let c = self.gfx.compositor.clone();
+        let icon_y = m.win_h - m.plate_h;
+        for t in &tray {
+            let size = crate::gfx::Gfx::tray_icon_px(t.image.as_deref(), s);
+            if !st.icons.contains_key(&t.key) {
+                let Some(piece) = new_tray_piece(&self.gfx, &c, &st.sprite, self.g.as_ref(), size, icon_y + ((m.plate_h - size) / 2.0).round()) else { continue };
+                st.icons.insert(t.key.clone(), piece);
+            }
+            let Some(p) = st.icons.get_mut(&t.key) else { continue };
+            let same = match (&p.img, &t.image) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same || (p.size - size).abs() > 0.1 {
+                if let Some(img) = &t.image {
+                    let _ = self.gfx.draw_tray_icon(&p.surface, img, size);
+                }
+                let _ = p.visual.SetSize(v2(size, size));
+                p.img = t.image.clone();
+                p.size = size;
+            }
+        }
         st.overflow = overflow;
         st.tray_keys = tray.iter().map(|t| t.key.clone()).collect();
         st.tray_tips = tray.into_iter().map(|t| t.tip).collect();
         st.zones = zones;
         st.dot = look_dot;
+        // The glass and the clock end slide to their new places with the icons.
+        let dur = self.cfg.animation_ms;
+        if let Some(g) = self.g.as_ref() {
+            for (name, last, v) in [("TW", &mut st.tw, w), ("TX", &mut st.tx, tail_left)] {
+                if last.is_nan() {
+                    snap(g, name, last, v);
+                } else {
+                    glide(&c, g, name, last, v, dur);
+                }
+            }
+        }
+        self.place_tray_icons();
+        let Some(st) = self.status.as_mut() else { return };
         if (w - st.width).abs() > 0.5 {
             st.width = w;
             // The resting layout too: the visible area is cut from it, and an old one would cut
@@ -2584,6 +2731,63 @@ impl Dock {
             }
         }
         self.publish_tray_spots();
+    }
+
+    /// Sends each tray icon gliding to its place next to the clock. While one is dragged, the
+    /// others make room for it where it would land (`tray_gap`) and it stays hidden; a new
+    /// icon, or one let go, fades in where it belongs.
+    fn place_tray_icons(&mut self) {
+        let dur = self.cfg.animation_ms;
+        let c = self.gfx.compositor.clone();
+        let Some(st) = self.status.as_mut() else { return };
+        let first = st.overflow as usize;
+        let dragged = st.tray_drag.as_ref().filter(|d| d.2).map(|d| d.0.clone());
+        let mut order: Vec<&String> = st.tray_keys.iter().filter(|k| Some(*k) != dragged.as_ref()).collect();
+        if let Some(d) = st.tray_keys.iter().find(|k| Some(*k) == dragged.as_ref()) {
+            let at = st.tray_gap.unwrap_or(order.len()).min(order.len());
+            order.insert(at, d);
+        }
+        for (j, key) in order.into_iter().enumerate() {
+            let (Some(z), Some(p)) = (st.zones.get(first + j), st.icons.get_mut(key)) else { continue };
+            let x = (z[0] + (z[1] - z[0] - p.size) / 2.0).round();
+            if dragged.as_ref() == Some(key) {
+                if !p.hidden {
+                    let _ = p.visual.StopAnimation(&HSTRING::from("Opacity"));
+                    let _ = p.visual.SetOpacity(0.0);
+                    p.hidden = true;
+                }
+            } else if p.fresh || p.hidden {
+                snap(&p.props, "X", &mut p.x, x);
+                fade_in(&c, &p.visual, dur);
+                p.fresh = false;
+                p.hidden = false;
+            } else {
+                glide(&c, &p.props, "X", &mut p.x, x, dur);
+            }
+        }
+    }
+
+    /// While a tray icon is dragged over the island at `x` (dock-window pixels): the place
+    /// among the other icons where it would land, as `tray::move_to` will put it (before the
+    /// first one whose middle is right of it). Off the island it keeps its own place.
+    fn tray_gap_at(&self, x: f32, on_island: bool) -> Option<usize> {
+        let st = self.status.as_ref()?;
+        let (key, _, true) = st.tray_drag.as_ref()? else { return None };
+        let first = st.overflow as usize;
+        let own = st.tray_keys.iter().position(|k| k == key)?;
+        if !on_island {
+            return Some(own);
+        }
+        let others = st.tray_keys.iter().enumerate().filter(|(i, _)| *i != own);
+        let mut at = 0;
+        for (i, _) in others {
+            let z = st.zones.get(first + i)?;
+            if x < self.layout.status_left + (z[0] + z[1]) / 2.0 {
+                return Some(at);
+            }
+            at += 1;
+        }
+        Some(at)
     }
 
     /// Once a second: has the time, network, sound or battery changed?
@@ -2754,25 +2958,41 @@ impl Dock {
             }
             st.pressed = None;
             st.hover = None;
+            // Its place stays open for it until it moves elsewhere.
+            let gap = self.tray_gap_at(x, false);
+            if let Some(st) = self.status.as_mut() {
+                st.tray_gap = gap;
+            }
             self.redraw_status();
             return true;
         }
         crate::ghost::move_to(pt);
         // Over the "^" (hidden icons): it lights up, as dropping there hides the icon.
         let over = self.status_zone(x, y).filter(|&i| matches!(self.zone_kind(i), Some(Zone::Overflow)));
+        // Over the island, the other icons make room where it would land.
+        let gap = self.tray_gap_at(x, over.is_none() && self.on_island(x, y));
         if let Some(st) = self.status.as_mut() {
+            let moved = st.tray_gap != gap;
+            st.tray_gap = gap;
             if st.hover != over {
                 st.hover = over;
                 self.redraw_status();
+            } else if moved {
+                self.place_tray_icons();
             }
         }
         true
     }
 
+    /// (x, y), in dock-window pixels, is on the clock-and-tray island.
+    fn on_island(&self, x: f32, y: f32) -> bool {
+        let m = self.metrics();
+        x >= self.layout.status_left && x <= self.layout.outer_right && y >= m.win_h - m.plate_h && y <= m.win_h
+    }
+
     /// Button released after dragging a tray icon: dropped off the island, it joins the hidden
     /// icons. Returns false if no icon was being dragged.
     fn tray_drag_drop(&mut self, x: f32, y: f32) -> bool {
-        let m = self.metrics();
         let Some((key, _, active)) = self.status.as_mut().and_then(|s| s.tray_drag.take()) else { return false };
         if !active {
             unsafe {
@@ -2783,7 +3003,7 @@ impl Dock {
         unsafe {
             let _ = ReleaseCapture();
         }
-        let on_island = x >= self.layout.status_left && x <= self.layout.outer_right && y >= m.win_h - m.plate_h && y <= m.win_h;
+        let on_island = self.on_island(x, y);
         let on_chevron = self.status_zone(x, y).is_some_and(|i| matches!(self.zone_kind(i), Some(Zone::Overflow)));
         // Dropped on the island: it moves to where it was dropped. On the "^" or off the
         // island: into the hidden icons (like on Windows' taskbar).
@@ -2791,6 +3011,7 @@ impl Dock {
         if let Some(st) = self.status.as_mut() {
             st.pressed = None;
             st.hover = None;
+            st.tray_gap = None;
         }
         if on_island && !on_chevron {
             let mut wr = RECT::default();

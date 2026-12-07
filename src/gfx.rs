@@ -850,7 +850,10 @@ impl Gfx {
         (x.ceil(), zones)
     }
 
-    /// Draws the status area into `surface` (resizing it to fit). Returns its width and zones.
+    /// Draws the status area's back layer into `surface` (resizing it to fit): the hover
+    /// highlight and the overflow button. The tray icons and the system icons with the clock
+    /// are pieces of their own (`draw_tray_icon`, `draw_status_tail`), so they can slide when
+    /// icons come, go or are moved. Returns its width and zones.
     pub fn draw_status(&self, surface: &CompositionDrawingSurface, look: &StatusLook, h: f32, s: f32) -> Result<(f32, Vec<[f32; 2]>)> {
         let (w, zones) = self.status_layout(look, s);
         unsafe {
@@ -862,7 +865,6 @@ impl Gfx {
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
                 let (ox, oy) = (off.x as f32, off.y as f32);
-                let first = look.overflow as usize;
                 let v = if look.ink { 0.0 } else { 1.0 };
                 let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: v, g: v, b: v, a }, None);
                 // Hover highlight (WinUI subtle fill), pill-shaped like the taskbar's.
@@ -879,24 +881,6 @@ impl Gfx {
                         &brush(a)?,
                     );
                 }
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    colorContext: ManuallyDrop::new(None),
-                };
-                let icon = (18.0 * s).round();
-                for (i, img) in look.tray.iter().enumerate() {
-                    let Some((px, iw, ih)) = img else { continue };
-                    let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) else { continue };
-                    let z = zones[i + first];
-                    // Sharp: an icon that is already about the right size is drawn pixel for pixel,
-                    // on whole pixels; only ones far off are resized.
-                    let size = if (*iw as f32) <= icon && (*iw as f32) >= icon * 0.8 && iw == ih { *iw as f32 } else { icon };
-                    let (x, y) = ((ox + (z[0] + z[1] - size) / 2.0).round(), (oy + (h - size) / 2.0).round());
-                    ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
-                }
                 let white = brush(0.96)?;
                 let centred = |family: PCWSTR, size: f32| -> Result<IDWriteTextFormat> {
                     let f = self.engine.dwrite.CreateTextFormat(family, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
@@ -912,6 +896,47 @@ impl Gfx {
                     let g: Vec<u16> = (if look.overflow_open { "\u{E70D}" } else { "\u{E70E}" }).encode_utf16().collect();
                     ctx.DrawText(&g, &chevron, &D2D_RECT_F { left: ox + z[0], top: oy, right: ox + z[1], bottom: oy + h }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
+                Ok(())
+            })();
+            interop.EndDraw()?;
+            result?;
+        }
+        Ok((w, zones))
+    }
+
+    /// Where the piece with the system icons and the clock starts in the status area (on a
+    /// whole pixel, so its text stays crisp), and how wide it is.
+    pub fn status_tail_span(look: &StatusLook, zones: &[[f32; 2]]) -> (f32, f32) {
+        let sys = zones[look.overflow as usize + look.tray.len()];
+        let end = zones.last().map_or(sys[1], |z| z[1]);
+        let left = sys[0].floor();
+        (left, (end - left).ceil() + 1.0)
+    }
+
+    /// Draws the network, sound and battery icons and the clock into `surface` (resizing it to
+    /// fit): the piece of the status area from `status_tail_span`.
+    pub fn draw_status_tail(&self, surface: &CompositionDrawingSurface, look: &StatusLook, zones: &[[f32; 2]], h: f32, s: f32) -> Result<()> {
+        let (left, w) = Self::status_tail_span(look, zones);
+        unsafe {
+            surface.Resize(SizeInt32 { Width: w as i32, Height: h.ceil() as i32 })?;
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut off = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let result = (|| -> Result<()> {
+                // Zones are in status-area units; this piece starts at `left`.
+                let (ox, oy) = (off.x as f32 - left, off.y as f32);
+                let first = look.overflow as usize;
+                let v = if look.ink { 0.0 } else { 1.0 };
+                let white = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: v, g: v, b: v, a: 0.96 }, None)?;
+                let centred = |family: PCWSTR, size: f32| -> Result<IDWriteTextFormat> {
+                    let f = self.engine.dwrite.CreateTextFormat(family, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+                    f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    Ok(f)
+                };
                 // Network, sound, battery.
                 let glyphs = centred(w!("Segoe Fluent Icons"), 15.0 * s)?;
                 let sz = zones[first + look.tray.len()];
@@ -945,7 +970,46 @@ impl Gfx {
             interop.EndDraw()?;
             result?;
         }
-        Ok((w, zones))
+        Ok(())
+    }
+
+    /// How big a tray icon is drawn, in pixels. Sharp: an icon that is already about the right
+    /// size is drawn pixel for pixel; only ones far off are resized.
+    pub fn tray_icon_px(img: Option<&(Vec<u8>, u32, u32)>, s: f32) -> f32 {
+        let icon = (18.0 * s).round();
+        match img {
+            Some((_, iw, ih)) if (*iw as f32) <= icon && (*iw as f32) >= icon * 0.8 && iw == ih => *iw as f32,
+            _ => icon,
+        }
+    }
+
+    /// Draws one tray icon into `surface`, resized to a `size` square.
+    pub fn draw_tray_icon(&self, surface: &CompositionDrawingSurface, img: &(Vec<u8>, u32, u32), size: f32) -> Result<()> {
+        let (px, iw, ih) = img;
+        if *iw == 0 || *ih == 0 || px.len() < (*iw as usize) * (*ih as usize) * 4 {
+            return Ok(());
+        }
+        unsafe {
+            surface.Resize(SizeInt32 { Width: size as i32, Height: size as i32 })?;
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut off = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: ManuallyDrop::new(None),
+            };
+            if let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) {
+                let (x, y) = (off.x as f32, off.y as f32);
+                ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            }
+            interop.EndDraw()?;
+        }
+        Ok(())
     }
 }
 
