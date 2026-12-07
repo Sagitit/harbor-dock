@@ -65,6 +65,11 @@ struct Overflow {
     dragging: Option<String>,
     /// The app whose right-click menu may be open (its process id), or 0.
     menu_pid: u32,
+    /// Icons already handed to the graphics card (by picture), and the device they're on:
+    /// a hover only redraws, it doesn't send them again.
+    bitmaps: RefCell<(Option<ID2D1Device>, Vec<(Rc<(Vec<u8>, u32, u32)>, ID2D1Bitmap1)>)>,
+    /// The name line's text style, and the scale it was made for.
+    tip_format: RefCell<Option<(f32, IDWriteTextFormat)>>,
 }
 
 thread_local! {
@@ -253,6 +258,8 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
             down: None,
             dragging: None,
             menu_pid: 0,
+            bitmaps: RefCell::new((None, Vec::new())),
+            tip_format: RefCell::new(None),
         })
     }
 }
@@ -375,10 +382,25 @@ impl Overflow {
                     colorContext: ManuallyDrop::new(None),
                 };
                 let icon = (20.0 * s).round();
+                let mut cache = self.bitmaps.borrow_mut();
+                // A new graphics device (after a driver reset): the old bitmaps are no use.
+                let device = ctx.GetDevice().ok();
+                if cache.0 != device {
+                    *cache = (device, Vec::new());
+                }
+                // Only the icons on show now.
+                cache.1.retain(|(img, _)| self.icons.iter().any(|t| t.image.as_ref().is_some_and(|i| Rc::ptr_eq(i, img))));
                 for (i, t) in self.icons.iter().enumerate() {
-                    let Some(img) = t.image.as_deref() else { continue };
-                    let (px, iw, ih) = img;
-                    let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) else { continue };
+                    let Some(rc) = t.image.as_ref() else { continue };
+                    let (px, iw, ih) = &**rc;
+                    let bmp = match cache.1.iter().find(|(img, _)| Rc::ptr_eq(img, rc)) {
+                        Some((_, b)) => b.clone(),
+                        None => {
+                            let Ok(b) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) else { continue };
+                            cache.1.push((rc.clone(), b.clone()));
+                            b
+                        }
+                    };
                     let r = self.cell_rect(i, w);
                     // Sharp: near-size icons pixel for pixel, on whole pixels.
                     let size = if (*iw as f32) <= icon && (*iw as f32) >= icon * 0.8 && iw == ih { *iw as f32 } else { icon };
@@ -391,12 +413,20 @@ impl Overflow {
                     Some(t) if !t.is_empty() => (t, 0.95),
                     _ => ("Hidden icons".to_string(), 0.6),
                 };
-                let fmt = self.dwrite.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0 * s, w!("en-us"))?;
-                fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
-                let _ = fmt.SetTrimming(&trim, None);
+                let cached = self.tip_format.borrow().as_ref().filter(|(k, _)| *k == s).map(|(_, f)| f.clone());
+                let fmt = match cached {
+                    Some(f) => f,
+                    None => {
+                        let fmt = self.dwrite.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0 * s, w!("en-us"))?;
+                        fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                        let _ = fmt.SetTrimming(&trim, None);
+                        *self.tip_format.borrow_mut() = Some((s, fmt.clone()));
+                        fmt
+                    }
+                };
                 let wide: Vec<u16> = text.encode_utf16().collect();
                 ctx.DrawText(&wide, &fmt, &D2D_RECT_F { left: 8.0 * s, top: h - (TIP_H + PAD / 2.0) * s, right: w - 8.0 * s, bottom: h - PAD / 2.0 * s }, &brush(alpha)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 Ok(())

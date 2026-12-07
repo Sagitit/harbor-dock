@@ -52,6 +52,8 @@ thread_local! {
     static AREAS: std::cell::RefCell<std::collections::HashMap<isize, std::rc::Rc<Area>>> = Default::default();
     /// The capture's drawing device (pop-up copies are drawn with it too), once a dock has one.
     static DEVICE: std::cell::RefCell<Option<CompositionGraphicsDevice>> = const { std::cell::RefCell::new(None) };
+    /// The same device, for the screen capture.
+    static WINRT_DEVICE: std::cell::RefCell<Option<IDirect3DDevice>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The screen copy for pop-up window `hwnd`, if a dock is capturing the screen (liquid glass on).
@@ -162,19 +164,30 @@ pub struct Liquid {
 impl Liquid {
     pub fn new(c: &Compositor, hwnd: HWND, s: f32) -> Result<Liquid> {
         unsafe {
-            // The capture needs a real graphics card (the dock itself draws in software).
-            let mut d3d = None;
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)?;
-            let d3d: ID3D11Device = d3d.ok_or_else(|| Error::from(E_FAIL))?;
-            // The capture runs on its own thread.
-            if let Ok(mt) = d3d.cast::<ID3D11Multithread>() {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-            let dxgi: IDXGIDevice = d3d.cast()?;
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
-            let d2d = factory.CreateDevice(&dxgi)?;
-            let device = c.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&d2d)?;
-            let winrt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+            // One graphics device for every dock's capture and every pop-up's copy: a pop-up on
+            // another display draws from that display's frames, which must be on its device.
+            let shared = DEVICE.with(|d| d.borrow().clone()).zip(WINRT_DEVICE.with(|d| d.borrow().clone()));
+            let (device, winrt_device) = match shared {
+                Some(shared) => shared,
+                None => {
+                    // The capture needs a real graphics card (the dock itself draws in software).
+                    let mut d3d = None;
+                    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)?;
+                    let d3d: ID3D11Device = d3d.ok_or_else(|| Error::from(E_FAIL))?;
+                    // The capture runs on its own thread.
+                    if let Ok(mt) = d3d.cast::<ID3D11Multithread>() {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                    let dxgi: IDXGIDevice = d3d.cast()?;
+                    let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
+                    let d2d = factory.CreateDevice(&dxgi)?;
+                    let device = c.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&d2d)?;
+                    let winrt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+                    DEVICE.with(|d| *d.borrow_mut() = Some(device.clone()));
+                    WINRT_DEVICE.with(|d| *d.borrow_mut() = Some(winrt_device.clone()));
+                    (device, winrt_device)
+                }
+            };
 
             // For checking the look in screenshots (HARBOR_LIQUID_TEST=1): copy the screen a
             // little above the dock instead, so the dock needn't hide from capture.
@@ -213,7 +226,6 @@ impl Liquid {
             brush.SetVerticalAlignmentRatio(0.0)?;
             visual.SetBrush(&brush)?;
             visual.SetSize(windows::Foundation::Numerics::Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
-            DEVICE.with(|d| *d.borrow_mut() = Some(device.clone()));
             let feed = std::rc::Rc::new(std::cell::RefCell::new(Feed {
                 hwnd: hwnd.0 as isize,
                 pool: pool.clone(),
@@ -372,6 +384,7 @@ impl Drop for Liquid {
         if FEEDS.with(|f| f.borrow().is_empty()) {
             // Liquid glass is off: the pop-ups go back to Windows' blur, and to screenshots.
             DEVICE.with(|d| *d.borrow_mut() = None);
+            WINRT_DEVICE.with(|d| *d.borrow_mut() = None);
             for (k, _) in AREAS.with(|a| std::mem::take(&mut *a.borrow_mut())) {
                 unsafe {
                     let _ = SetWindowDisplayAffinity(HWND(k as *mut _), WDA_NONE);

@@ -519,18 +519,18 @@ impl Gfx {
                     around.CombineWithGeometry(&geom, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)?;
                     sink.Close()?;
                     let frame: ID2D1Geometry = frame.cast()?;
-                    ctx.PushLayer(
-                        &D2D1_LAYER_PARAMETERS1 {
-                            contentBounds: D2D_RECT_F { left: l, top: t, right: l + ts, bottom: t + ts },
-                            geometricMask: ManuallyDrop::new(Some(geom.clone())),
-                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            maskTransform: Matrix3x2::identity(),
-                            opacity: 1.0,
-                            opacityBrush: ManuallyDrop::new(None),
-                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                        },
-                        None::<&ID2D1Layer>,
-                    );
+                    // The parameters hold a reference to the mask: given back once it's pushed.
+                    let mut layer = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: D2D_RECT_F { left: l, top: t, right: l + ts, bottom: t + ts },
+                        geometricMask: ManuallyDrop::new(Some(geom.clone())),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    ctx.PushLayer(&layer, None::<&ID2D1Layer>);
+                    ManuallyDrop::drop(&mut layer.geometricMask);
                     let result = (|| -> Result<()> {
                         // Shade up from the bottom edge, in a deeper tone of the tile's colour.
                         let d = |v: f32| v * 0.35;

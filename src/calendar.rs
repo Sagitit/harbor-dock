@@ -163,6 +163,8 @@ struct Calendar {
     ease_in: CubicBezierEasingFunction,
     ease_out: CubicBezierEasingFunction,
     dwrite: IDWriteFactory,
+    /// Text styles already made: (font, weight, alignment, size, scale, cut off with "…").
+    formats: RefCell<std::collections::HashMap<(usize, i32, i32, u32, u32, bool), IDWriteTextFormat>>,
     /// The month on show.
     year: i32,
     month: u32,
@@ -404,6 +406,7 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             ease_in,
             ease_out,
             dwrite,
+            formats: RefCell::new(std::collections::HashMap::new()),
             year: t.y,
             month: t.m,
             selected: None,
@@ -804,6 +807,32 @@ impl Calendar {
         let _ = self.paint();
     }
 
+    /// A text style (made once, then kept): one line, centred up and down; `ellipsis`: cut off
+    /// with "…" when it doesn't fit.
+    fn format(&self, font: PCWSTR, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, size: f32, ellipsis: bool) -> Result<IDWriteTextFormat> {
+        let key = (font.0 as usize, weight.0, align.0, size.to_bits(), self.s.to_bits(), ellipsis);
+        if let Some(f) = self.formats.borrow().get(&key) {
+            return Ok(f.clone());
+        }
+        unsafe {
+            let fmt = self.dwrite.CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+            fmt.SetTextAlignment(align)?;
+            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if ellipsis {
+                let sign = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+                fmt.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &sign)?;
+            }
+            let mut formats = self.formats.borrow_mut();
+            // Swipes and scale changes make new sizes: don't let them pile up.
+            if formats.len() > 64 {
+                formats.clear();
+            }
+            formats.insert(key, fmt.clone());
+            Ok(fmt)
+        }
+    }
+
     fn paint(&self) -> Result<()> {
         let s = self.s;
         let (w, _) = (W * s, H * s);
@@ -823,10 +852,7 @@ impl Calendar {
             let result = (|| -> Result<()> {
                 let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: ink.0, g: ink.1, b: ink.2, a }, None);
                 let text = |txt: &str, r: D2D_RECT_F, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, b: &ID2D1Brush, font: PCWSTR| -> Result<()> {
-                    let fmt = self.dwrite.CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))?;
-                    fmt.SetTextAlignment(align)?;
-                    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    let fmt = self.format(font, weight, align, size * s, false)?;
                     let wide: Vec<u16> = txt.encode_utf16().collect();
                     ctx.DrawText(&wide, &fmt, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                     Ok(())
@@ -845,12 +871,7 @@ impl Calendar {
                 }
                 // Text cut off with "…" when it doesn't fit.
                 let clipped = |txt: &str, r: D2D_RECT_F, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, b: &ID2D1Brush| -> Result<()> {
-                    let fmt = self.dwrite.CreateTextFormat(ui, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))?;
-                    fmt.SetTextAlignment(align)?;
-                    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                    let sign = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
-                    fmt.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &sign)?;
+                    let fmt = self.format(ui, weight, align, size * s, true)?;
                     let wide: Vec<u16> = txt.encode_utf16().collect();
                     ctx.DrawText(&wide, &fmt, &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     Ok(())
