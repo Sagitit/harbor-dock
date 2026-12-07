@@ -1187,7 +1187,7 @@ impl Settings {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32));
             ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
@@ -1373,7 +1373,7 @@ impl Settings {
                 ctx.PopAxisAlignedClip();
                 Ok(())
             })();
-            interop.EndDraw()?;
+            drawing.end()?;
             result
         }
     }

@@ -359,7 +359,7 @@ impl Overflow {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32));
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
@@ -431,7 +431,7 @@ impl Overflow {
                 ctx.DrawText(&wide, &fmt, &D2D_RECT_F { left: 8.0 * s, top: h - (TIP_H + PAD / 2.0) * s, right: w - 8.0 * s, bottom: h - PAD / 2.0 * s }, &brush(alpha)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 Ok(())
             })();
-            interop.EndDraw()?;
+            drawing.end()?;
             result
         }
     }

@@ -54,6 +54,8 @@ thread_local! {
     static DEVICE: std::cell::RefCell<Option<CompositionGraphicsDevice>> = const { std::cell::RefCell::new(None) };
     /// The same device, for the screen capture.
     static WINRT_DEVICE: std::cell::RefCell<Option<IDirect3DDevice>> = const { std::cell::RefCell::new(None) };
+    /// The same device again, to check it still works (see `lost`).
+    static D3D_DEVICE: std::cell::RefCell<Option<ID3D11Device>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The screen copy for pop-up window `hwnd`, if a dock is capturing the screen (liquid glass on).
@@ -188,6 +190,7 @@ impl Liquid {
                     let winrt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
                     DEVICE.with(|d| *d.borrow_mut() = Some(device.clone()));
                     WINRT_DEVICE.with(|d| *d.borrow_mut() = Some(winrt_device.clone()));
+                    D3D_DEVICE.with(|d| *d.borrow_mut() = Some(d3d.clone()));
                     (device, winrt_device)
                 }
             };
@@ -351,7 +354,7 @@ fn paint(f: &Feed, surface: &CompositionDrawingSurface, frame: &Frame, at: POINT
         let dxgi: IDXGISurface = access.GetInterface()?;
         let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
         let mut off = POINT::default();
-        let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+        let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
         let result = (|| -> Result<()> {
             ctx.SetDpi(96.0, 96.0);
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -380,7 +383,7 @@ fn paint(f: &Feed, surface: &CompositionDrawingSurface, frame: &Frame, at: POINT
             );
             Ok(())
         })();
-        interop.EndDraw()?;
+        drawing.end()?;
         result
     }
 }
@@ -398,6 +401,7 @@ impl Drop for Liquid {
             // Liquid glass is off: the pop-ups go back to Windows' blur, and to screenshots.
             DEVICE.with(|d| *d.borrow_mut() = None);
             WINRT_DEVICE.with(|d| *d.borrow_mut() = None);
+            D3D_DEVICE.with(|d| *d.borrow_mut() = None);
             for (k, _) in AREAS.with(|a| std::mem::take(&mut *a.borrow_mut())) {
                 unsafe {
                     let _ = SetWindowDisplayAffinity(HWND(k as *mut _), WDA_NONE);
@@ -408,6 +412,11 @@ impl Drop for Liquid {
             let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
         }
     }
+}
+
+/// Why liquid glass's graphics device stopped working, if it has (a display driver reset).
+pub fn lost() -> Option<Error> {
+    D3D_DEVICE.with(|d| d.borrow().as_ref().and_then(|d| unsafe { d.GetDeviceRemovedReason().err() }))
 }
 
 /// Starts capturing the display into `pool` (no mouse pointer, no yellow frame).

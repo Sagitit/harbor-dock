@@ -470,7 +470,7 @@ impl Setup {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             let base = Matrix3x2::translation(off.x as f32, off.y as f32);
             ctx.SetTransform(&base);
@@ -592,7 +592,7 @@ impl Setup {
                 }
                 Ok(())
             })();
-            interop.EndDraw()?;
+            drawing.end()?;
             *self.hits.borrow_mut() = hits;
             result
         }

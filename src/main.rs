@@ -14,6 +14,7 @@ mod apps;
 mod config;
 mod dock;
 mod gfx;
+mod health;
 mod preview;
 mod minanim;
 mod premin;
@@ -109,6 +110,19 @@ const WM_APP_OWN_TRAY: u32 = WM_APP + 24;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 25;
 /// Controller timer: put Harbor Dock's own tray icon next to the clock, the first time.
 const TIMER_OWN_TRAY: usize = 40;
+/// Controller timer: look over the dock's drawing every few seconds (see `health`).
+const TIMER_HEALTH: usize = 41;
+const HEALTH_EVERY_MS: u32 = 5000;
+/// Controller timer: restart to put the drawing right, a moment after trouble was seen.
+const TIMER_REPAIR: usize = 42;
+/// Health checks in a row that found a dock hidden by Windows.
+static CLOAKED_CHECKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The dock window seen hidden by Windows on the last health check (0: none).
+static CLOAKED_DOCK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// The restart waiting on `TIMER_REPAIR` is for a dock hidden by Windows: called off if it shows again.
+static REPAIR_FOR_CLOAK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The taskbar was shown because no dock worked (see `keep_a_dock`).
+static TASKBAR_LENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How many times we've waited for Windows to list our own tray icon.
 static OWN_TRAY_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -310,7 +324,8 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                     for_each_dock(Dock::reload_config);
                     sync_docks();
-                    taskbar::apply(cfg.hide_taskbar);
+                    // Not while it stands in for a dock that doesn't work (see `keep_a_dock`).
+                    taskbar::apply(cfg.hide_taskbar && !TASKBAR_LENT.load(Ordering::Relaxed));
                     settings::config_changed();
                     setup::config_changed();
                     // OLED care may have been switched on (or off: one more tick puts it back).
@@ -358,6 +373,22 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     // Only while a dock uses it (a settings change starts it again).
                     if needed {
                         SetTimer(hwnd, TIMER_OLED, 500, None);
+                    }
+                },
+                TIMER_HEALTH => unsafe {
+                    check_health();
+                    SetTimer(hwnd, TIMER_HEALTH, HEALTH_EVERY_MS, None);
+                },
+                TIMER_REPAIR => unsafe {
+                    if DOCKS.with(|d| d.try_borrow_mut().is_err()) {
+                        // A menu is open: once it closes.
+                        SetTimer(hwnd, TIMER_REPAIR, 1000, None);
+                    } else if REPAIR_FOR_CLOAK.swap(false, Ordering::Relaxed) && cloaked_dock().is_none() {
+                        health::log("the dock is showing again: not restarting");
+                    } else if health::may_repair() {
+                        health::log("restarting to put the dock right");
+                        RESTART.store(true, Ordering::Relaxed);
+                        PostQuitMessage(0);
                     }
                 },
                 TIMER_SYNC => sync_docks(),
@@ -477,6 +508,104 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
+const CLOAK_TROUBLE: &str = "the dock window stayed hidden by Windows";
+
+/// The dock window (on any display) that Windows is hiding although it should show, if any.
+/// `None` too while the docks are busy (a menu open).
+fn cloaked_dock() -> Option<isize> {
+    DOCKS.with(|d| d.try_borrow().ok().and_then(|docks| docks.iter().find(|d| d.cloaked()).map(|d| d.hwnd.0 as isize)))
+}
+
+/// Looks for signs that Windows broke the dock's drawing (see `health`), and if there are,
+/// restarts the dock a moment later.
+fn check_health() {
+    if let Some(e) = ENGINE.with(|e| e.borrow().as_ref().and_then(|e| e.lost())) {
+        health::want_repair(&format!("graphics device lost ({:#010x})", e.code().0 as u32));
+    }
+    if let Some(e) = liquid::lost() {
+        health::want_repair(&format!("liquid glass graphics device lost ({:#010x})", e.code().0 as u32));
+    }
+    if health::dwm_restarted() {
+        health::want_repair("the desktop compositor (DWM) restarted");
+    }
+    // The same dock window hidden by Windows on three looks in a row (not just a moment, as in
+    // Task View).
+    if DOCKS.with(|d| d.try_borrow().is_ok()) {
+        let now = cloaked_dock().unwrap_or(0);
+        let before = CLOAKED_DOCK.swap(now, Ordering::Relaxed);
+        let n = if now != 0 && now == before { CLOAKED_CHECKS.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+        if n == 0 {
+            CLOAKED_CHECKS.store(0, Ordering::Relaxed);
+        }
+        if n >= 2 {
+            CLOAKED_CHECKS.store(0, Ordering::Relaxed);
+            health::want_repair(CLOAK_TROUBLE);
+        }
+    }
+    keep_a_dock();
+    if let Some(reason) = health::take_wanted() {
+        REPAIR_FOR_CLOAK.store(reason == CLOAK_TROUBLE, Ordering::Relaxed);
+        // A moment to let Windows settle (a driver or the compositor coming back).
+        unsafe {
+            SetTimer(controller(), TIMER_REPAIR, 3000, None);
+        }
+    }
+}
+
+/// No dock works (its window couldn't draw, say, while Windows was recovering): give the
+/// taskbar back meanwhile, and try again. Once a dock works again (made here, or by a rebuild
+/// after a display change), the taskbar goes back to what the settings say.
+fn keep_a_dock() {
+    if dock_works() == Some(true) {
+        settle_taskbar();
+        return;
+    }
+    if dock_works().is_none() {
+        return;
+    }
+    let (cfg, _) = config::Config::load();
+    if wanted_displays(&cfg, &list_displays()).is_empty() {
+        return;
+    }
+    if taskbar::is_hidden() {
+        health::log("no working dock: showing the taskbar until there is one");
+        taskbar::apply(false);
+        TASKBAR_LENT.store(true, Ordering::Relaxed);
+    }
+    if ENGINE.with(|e| e.borrow().as_ref().is_some_and(|e| e.lost().is_some())) {
+        // Nothing can be drawn with a lost device: only a restart helps (see `check_health`).
+        return;
+    }
+    // Try again: a dock that couldn't draw builds itself again, a missing one is made.
+    for_each_dock(|d| {
+        if !d.usable() {
+            d.rebuild();
+        }
+    });
+    sync_docks();
+    if dock_works() == Some(true) {
+        settle_taskbar();
+    }
+}
+
+/// Whether any dock works (`None` while the docks are busy: a menu open). None does while the
+/// drawing device is lost, however they were built (until a restart, which may be held back).
+fn dock_works() -> Option<bool> {
+    let lost = ENGINE.with(|e| e.borrow().as_ref().is_some_and(|e| e.lost().is_some()));
+    DOCKS.with(|d| d.try_borrow().ok().map(|d| !lost && d.iter().any(|d| d.usable())))
+}
+
+/// The taskbar was shown while no dock worked: a dock works again, so hide it again if the
+/// settings ask for that.
+fn settle_taskbar() {
+    if TASKBAR_LENT.swap(false, Ordering::Relaxed) {
+        health::log("dock working again");
+        if config::Config::load().0.hide_taskbar {
+            taskbar::apply(true);
+        }
+    }
+}
+
 /// Makes sure there is exactly one dock on each display the settings ask for.
 fn sync_docks() {
     let (cfg, _) = config::Config::load();
@@ -537,7 +666,8 @@ fn create_dock(engine: &Rc<gfx::Engine>, mon: HMONITOR) -> Option<Dock> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as *const _, 4);
         let no_round = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as *const _, 4);
-        let Ok(gfx) = gfx::Gfx::new(engine, hwnd) else {
+        let gfx = gfx::Gfx::new(engine, hwnd).inspect_err(|e| health::log(&format!("dock window couldn't draw: {}", e.message())));
+        let Ok(gfx) = gfx else {
             let _ = DestroyWindow(hwnd);
             return None;
         };
@@ -741,6 +871,16 @@ fn main() {
         // window comes to the front): the magic lamp starts from it.
         SetTimer(ctl, TIMER_SNAP, 700, None);
         sync_docks();
+        // No dock could be made: not without a taskbar too (and try again).
+        keep_a_dock();
+        health::log(&format!("Harbor Dock {} started", env!("CARGO_PKG_VERSION")));
+        // Remember which compositor is running now, then check every few seconds.
+        let _ = health::dwm_restarted();
+        SetTimer(ctl, TIMER_HEALTH, HEALTH_EVERY_MS, None);
+        if std::env::var("HARBOR_TEST_REPAIR").is_ok_and(|v| v == "1") {
+            // For checking the self-restart: act as if the drawing broke.
+            health::want_repair("test (HARBOR_TEST_REPAIR=1)");
+        }
         if want_settings {
             let _ = PostMessageW(ctl, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
         }

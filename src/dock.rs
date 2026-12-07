@@ -200,6 +200,8 @@ pub struct Dock {
     layout: Layout,
     rest: Layout,
     hidden: bool,
+    /// The last build of its visuals worked (see `usable`).
+    built: bool,
     drag: Option<Drag>,
     /// Auto-hide: the dock has slid off-screen and only a thin strip at the edge listens for the mouse.
     tucked: bool,
@@ -279,6 +281,7 @@ impl Dock {
             layout: Layout::default(),
             rest: Layout::default(),
             hidden: false,
+            built: false,
             drag: None,
             tucked: false,
             stowed: false,
@@ -324,7 +327,13 @@ impl Dock {
         crate::status::SECONDS.store(self.cfg.clock_seconds, std::sync::atomic::Ordering::Relaxed);
         crate::preview::set_title_style(self.cfg.preview_title_size, self.cfg.preview_title_bold);
         self.place_window();
-        let _ = self.build_scene();
+        self.built = match self.build_scene() {
+            Ok(()) => true,
+            Err(e) => {
+                crate::health::log(&format!("the dock couldn't be drawn: {}", e.message()));
+                false
+            }
+        };
         self.refresh();
         if self.cfg.auto_hide {
             // Show briefly after start-up or a settings change, then slide away.
@@ -367,7 +376,9 @@ impl Dock {
         // Liquid glass captures the screen behind the dock; the other looks don't need to.
         if self.cfg.glass().liquid {
             if self.liquid.is_none() {
-                self.liquid = crate::liquid::Liquid::new(&c, self.hwnd, m.s).ok();
+                self.liquid = crate::liquid::Liquid::new(&c, self.hwnd, m.s)
+                    .inspect_err(|e| crate::health::log(&format!("liquid glass couldn't start: {}", e.message())))
+                    .ok();
             }
             if let Some(l) = self.liquid.as_mut() {
                 l.set_look(self.cfg.liquid_blur, self.cfg.liquid_vivid);
@@ -560,14 +571,14 @@ impl Dock {
             marks.push(mark);
         }
         dot.SetOpacity(0.0)?;
-        let label = self.label.clone().expect("scene built");
+        let label = self.label.clone().ok_or_else(|| Error::from(E_FAIL))?;
         let children = self.gfx.root.Children()?;
         children.InsertBelow(&slot, &label)?;
         children.InsertBelow(&dot, &label)?;
 
         // Position and size are formulas the compositor evaluates each frame.
         let (icon_y, dot_d, dot_y) = self.rows();
-        let g = self.g.clone().expect("scene built");
+        let g = self.g.clone().ok_or_else(|| Error::from(E_FAIL))?;
         let props = c.CreatePropertySet()?;
         for (k, v) in [("R", self.win_w / 2.0), ("C", self.win_w / 2.0), ("S", 1.0), ("Y", icon_y), ("Lift", 0.0), ("A", 0.0)] {
             props.InsertScalar(&HSTRING::from(k), v)?;
@@ -793,6 +804,24 @@ impl Dock {
             target: Target { exe: Some(w.exe.clone()), aumid: w.aumid.clone(), exe_name: Some(apps::file_name(&w.exe)) },
             pin_index: None,
         }
+    }
+
+    /// Meant to be on screen, but Windows is hiding ("cloaking") the window: it counts as shown,
+    /// yet nothing of it appears.
+    pub fn cloaked(&self) -> bool {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        let mut cloaked = 0u32;
+        unsafe {
+            !self.hidden
+                && IsWindowVisible(self.hwnd).as_bool()
+                && DwmGetWindowAttribute(self.hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok()
+                && cloaked != 0
+        }
+    }
+
+    /// Its visuals were built (it isn't a blank window that Windows wouldn't let it draw in).
+    pub fn usable(&self) -> bool {
+        self.built
     }
 
     fn update_fullscreen(&mut self) {
@@ -2670,7 +2699,7 @@ impl Dock {
     fn make_status(&mut self) -> Result<()> {
         let m = self.metrics();
         let c = self.gfx.compositor.clone();
-        let g = self.g.clone().expect("scene built");
+        let g = self.g.clone().ok_or_else(|| Error::from(E_FAIL))?;
         let offset = format!("Vector3({STATUS_LEFT}, {}, 0)", m.win_h - m.plate_h);
         g.InsertScalar(&HSTRING::from("TW"), 1.0)?;
         g.InsertScalar(&HSTRING::from("TX"), 0.0)?;

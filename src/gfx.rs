@@ -27,6 +27,8 @@ use windows::core::*;
 pub struct Engine {
     compositor: Compositor,
     device: CompositionGraphicsDevice,
+    /// The drawing device under `device` (checked for a driver reset: see `lost`).
+    d3d: ID3D11Device,
     dwrite: IDWriteFactory,
     _queue: DispatcherQueueController,
 }
@@ -56,7 +58,47 @@ impl Engine {
             let interop: ICompositorInterop = compositor.cast()?;
             let device = interop.CreateGraphicsDevice(&d2d_device)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Rc::new(Engine { compositor, device, dwrite, _queue: queue }))
+            Ok(Rc::new(Engine { compositor, device, d3d, dwrite, _queue: queue }))
+        }
+    }
+
+    /// Why the drawing device stopped working, if it has (a display driver reset).
+    pub fn lost(&self) -> Option<Error> {
+        unsafe { self.d3d.GetDeviceRemovedReason().err() }
+    }
+}
+
+/// Starts drawing onto a surface (every surface is drawn through here, so a lost graphics
+/// device is noticed and the dock can restart itself: see `health`).
+pub fn begin_draw(interop: &ICompositionDrawingSurfaceInterop, off: &mut POINT) -> Result<(ID2D1DeviceContext, Drawing)> {
+    match unsafe { interop.BeginDraw(None, off) } {
+        Ok(ctx) => Ok((ctx, Drawing(Some(interop.clone())))),
+        Err(e) => {
+            crate::health::draw_failed(&e);
+            Err(e)
+        }
+    }
+}
+
+/// A draw in progress on a surface. `end` finishes it; if drawing stops early on an error,
+/// dropping it finishes it anyway: a draw left open blocks every later draw on the device.
+pub struct Drawing(Option<ICompositionDrawingSurfaceInterop>);
+
+impl Drawing {
+    pub fn end(mut self) -> Result<()> {
+        match self.0.take() {
+            Some(i) => unsafe { i.EndDraw() },
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        if let Some(i) = self.0.take() {
+            unsafe {
+                let _ = i.EndDraw();
+            }
         }
     }
 }
@@ -156,7 +198,7 @@ impl Gfx {
             surface.Resize(SizeInt32 { Width: w.ceil() as i32, Height: h.ceil() as i32 })?;
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
@@ -225,7 +267,7 @@ impl Gfx {
                 }
                 Ok(())
             })();
-            interop.EndDraw()?;
+            drawing.end()?;
             result
         }
     }
@@ -243,7 +285,7 @@ impl Gfx {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -261,7 +303,7 @@ impl Gfx {
                 ctx.PopAxisAlignedClip();
                 ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + w as f32, bottom: y + h as f32 }), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
             }
-            interop.EndDraw()?;
+            drawing.end()?;
         }
         Ok(())
     }
@@ -277,7 +319,7 @@ impl Gfx {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let (x, y) = (off.x as f32, off.y as f32);
@@ -301,7 +343,7 @@ impl Gfx {
                 Ok(())
             })();
             ctx.PopAxisAlignedClip();
-            interop.EndDraw()?;
+            drawing.end()?;
             result?;
         }
         let c = &self.compositor;
@@ -333,7 +375,7 @@ impl Gfx {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -358,7 +400,7 @@ impl Gfx {
                     None,
                 );
             }
-            interop.EndDraw()?;
+            drawing.end()?;
         }
         Ok(surface)
     }
@@ -377,7 +419,7 @@ impl Gfx {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
@@ -714,7 +756,7 @@ impl Gfx {
                 }
                 Ok(())
             })();
-            interop.EndDraw()?;
+            drawing.end()?;
             result?;
         }
         Ok(surface)
@@ -726,7 +768,7 @@ impl Gfx {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.45, g: 0.47, b: 0.52, a: 1.0 }, None)?;
@@ -739,7 +781,7 @@ impl Gfx {
                 },
                 &brush,
             );
-            interop.EndDraw()?;
+            drawing.end()?;
         }
         Ok(surface)
     }
@@ -769,7 +811,7 @@ impl Gfx {
 
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let (x, y) = (off.x as f32, off.y as f32);
@@ -789,7 +831,7 @@ impl Gfx {
                 ctx.DrawRoundedRectangle(&pill, &edge, 1.0, None);
             }
             ctx.DrawTextLayout(D2D_POINT_2F { x: x + padx, y: y + pady }, &layout, &fg, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            interop.EndDraw()?;
+            drawing.end()?;
             Ok((w, h))
         }
     }
@@ -872,7 +914,7 @@ impl Gfx {
             surface.Resize(SizeInt32 { Width: w as i32, Height: h.ceil() as i32 })?;
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
@@ -910,7 +952,7 @@ impl Gfx {
                 }
                 Ok(())
             })();
-            interop.EndDraw()?;
+            drawing.end()?;
             result?;
         }
         Ok((w, zones))
@@ -933,7 +975,7 @@ impl Gfx {
             surface.Resize(SizeInt32 { Width: w as i32, Height: h.ceil() as i32 })?;
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let result = (|| -> Result<()> {
@@ -979,7 +1021,7 @@ impl Gfx {
                 }
                 Ok(())
             })();
-            interop.EndDraw()?;
+            drawing.end()?;
             result?;
         }
         Ok(())
@@ -1005,7 +1047,7 @@ impl Gfx {
             surface.Resize(SizeInt32 { Width: size as i32, Height: size as i32 })?;
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             let mut off = POINT::default();
-            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut off)?;
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -1019,7 +1061,7 @@ impl Gfx {
                 let (x, y) = (off.x as f32, off.y as f32);
                 ctx.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             }
-            interop.EndDraw()?;
+            drawing.end()?;
         }
         Ok(())
     }
