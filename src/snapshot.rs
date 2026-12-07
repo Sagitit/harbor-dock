@@ -214,18 +214,37 @@ struct SaveJob {
     full: bool,
 }
 
+/// Pixel bytes and jobs held by the writer: queued or being written.
 static WRITER_PIXELS: AtomicUsize = AtomicUsize::new(0);
+static WRITER_JOBS: AtomicUsize = AtomicUsize::new(0);
+const WRITER_QUEUE: usize = 8;
+/// Preview seeds may fill only this many places in the queue: the rest stay free for the sharp
+/// images saved on minimize.
+const SEED_JOBS: usize = 6;
+/// How far the sharp images may take the writer past its pixel budget (two full-size frames).
+const FULL_EXTRA_PIXELS: usize = 32 * 1024 * 1024;
 
 impl Drop for SaveJob {
     fn drop(&mut self) {
         WRITER_PIXELS.fetch_sub(self.snap.pixels.len(), Ordering::AcqRel);
+        WRITER_JOBS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether a save may join the writer's queue, given what it already holds.
+fn writer_admits(full: bool, jobs_before: usize, pixels_before: usize, bytes: usize) -> bool {
+    let pixels = pixels_before.saturating_add(bytes);
+    if full {
+        pixels <= WRITER_PIXEL_BUDGET + FULL_EXTRA_PIXELS
+    } else {
+        jobs_before < SEED_JOBS && pixels <= WRITER_PIXEL_BUDGET
     }
 }
 
 // A single writer owns each staging filename. A slow disk can skip preview updates
 // without blocking the dock or accumulating an unbounded queue of full-size images.
 static WRITER: LazyLock<Option<mpsc::SyncSender<SaveJob>>> = LazyLock::new(|| {
-    let (send, recv) = mpsc::sync_channel(8);
+    let (send, recv) = mpsc::sync_channel(WRITER_QUEUE);
     std::thread::Builder::new().name("Harbor snapshot cache".into()).spawn(move || {
         while let Ok(job) = recv.recv() {
             let _ = write_snapshot(job);
@@ -234,17 +253,18 @@ static WRITER: LazyLock<Option<mpsc::SyncSender<SaveJob>>> = LazyLock::new(|| {
     Some(send)
 });
 
-/// `full`: the sharp image saved on minimize. Those are rare (one per minimize, and only one
-/// cached picture is ever above thumbnail size), so they always get a place in the queue, even
-/// with preview seeds still pending; seeds are dropped when it's busy.
+/// `full`: the sharp image saved on minimize. Preview seeds are dropped when the writer is busy;
+/// a sharp image still finds a free place in the queue (see `SEED_JOBS`) and some room past
+/// the pixel budget.
 fn save(hwnd: HWND, pid: u32, snap: Arc<Snap>, full: bool) {
     if let Some(writer) = &*WRITER {
         let bytes = snap.pixels.len();
-        let queued_before = WRITER_PIXELS.fetch_add(bytes, Ordering::AcqRel);
-        if full || queued_before.saturating_add(bytes) <= WRITER_PIXEL_BUDGET {
-            let _ = writer.try_send(SaveJob { key: hwnd.0 as isize, pid, snap, full });
-        } else {
-            WRITER_PIXELS.fetch_sub(bytes, Ordering::AcqRel);
+        let jobs_before = WRITER_JOBS.fetch_add(1, Ordering::AcqRel);
+        let pixels_before = WRITER_PIXELS.fetch_add(bytes, Ordering::AcqRel);
+        // From here the job gives both counts back when it's dropped: refused, or written.
+        let job = SaveJob { key: hwnd.0 as isize, pid, snap, full };
+        if writer_admits(full, jobs_before, pixels_before, bytes) {
+            let _ = writer.try_send(job);
         }
     }
 }
@@ -275,9 +295,17 @@ fn store_checkpoint(dir: &Path, key: isize, pid: u32, snap: &Snap, full: bool) -
     let frame = smaller.as_ref().unwrap_or(snap);
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{key:x}.{}.tmp", std::process::id()));
-    // This run's writer is the only one using this name: one left by a crashed run that had the
-    // same process id is simply overwritten.
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+    // This run's writer is the only one using this name, so anything already there was left by a
+    // crashed run that had the same process id: remove it (a link itself, never what it points
+    // to) and start a new file.
+    let create = || std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp);
+    let mut file = match create() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&tmp)?;
+            create()?
+        }
+        other => other?,
+    };
     let written = (|| {
         file.write_all(&CACHE_VERSION)?;
         for v in [pid, frame.w, frame.h] {
@@ -494,10 +522,10 @@ pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duratio
                 pending.in_flight.remove(&h);
                 drop(pending);
                 // A capture already running for it when the icon was clicked started before it:
-                // keep it (it's newer than what's cached), then take another one.
+                // keep it if it worked (it's newer than what's cached), then take another one.
                 let current = snap.as_ref().is_some_and(|s| s.taken >= asked);
                 let kept = keep_ready(hwnd, pid, snap, false);
-                if current || !kept || Instant::now() >= until {
+                if current || Instant::now() >= until {
                     return kept && current;
                 }
                 capture_soon(hwnd, notify, msg, Purpose::Preview);
@@ -864,6 +892,35 @@ mod tests {
         assert!(!queue.begin(5, Purpose::Foreground));
         // The stalled window still gets no second worker.
         assert!(!queue.begin(1, Purpose::Foreground));
+    }
+
+    #[test]
+    fn preview_seeds_leave_room_for_the_sharp_minimize_save() {
+        let frame = 1920 * 1080 * 4;
+        // Seeds stop at their share of the queue and at the pixel budget.
+        assert!(writer_admits(false, SEED_JOBS - 1, 0, frame));
+        assert!(!writer_admits(false, SEED_JOBS, 0, frame));
+        assert!(!writer_admits(false, 0, WRITER_PIXEL_BUDGET, frame));
+        // A sharp save still fits with the seeds' share full and the budget used up...
+        assert!(SEED_JOBS + 2 <= WRITER_QUEUE);
+        assert!(writer_admits(true, SEED_JOBS, WRITER_PIXEL_BUDGET, 1920 * 1920 * 4));
+        // ...but the writer's memory stays bounded.
+        assert!(!writer_admits(true, 0, WRITER_PIXEL_BUDGET + FULL_EXTRA_PIXELS, frame));
+    }
+
+    #[test]
+    fn a_staging_file_left_by_a_crashed_run_does_not_block_saves() {
+        let dir = std::env::temp_dir().join(format!("harbor-snapshot-leftover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let leftover = dir.join(format!("abc.{}.tmp", std::process::id()));
+        std::fs::write(&leftover, b"half-written").unwrap();
+        let written = store_checkpoint(&dir, 0xabc, 7, &frame(100, 80, 5), true);
+        let saved = std::fs::read(dir.join("abc.bin"));
+        let leftover_gone = !leftover.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(written.unwrap());
+        assert_eq!(saved.unwrap().len(), 16 + 100 * 80 * 4);
+        assert!(leftover_gone);
     }
 
     #[test]
