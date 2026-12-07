@@ -316,7 +316,7 @@ pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT, any_age: bool) -> boo
         }
         // The dock keeps a fresh picture of the window in front. Without a recent one, say so:
         // the caller then tries to take one now.
-        let Some(snap) = snapshot::get(target).filter(|s| any_age || s.taken.elapsed().as_millis() < 3000) else { return false };
+        let Some(snap) = snapshot::get(target).filter(|s| any_age || snapshot::freshness(target, s).as_millis() < 3000) else { return false };
         start(engine, target, &snap, win, icon, true);
         log(&format!("minimize: effect ready in {:?}, picture {}x{} for window {}x{}", t0.elapsed(), snap.w, snap.h, win.right - win.left, win.bottom - win.top));
         true
@@ -502,7 +502,7 @@ pub fn stand_by(engine: &Rc<Engine>, target: HWND) {
     }
     let usable = unsafe { !IsIconic(target).as_bool() && IsWindowVisible(target).as_bool() && (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0 };
     let spot = crate::dock::icon_spot(target);
-    let snap = snapshot::get(target).filter(|s| s.taken.elapsed().as_millis() < 1000);
+    let snap = snapshot::get(target).filter(|s| snapshot::freshness(target, s).as_millis() < 1000);
     let (true, Some(place), Some(icon), Some(snap)) = (usable, place_now(target), spot, snap) else {
         log(&format!("stand by: no (usable {usable}, icon {}, picture {})", spot.is_some(), snapshot::get(target).map(|s| format!("{:?} old", s.taken.elapsed())).unwrap_or("none".into())));
         return stand_down_all();
@@ -522,6 +522,13 @@ pub fn stand_by(engine: &Rc<Engine>, target: HWND) {
         // drawn it), and a minimize just then would show what's behind for a frame.
         let same = lamp.standby.as_ref().is_some_and(|s| s.target == target.0 as isize && s.place == place && s.icon == icon && s.win == win && s.snap.w == snap.w && s.snap.h == snap.h);
         if same {
+            // Nothing in the window changed: the cover already shows this picture.
+            if lamp.standby.as_ref().is_some_and(|s| s.snap.pixels == snap.pixels) {
+                if let Some(s) = lamp.standby.as_mut() {
+                    s.snap = snap;
+                }
+                return;
+            }
             let pixels = lamp.shaped(&snap, win);
             let painted = lamp.standby.as_ref().is_some_and(|s| lamp.gfx.draw_pixels(&s.picture, &pixels, snap.w, snap.h).is_ok());
             if painted {
@@ -579,7 +586,7 @@ pub fn before_minimize(engine: &Rc<Engine>, hwnd: HWND) -> Option<bool> {
         return Some(true);
     }
     // A foreground capture runs every two seconds. Use a recent frame without waiting.
-    let snap = snapshot::get(hwnd).filter(|s| s.taken.elapsed().as_millis() < 3000);
+    let snap = snapshot::get(hwnd).filter(|s| snapshot::freshness(hwnd, s).as_millis() < 3000);
     let (Some(place), Some(icon), Some(snap)) = (place_now(hwnd), crate::dock::icon_spot(hwnd), snap) else { return Some(false) };
     if unsafe { IsIconic(hwnd) }.as_bool() || !start(engine, hwnd, &snap, place, icon, true) {
         return Some(false);
@@ -968,6 +975,13 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             if let Some(lamp) = l.as_mut() {
                 let _ = lamp.gfx.root.Children().map(|k| k.RemoveAll());
                 lamp.drop_backdrop();
+                // The effect is over: let go of its pictures (the waiting cover keeps its own).
+                if lamp.pending.is_none() && lamp.queued.is_none() && lamp.early.is_none() {
+                    lamp.live = None;
+                    lamp.maxed_look = None;
+                    *lamp.sharp.borrow_mut() = None;
+                    *lamp.shade.borrow_mut() = None;
+                }
             }
         }
     });
@@ -1071,7 +1085,7 @@ impl Lamp {
     /// `target` is minimizing from `place` into `icon`: if the cover waiting is for just that,
     /// show it (the strips follow, as after `cover`). Otherwise leaves it for `start` to clear.
     fn take_standby(&mut self, target: HWND, place: RECT, icon: RECT) -> bool {
-        let fits = self.standby.as_ref().is_some_and(|s| s.target == target.0 as isize && s.place == place && s.icon == icon && s.snap.taken.elapsed().as_millis() < 5000);
+        let fits = self.standby.as_ref().is_some_and(|s| s.target == target.0 as isize && s.place == place && s.icon == icon && snapshot::freshness(target, &s.snap).as_millis() < 5000);
         if !fits {
             log(&match self.standby.as_ref() {
                 None => "minimize: no cover waiting".to_string(),
@@ -1398,6 +1412,8 @@ impl Lamp {
         let c = &self.gfx.compositor;
         let ((fx, fy, fw, fh), (tx, ty, tw, th)) = (from, to);
         let (fcx, tcx) = (fx + fw / 2.0, tx + tw / 2.0);
+        // The progress at each key frame, worked out once for all the strips.
+        let progress: Vec<f32> = (0..=STEPS).map(|s| s as f32 / STEPS as f32).map(|t| if path.minimizing { ease(t) } else { restore_path(t) }).collect();
         for i in 0..n {
             // This strip's rows of the picture: the shared picture, shifted up so they show.
             // Each strip keeps its rows' own size and is only scaled, which is cheap for the
@@ -1447,7 +1463,7 @@ impl Lamp {
             let extent = c.CreateVector2KeyFrameAnimation()?;
             for s in 0..=STEPS {
                 let t = s as f32 / STEPS as f32;
-                let (o, z, e) = at(if path.minimizing { ease(t) } else { restore_path(t) });
+                let (o, z, e) = at(progress[s]);
                 offset.InsertKeyFrameWithEasingFunction(t, o, linear)?;
                 size.InsertKeyFrameWithEasingFunction(t, z, linear)?;
                 extent.InsertKeyFrameWithEasingFunction(t, e, linear)?;

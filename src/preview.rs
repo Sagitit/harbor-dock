@@ -361,6 +361,9 @@ impl Preview {
                 let _ = KillTimer(self.hwnd, TIMER_HIDE);
                 if self.key.is_none() {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    // Let go of the minimized windows' pictures until it opens again.
+                    self.clear_layer(0);
+                    self.clear_layer(1);
                 }
             },
             TIMER_REGION => {
@@ -369,6 +372,8 @@ impl Preview {
                 }
                 if self.visible() {
                     self.set_region(self.panel_x, self.panel_x + self.panel_size.0);
+                    // The layer that faded out is done: let go of its pictures.
+                    self.clear_layer(1 - self.current);
                 }
             }
             _ => {}
@@ -442,6 +447,15 @@ impl Preview {
             };
             let _ = unsafe { DwmUpdateThumbnailProperties(id, &props) };
         }
+    }
+
+    /// Empties a layer (but for its text) so the pictures it held are freed.
+    fn clear_layer(&self, i: usize) {
+        let layer = &self.layers[i];
+        let _ = layer.root.Children().map(|k| {
+            let _ = k.RemoveAll();
+            let _ = k.InsertAtTop(&layer.text);
+        });
     }
 
     fn clear_thumbs(&mut self) {

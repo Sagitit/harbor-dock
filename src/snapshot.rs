@@ -181,9 +181,34 @@ fn cached(hwnd: HWND, pid: u32) -> Option<Arc<Snap>> {
     SNAPS.with(|s| s.borrow().get(hwnd.0 as isize, pid))
 }
 
+thread_local! {
+    /// When a window was last seen unchanged since its picture was taken (see [`vouch`]).
+    static VOUCHED: RefCell<HashMap<isize, Instant>> = RefCell::new(HashMap::new());
+}
+
+/// How old the picture in memory of `hwnd` really is (not counting [`vouch`]).
+pub fn age(hwnd: HWND) -> Option<Duration> {
+    cached(hwnd, owner_pid(hwnd)).map(|s| s.taken.elapsed())
+}
+
+/// Nobody has used the mouse or keyboard since `hwnd`'s picture was taken, and it is still in
+/// front: its picture still shows it, so count it as fresh without taking it again.
+pub fn vouch(hwnd: HWND) {
+    if cached(hwnd, owner_pid(hwnd)).is_some() {
+        VOUCHED.with(|v| v.borrow_mut().insert(hwnd.0 as isize, Instant::now()));
+    }
+}
+
+/// How long ago `snap` (a picture of `hwnd`) was known to match the window.
+pub fn freshness(hwnd: HWND, snap: &Snap) -> Duration {
+    let age = snap.taken.elapsed();
+    VOUCHED.with(|v| v.borrow().get(&(hwnd.0 as isize)).filter(|t| **t >= snap.taken).map_or(age, |t| t.elapsed().min(age)))
+}
+
 /// Drop snapshots of windows that no longer exist.
 pub fn keep_only(alive: &[HWND]) {
     SNAPS.with(|s| s.borrow_mut().frames.retain(|k, _| alive.iter().any(|h| h.0 as isize == *k)));
+    VOUCHED.with(|v| v.borrow_mut().retain(|k, _| alive.iter().any(|h| h.0 as isize == *k)));
     // Every dock asks on each refresh; the folder is looked through at most every 10 seconds,
     // away from the UI.
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -567,10 +592,16 @@ fn keep_ready(hwnd: HWND, pid: u32, snap: Option<Snap>, seed: bool) -> bool {
 ///
 /// No preview seed is queued: the minimize right after saves this picture at full size.
 pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duration) -> bool {
-    let asked = Instant::now();
+    let now = Instant::now();
+    // Asked for already when the mouse went down on its icon (see `capture_on_press`)?
+    let asked = PRESSED.take().filter(|(h, t)| *h == hwnd.0 as isize && now.duration_since(*t) < Duration::from_secs(2)).map_or(now, |(_, t)| t);
+    // That picture is already in.
+    if cached(hwnd, owner_pid(hwnd)).is_some_and(|s| s.taken >= asked) {
+        return true;
+    }
     capture_soon(hwnd, notify, msg, Purpose::Preview);
     let h = hwnd.0 as isize;
-    let until = asked + wait;
+    let until = now + wait;
     loop {
         {
             let Ok(mut pending) = CAPTURES.lock() else { return false };
@@ -598,6 +629,18 @@ pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duratio
         }
         std::thread::sleep(Duration::from_millis(4));
     }
+}
+
+thread_local! {
+    /// The window whose icon the mouse went down on, and when (see `capture_on_press`).
+    static PRESSED: std::cell::Cell<Option<(isize, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The mouse went down on the icon of `hwnd`, the window in front: a release will minimize it,
+/// so start its picture now. Main thread.
+pub fn capture_on_press(hwnd: HWND, notify: HWND, msg: u32) {
+    PRESSED.set(Some((hwnd.0 as isize, Instant::now())));
+    capture_soon(hwnd, notify, msg, Purpose::Preview);
 }
 
 fn keep(hwnd: HWND, pid: u32, snap: Arc<Snap>) {

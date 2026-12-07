@@ -132,6 +132,10 @@ pub fn request_window_snapshot(hwnd: HWND) {
 
 /// The dock is about to minimize `hwnd`: its picture as it is right now, for the effect and the
 /// previews (waiting a moment for it; a window that doesn't answer keeps its older picture).
+pub fn snapshot_on_press(hwnd: HWND) {
+    snapshot::capture_on_press(hwnd, controller(), WM_APP_SNAP_READY);
+}
+
 pub fn snapshot_before_minimize(hwnd: HWND) {
     snapshot::capture_before_minimize(hwnd, controller(), WM_APP_SNAP_READY, std::time::Duration::from_millis(250));
 }
@@ -316,7 +320,21 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(windows::Win32::Graphics::Gdi::MonitorFromWindow(fg, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST), &mut mi);
                     // A maximized window is no game, even when it fills the screen (the taskbar is
                     // hidden, and browsers draw their own title bar): keep its picture fresh.
-                    if !IsIconic(fg).as_bool() && (IsZoomed(fg).as_bool() || !apps::foreground_is_fullscreen(mi.rcMonitor)) {
+                    // Nobody has touched the mouse or keyboard since the last picture of this same
+                    // window: it has most likely not changed. Take a new one only now and then
+                    // (a video can still change by itself).
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+                    let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+                    let input = if GetLastInputInfo(&mut li).as_bool() { li.dwTime } else { 0 };
+                    thread_local! {
+                        static LAST_SNAP: std::cell::Cell<(isize, u32)> = const { std::cell::Cell::new((0, 0)) };
+                    }
+                    let idle_same = LAST_SNAP.get() == (fg.0 as isize, input) && snapshot::age(fg).is_some_and(|a| a < std::time::Duration::from_secs(10));
+                    if idle_same {
+                        // Keep the waiting cover and picture as they are: they still show it.
+                        snapshot::vouch(fg);
+                    } else if !IsIconic(fg).as_bool() && (IsZoomed(fg).as_bool() || !apps::foreground_is_fullscreen(mi.rcMonitor)) {
+                        LAST_SNAP.set((fg.0 as isize, input));
                         // With the fresh picture, the minimize cover waits ready over it.
                         // Taken on a thread of its own (see WM_APP_SNAP_READY).
                         snapshot::capture_soon(fg, hwnd, WM_APP_SNAP_READY, snapshot::Purpose::Foreground);

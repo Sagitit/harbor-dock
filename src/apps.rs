@@ -476,7 +476,7 @@ pub fn foreground_is_fullscreen(monitor: RECT) -> bool {
     }
 }
 
-/// Loads an app's icon as top-down, premultiplied BGRA pixels.
+// Icons, as top-down, premultiplied BGRA pixels.
 thread_local! {
     /// Icons already read, by (path, size): asking the shell again is slow, and the dock
     /// rebuilds itself after each settings change.

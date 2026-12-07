@@ -1620,6 +1620,12 @@ impl Dock {
             unsafe {
                 SetCapture(self.hwnd);
             }
+            // A click on the app in front minimizes it on release: start taking its picture now,
+            // so the release seldom has to wait for it.
+            let fg = unsafe { GetForegroundWindow() };
+            if self.items[i].windows == [fg] && !unsafe { IsIconic(fg) }.as_bool() {
+                crate::snapshot_on_press(fg);
+            }
         } else {
             self.status_press(x, y);
         }
