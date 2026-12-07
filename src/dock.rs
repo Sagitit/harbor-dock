@@ -3029,15 +3029,16 @@ impl Dock {
         (RECT { left, top, right: left + (z[1] - z[0]) as i32, bottom: top + m.plate_h as i32 }, top)
     }
 
-    /// The clock-and-tray island on screen (its panels grow out of it).
-    fn island_screen_rect(&self) -> RECT {
+    /// A zone's hover highlight on screen, and how round its corners are (pixels): the shape a
+    /// panel opened from it grows out of and shrinks back into. Same sizes as `draw_status`.
+    fn zone_shape(&self, i: usize) -> (RECT, f32) {
         let m = self.metrics();
-        let mut wr = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut wr);
-        }
-        let top = wr.top + (m.win_h - m.plate_h) as i32;
-        RECT { left: wr.left + self.layout.status_left as i32, top, right: wr.left + self.layout.outer_right as i32, bottom: top + m.plate_h as i32 }
+        let (zone, top) = self.zone_screen_rect(i);
+        let s = m.s;
+        let pill_h = (m.plate_h - 14.0 * s).min(44.0 * s);
+        let pill_top = top + ((m.plate_h - pill_h) / 2.0).round() as i32;
+        let inset = s.round().max(1.0) as i32;
+        (RECT { left: zone.left + inset, top: pill_top, right: zone.right - inset, bottom: pill_top + pill_h.round() as i32 }, 6.0 * s)
     }
 
     /// Mouse moved: highlight the zone under it.
@@ -3195,7 +3196,8 @@ impl Dock {
         match self.zone_kind(i) {
             Some(Zone::Overflow) => {
                 self.on_mouse_leave();
-                crate::overflow::toggle(&self.gfx.engine(), zone, dock_top, zone);
+                let (from, from_r) = self.zone_shape(i);
+                crate::overflow::toggle(&self.gfx.engine(), zone, dock_top, from, from_r);
                 self.redraw_status();
             }
             Some(Zone::Tray(key)) if right => {
@@ -3205,11 +3207,13 @@ impl Dock {
             Some(Zone::Tray(key)) => crate::tray::click(&key, crate::tray::Click::Left, at),
             Some(Zone::System) if !right => {
                 self.on_mouse_leave();
-                crate::quick::toggle(&self.gfx.engine(), zone, dock_top, self.island_screen_rect());
+                let (from, from_r) = self.zone_shape(i);
+                crate::quick::toggle(&self.gfx.engine(), zone, dock_top, from, from_r);
             }
             Some(Zone::Clock) if !right => {
                 self.on_mouse_leave();
-                crate::calendar::toggle(&self.gfx.engine(), zone, dock_top, self.island_screen_rect());
+                let (from, from_r) = self.zone_shape(i);
+                crate::calendar::toggle(&self.gfx.engine(), zone, dock_top, from, from_r);
             }
             Some(Zone::System) => self.small_menu(&[
                 ("Sound settings", "ms-settings:sound"),

@@ -45,6 +45,8 @@ struct Overflow {
     stage: crate::morph::Stage,
     /// The "^" button on screen: the panel grows out of it.
     from: RECT,
+    /// How round the shape it grows from is (pixels).
+    from_r: f32,
     /// Shown, and not on its way out.
     open: bool,
     surface: CompositionDrawingSurface,
@@ -91,11 +93,11 @@ pub fn is_open() -> bool {
 }
 
 /// The "^" button was clicked. The panel grows out of `from`, the button on screen.
-pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
+pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32) {
     if is_open() {
         close();
     } else {
-        open(engine, zone, dock_top, from);
+        open(engine, zone, dock_top, from, from_r);
     }
 }
 
@@ -145,7 +147,7 @@ pub fn close() {
     crate::tray::changed();
 }
 
-fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
+fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32) {
     let icons = hidden_icons();
     if icons.is_empty() {
         return;
@@ -158,6 +160,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
         o.icons = icons;
         o.zone = zone;
         o.from = from;
+        o.from_r = from_r;
         o.dock_top = dock_top;
         o.hover = None;
         o.pressed = None;
@@ -245,6 +248,7 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
             panel,
             stage,
             from: RECT::default(),
+            from_r: 0.0,
             open: false,
             surface,
             content: sprite,
@@ -270,7 +274,7 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
 impl Overflow {
     /// The layers that move as it opens and closes.
     fn glass(&self) -> crate::morph::Glass<'_> {
-        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush }
+        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush, round: &self.round }
     }
 
     /// Sizes the panel for its icons and puts it centred above the "^" button, in a window that
@@ -293,7 +297,7 @@ impl Overflow {
             let x = crate::gfx::fit(centre - w / 2, screen.left + 4, screen.right - w - 4);
             let y = self.dock_top - (10.0 * s) as i32 - h;
             let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let moved = self.stage.place(self.hwnd, self.from, panel, panel, s);
+            let moved = self.stage.place(self.hwnd, self.from, self.from_r, panel, panel, s);
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };

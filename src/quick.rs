@@ -45,6 +45,10 @@ const RADIUS: f32 = 8.0;
 
 const TIMER_HIDE: usize = 1;
 const TIMER_POLL: usize = 2;
+/// Each step of the change into (or out of) choosing tiles.
+const TIMER_EDIT: usize = 3;
+/// How long that change takes (ms).
+const EDIT_MS: f32 = 320.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The helper thread finished something: redraw.
 const WM_APP_LIVE: u32 = WM_APP + 1;
@@ -297,8 +301,10 @@ struct Quick {
     round: crate::gfx::Rounded,
     /// Where the window and panel are, and the panel growing out of the island.
     stage: crate::morph::Stage,
-    /// The clock-and-tray island on screen: the panel grows out of it.
+    /// The icons clicked, as their highlight on screen: the panel grows out of it.
     from: RECT,
+    /// How round the shape it grows from is (pixels).
+    from_r: f32,
     dwrite: IDWriteFactory,
     hover: Option<Hit>,
     /// The slider being dragged.
@@ -316,6 +322,16 @@ struct Quick {
     tiles: Vec<crate::tiles::Tile>,
     /// Choosing which tiles to show.
     editing: bool,
+    /// How far it is drawn into choosing tiles (0: not, 1: fully), which follows `editing`.
+    edit_t: f32,
+    /// Changing into or out of choosing tiles: since when, and from where.
+    edit_anim: Option<(std::time::Instant, f32)>,
+    /// How much of the "Add" section the picture is laid out with (all of it while changing).
+    add_open: f32,
+    /// Cuts the picture's top part off above the sliders while the panel changes size.
+    cut: InsetClip,
+    /// The picture's bottom part (sliders and footer), on the panel's bottom while it changes.
+    lower: SpriteVisual,
     open: bool,
     /// The power menu is up over it (it stays open meanwhile).
     menu_up: bool,
@@ -337,13 +353,13 @@ pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|c| c.open)))
 }
 
-/// The network / sound / battery icons were clicked. The panel grows out of `from`, the
-/// clock-and-tray island on screen.
-pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
+/// The network / sound / battery icons were clicked. The panel grows out of `from`, their
+/// highlight on screen (corners `from_r` pixels round).
+pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32) {
     if is_open() {
         close();
     } else {
-        open(engine, zone, dock_top, from);
+        open(engine, zone, dock_top, from, from_r);
     }
 }
 
@@ -354,6 +370,13 @@ pub fn close() {
         }
         c.open = false;
         c.sliding = None;
+        // A change into or out of choosing tiles stops where it is (its picture stays whole
+        // while it fades); opening again puts it right.
+        if c.edit_anim.take().is_some() {
+            unsafe {
+                let _ = KillTimer(c.hwnd, TIMER_EDIT);
+            }
+        }
         c.stage.grow(c.hwnd, &c.gfx.compositor, &c.glass(), false);
         Some(c.hwnd)
     })
@@ -367,7 +390,7 @@ pub fn close() {
     hook(false);
 }
 
-fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
+fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32) {
     if WIN.with(|w| w.borrow().is_none()) {
         let Some(c) = create(engine) else { return };
         PANEL.store(c.hwnd.0 as isize, Ordering::Relaxed);
@@ -376,6 +399,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
     let hwnd = with(|c| {
         c.zone = zone;
         c.from = from;
+        c.from_r = from_r;
         c.dock_top = dock_top;
         c.monitor = unsafe { MonitorFromRect(&zone, MONITOR_DEFAULTTONEAREST) }.0 as isize;
         c.hover = None;
@@ -384,6 +408,9 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
         c.volume = crate::status::volume();
         c.tiles = crate::tiles::chosen();
         c.editing = false;
+        c.finish_edit();
+        c.edit_t = 0.0;
+        c.add_open = 0.0;
         c.layout();
         c.draw();
         unsafe {
@@ -454,7 +481,29 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
         let sprite = c.CreateSpriteVisual().ok()?;
         let _ = sprite.SetBrush(&brush);
         let _ = sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0));
+        // While the panel changes size for choosing tiles, the top of the picture rides on the
+        // panel's top (cut off above the sliders) and its bottom, the sliders and footer, on
+        // the panel's bottom: the compositor moves them every frame the screen shows.
+        let cut = c.CreateInsetClip().ok()?;
+        let _ = sprite.SetClip(&cut);
         panel.Children().ok()?.InsertAtTop(&sprite).ok()?;
+        let lower_brush = c.CreateSurfaceBrushWithSurface(&surface).ok()?;
+        let _ = lower_brush.SetStretch(CompositionStretch::None);
+        let _ = lower_brush.SetHorizontalAlignmentRatio(0.0);
+        let _ = lower_brush.SetVerticalAlignmentRatio(1.0);
+        let lower = c.CreateSpriteVisual().ok()?;
+        let _ = lower.SetBrush(&lower_brush);
+        let _ = lower.SetIsVisible(false);
+        if let Ok(ex) = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector3(0, p.Size.Y - this.Target.Size.Y, 0)")) {
+            let _ = ex.SetReferenceParameter(&HSTRING::from("p"), &panel);
+            let _ = lower.StartAnimation(&HSTRING::from("Offset"), &ex);
+        }
+        // It fades with the rest of the contents.
+        if let Ok(ex) = c.CreateExpressionAnimationWithExpression(&HSTRING::from("s.Opacity")) {
+            let _ = ex.SetReferenceParameter(&HSTRING::from("s"), &sprite);
+            let _ = lower.StartAnimation(&HSTRING::from("Opacity"), &ex);
+        }
+        panel.Children().ok()?.InsertAtTop(&lower).ok()?;
         gfx.root.Children().ok()?.InsertAtTop(&panel).ok()?;
         let stage = crate::morph::Stage::new(&c).ok()?;
         let dwrite = gfx.dwrite();
@@ -465,9 +514,12 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
             panel,
             content: sprite,
             brush,
+            cut,
+            lower,
             surface,
             stage,
             from: RECT::default(),
+            from_r: 0.0,
             dwrite,
             hover: None,
             sliding: None,
@@ -480,6 +532,9 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
             volume: None,
             tiles: Vec::new(),
             editing: false,
+            edit_t: 0.0,
+            edit_anim: None,
+            add_open: 0.0,
             open: false,
             menu_up: false,
         })
@@ -501,12 +556,13 @@ impl Quick {
         TILE_Y + Self::rows(self.tiles.len()) * PITCH
     }
 
+    /// How tall the "Add" section is, fully open.
+    fn add_h(&self) -> f32 {
+        ADD_H + Self::rows(self.spares().len()) * PITCH
+    }
+
     fn sliders_y(&self) -> f32 {
-        let mut y = self.spares_y();
-        if self.editing {
-            y += ADD_H + Self::rows(self.spares().len()) * PITCH;
-        }
-        y + 4.0
+        self.spares_y() + self.add_h() * self.add_open + 4.0
     }
 
     fn height(&self) -> f32 {
@@ -519,7 +575,7 @@ impl Quick {
 
     /// The layers that move as it opens and closes.
     fn glass(&self) -> crate::morph::Glass<'_> {
-        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush }
+        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush, round: &self.round }
     }
 
     /// Centred above the icons it belongs to, bottom just above the dock, in a window that also
@@ -541,8 +597,10 @@ impl Quick {
             let y = self.dock_top - (10.0 * s) as i32 - h;
             let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
             let spare = if self.sliders.len() < 2 { (SLIDER_H * s).round() as i32 } else { 0 };
-            let room = RECT { top: panel.top - spare, ..panel };
-            let moved = self.stage.place(self.hwnd, self.from, panel, room, s);
+            // And room for the "Add" section to open in without moving the window.
+            let adding = (self.add_h() * (1.0 - self.add_open) * s).round() as i32;
+            let room = RECT { top: panel.top - spare - adding, ..panel };
+            let moved = self.stage.place(self.hwnd, self.from, self.from_r, panel, room, s);
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
@@ -553,8 +611,9 @@ impl Quick {
 
     /// The panel changed size (a slider came or went, or tiles are being chosen): still
     /// growing, it grows on to the new size from where it is; otherwise it's put there,
-    /// keeping its bottom.
+    /// keeping its bottom. (A change into or out of choosing tiles is finished first.)
     fn reshape(&mut self) {
+        self.finish_edit();
         let moved = self.layout();
         if self.stage.moving() && !moved {
             self.stage.grow(self.hwnd, &self.gfx.compositor, &self.glass(), true);
@@ -566,6 +625,67 @@ impl Quick {
     fn relayout(&mut self) {
         self.reshape();
         self.draw();
+    }
+
+    /// Into (or out of) choosing tiles. The panel grows (or shrinks) at the top on the
+    /// compositor, at the screen's own frame rate: your tiles ride up on its top and the
+    /// "Add" section opens below them (or closes) above the sliders, which stay put. Meanwhile
+    /// the small touches are redrawn: the "Add" tiles fade, the badges pop and the pencil
+    /// turns into a tick.
+    fn toggle_editing(&mut self) {
+        self.finish_edit();
+        let old = self.stage.panel();
+        self.editing = !self.editing;
+        self.hover = None;
+        self.edit_anim = Some((std::time::Instant::now(), self.edit_t));
+        // Laid out with the whole "Add" section while it changes: the panel at its tallest.
+        self.add_open = 1.0;
+        self.layout();
+        let tall = self.stage.panel();
+        let s = self.s;
+        let short = ((self.height() - self.add_h()) * s).round() as i32;
+        let to = if self.editing { tall } else { RECT { top: tall.bottom - short, ..tall } };
+        // The sliders and footer: the picture's bottom part.
+        let lower = ((self.height() - (self.sliders_y() - 4.0)) * s).round();
+        let _ = self.lower.SetSize(v2((tall.right - tall.left) as f32, lower));
+        let _ = self.lower.SetIsVisible(true);
+        let _ = self.cut.SetBottomInset(lower);
+        self.stage.set_panel(to);
+        self.stage.clip_to(self.hwnd, tall);
+        self.stage.slide(&self.gfx.compositor, &self.glass(), old, EDIT_MS as u32);
+        unsafe {
+            SetTimer(self.hwnd, TIMER_EDIT, 15, None);
+        }
+        self.draw();
+    }
+
+    /// A step of [`Quick::toggle_editing`]'s change: its small touches, redrawn.
+    fn edit_step(&mut self) {
+        let Some((since, from)) = self.edit_anim else { return };
+        let to = if self.editing { 1.0 } else { 0.0 };
+        let t = (since.elapsed().as_secs_f32() * 1000.0 / EDIT_MS).min(1.0);
+        // Quick to start, gentle to land (like the glass's curve).
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.edit_t = from + (to - from) * eased;
+        if t >= 1.0 {
+            self.relayout();
+        } else {
+            self.draw();
+        }
+    }
+
+    /// Ends a change into or out of choosing tiles (if one is under way): laid out as chosen,
+    /// with the picture whole again. The caller lays it out and draws it.
+    fn finish_edit(&mut self) {
+        if self.edit_anim.take().is_some() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_EDIT);
+            }
+        }
+        self.add_open = if self.editing { 1.0 } else { 0.0 };
+        self.edit_t = self.add_open;
+        let _ = self.lower.SetIsVisible(false);
+        let _ = self.cut.SetBottomInset(0.0);
     }
 
     // ---- geometry (window pixels)
@@ -593,6 +713,11 @@ impl Quick {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        // Nothing is where it's laid out while the panel changes size for choosing tiles (a
+        // third of a second) or while it closes: no clicking what's hidden or moving.
+        if self.edit_anim.is_some() || !self.open {
+            return None;
+        }
         let inside = |r: D2D_RECT_F| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
         let mut all: Vec<Hit> = (0..self.tiles.len()).map(Hit::Tile).collect();
         if self.editing {
@@ -672,17 +797,56 @@ impl Quick {
                 let icons = w!("Segoe Fluent Icons");
                 let hover_fill = brush(if dark { 0.08 } else { 0.05 })?;
 
-                // Your tiles, then (while editing) the ones you could add.
+                // Drawn see-through (`k`: 0 to 1) as a whole: what's fading in or out.
+                let faded = |k: f32, draw: &mut dyn FnMut() -> Result<()>| -> Result<()> {
+                    if k >= 0.999 {
+                        return draw();
+                    }
+                    let mut layer = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: D2D_RECT_F { left: -1.0e7, top: -1.0e7, right: 1.0e7, bottom: 1.0e7 },
+                        geometricMask: std::mem::ManuallyDrop::new(None),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: k.max(0.0),
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    ctx.PushLayer(&layer, None::<&ID2D1Layer>);
+                    std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+                    std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
+                    let done = draw();
+                    ctx.PopLayer();
+                    done
+                };
+                // How far into choosing tiles, and the badges' pop (a little past full size,
+                // then back).
+                let et = self.edit_t.clamp(0.0, 1.0);
+                let pop = et * (1.0 + 0.6 * (std::f32::consts::PI * et).sin());
+                // The "Add" section shows only as far as it has opened (not over the sliders).
+                let opened = D2D_RECT_F { left: 0.0, top: self.spares_y() * s, right: W * s, bottom: (self.spares_y() + self.add_h() * self.add_open) * s };
+                let in_add = |draw: &mut dyn FnMut() -> Result<()>| -> Result<()> {
+                    ctx.PushAxisAlignedClip(&opened, D2D1_ANTIALIAS_MODE_ALIASED);
+                    let done = faded(et, draw);
+                    ctx.PopAxisAlignedClip();
+                    done
+                };
+
+                // Your tiles, then (while choosing) the ones you could add, fading in.
                 let mut cells: Vec<(Hit, crate::tiles::Tile)> = self.tiles.iter().enumerate().map(|(i, &t)| (Hit::Tile(i), t)).collect();
-                if self.editing {
+                if et > 0.0 {
                     let spares = self.spares();
                     cells.extend(spares.iter().enumerate().map(|(i, &t)| (Hit::Spare(i), t)));
                     let ay = self.spares_y() * s;
-                    ctx.FillRectangle(&D2D_RECT_F { left: SIDE * s, top: ay + 4.0 * s, right: (W - SIDE) * s, bottom: ay + 4.0 * s + 1.0 }, &brush(0.1)?);
-                    let title = if spares.is_empty() { "All tiles are shown" } else { "Add" };
-                    text(title, D2D_RECT_F { left: SIDE * s, top: ay + 6.0 * s, right: (W - SIDE) * s, bottom: (self.spares_y() + ADD_H) * s }, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?, ui)?;
+                    in_add(&mut || {
+                        ctx.FillRectangle(&D2D_RECT_F { left: SIDE * s, top: ay + 4.0 * s, right: (W - SIDE) * s, bottom: ay + 4.0 * s + 1.0 }, &brush(0.1)?);
+                        let title = if spares.is_empty() { "All tiles are shown" } else { "Add" };
+                        text(title, D2D_RECT_F { left: SIDE * s, top: ay + 6.0 * s, right: (W - SIDE) * s, bottom: (self.spares_y() + ADD_H) * s }, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?, ui)
+                    })?;
                 }
                 for (hit, tile) in cells {
+                    let spare = matches!(hit, Hit::Spare(_));
+                    let shown = |draw: &mut dyn FnMut() -> Result<()>| -> Result<()> { if spare { in_add(draw) } else { draw() } };
+                    shown(&mut || {
                     use crate::tiles::Tile;
                     let (glyph, label, state): (Option<&str>, String, Option<bool>) = match tile {
                         Tile::Wifi => {
@@ -702,21 +866,25 @@ impl Quick {
                         Tile::DarkMode => (tile.glyph(), tile.label().into(), Some(crate::tiles::dark_mode())),
                         _ => (tile.glyph(), tile.label().into(), Some(false)),
                     };
-                    let spare = matches!(hit, Hit::Spare(_));
                     let r = self.rect(hit);
                     let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s };
-                    let on = state == Some(true) && !self.editing;
-                    let state = if self.editing { Some(false) } else { state };
+                    // A tile that's on loses its colour while you choose tiles.
+                    let lit = if state == Some(true) { 1.0 - et } else { 0.0 };
+                    let on = lit > 0.5;
+                    let state = if et > 0.5 { Some(false) } else { state };
                     let hovered = self.hover == Some(hit);
-                    if on {
+                    if lit < 1.0 {
+                        ctx.FillRoundedRectangle(&rr, &brush(if hovered && lit == 0.0 { 0.12 } else { 0.06 })?);
+                        let edge = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 }, ..rr };
+                        ctx.DrawRoundedRectangle(&edge, &brush(0.08)?, 1.0, None);
+                    }
+                    if lit > 0.0 {
+                        accent_b.SetOpacity(lit);
                         ctx.FillRoundedRectangle(&rr, &accent_b);
+                        accent_b.SetOpacity(1.0);
                         if hovered {
                             ctx.FillRoundedRectangle(&rr, &brush(0.12)?);
                         }
-                    } else {
-                        ctx.FillRoundedRectangle(&rr, &brush(if hovered { 0.12 } else { 0.06 })?);
-                        let edge = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 }, ..rr };
-                        ctx.DrawRoundedRectangle(&edge, &brush(0.08)?, 1.0, None);
                     }
                     let gb: ID2D1Brush = if on { on_accent.cast()? } else { brush(if state.is_none() || spare { 0.45 } else { 0.9 })?.cast()? };
                     match glyph {
@@ -730,16 +898,18 @@ impl Quick {
                             ctx.DrawText(&wide, &fmt, &r, &gb, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                         }
                     }
-                    if self.editing {
-                        // A small badge: − to take the tile away, + to add it.
+                    if pop > 0.05 {
+                        // A small badge, popping in: − to take the tile away, + to add it.
                         let c = D2D_POINT_2F { x: r.right - 2.0 * s, y: r.top + 2.0 * s };
-                        let dot = D2D1_ELLIPSE { point: c, radiusX: 9.0 * s, radiusY: 9.0 * s };
+                        let rad = 9.0 * s * pop;
+                        let dot = D2D1_ELLIPSE { point: c, radiusX: rad, radiusY: rad };
                         ctx.FillEllipse(&dot, &accent_b);
-                        let br = D2D_RECT_F { left: c.x - 9.0 * s, top: c.y - 9.0 * s, right: c.x + 9.0 * s, bottom: c.y + 9.0 * s };
-                        text(if spare { "\u{E710}" } else { "\u{E738}" }, br, 9.0, DWRITE_TEXT_ALIGNMENT_CENTER, &on_accent.cast()?, icons)?;
+                        let br = D2D_RECT_F { left: c.x - rad, top: c.y - rad, right: c.x + rad, bottom: c.y + rad };
+                        text(if spare { "\u{E710}" } else { "\u{E738}" }, br, 9.0 * pop, DWRITE_TEXT_ALIGNMENT_CENTER, &on_accent.cast()?, icons)?;
                     }
                     let lr = D2D_RECT_F { left: r.left - 4.0 * s, top: r.bottom + 2.0 * s, right: r.right + 4.0 * s, bottom: r.bottom + LABEL_H * s };
-                    text(&label, lr, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(if spare { 0.6 } else { 0.9 })?.cast()?, ui)?;
+                    text(&label, lr, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(if spare { 0.6 } else { 0.9 })?.cast()?, ui)
+                    })?;
                 }
 
                 // Sliders.
@@ -807,11 +977,24 @@ impl Quick {
                 if self.hover == Some(Hit::Edit) {
                     ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: er, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
                 }
-                if self.editing {
-                    text("\u{E73E}", er, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &accent_b.cast()?, icons)?;
-                } else {
-                    text("\u{E70F}", er, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
+                // The pencil turns and shrinks away as the tick turns and grows in (and back).
+                let (cx, cy) = ((er.left + er.right) / 2.0, (er.top + er.bottom) / 2.0);
+                let turned = |k: f32, angle: f32| {
+                    let size = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) };
+                    ctx.SetTransform(&(size * Matrix3x2::rotation(angle, cx, cy) * Matrix3x2::translation(off.x as f32, off.y as f32)));
+                };
+                // They overlap a little in the middle, so the button is never empty.
+                let pencil = (1.0 - et * 1.6).max(0.0);
+                let tick = ((et - 0.375) * 1.6).clamp(0.0, 1.0);
+                if pencil > 0.0 {
+                    turned(0.5 + 0.5 * pencil, -90.0 * (1.0 - pencil));
+                    faded(pencil, &mut || text("\u{E70F}", er, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons))?;
                 }
+                if tick > 0.0 {
+                    turned(0.5 + 0.5 * tick, 90.0 * (1.0 - tick));
+                    faded(tick, &mut || text("\u{E73E}", er, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &accent_b.cast()?, icons))?;
+                }
+                ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32));
                 let gr = self.rect(Hit::Settings);
                 if self.hover == Some(Hit::Settings) {
                     ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: gr, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
@@ -866,9 +1049,7 @@ impl Quick {
         let l = live();
         match self.hit(x, y)? {
             Hit::Edit => {
-                self.editing = !self.editing;
-                self.hover = None;
-                self.relayout();
+                self.toggle_editing();
                 return None;
             }
             // Editing: a click takes a tile away, or adds one.
@@ -934,6 +1115,11 @@ impl Quick {
     }
 
     fn on_wheel(&mut self, x: f32, y: f32, up: bool) {
+        // Not while the panel changes size for choosing tiles: what's under the mouse isn't
+        // known then, and a guess could change the wrong level. Nor while it closes.
+        if self.edit_anim.is_some() || !self.open {
+            return;
+        }
         let sl = match self.hit(x, y) {
             Some(Hit::Track(sl) | Hit::Icon(sl)) => sl,
             _ => Slider::Volume,
@@ -1073,6 +1259,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         c.draw();
                     }
                 });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_EDIT => {
+                with(|c| c.edit_step());
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == crate::morph::TIMER_SETTLE => {

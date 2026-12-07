@@ -1444,6 +1444,21 @@ pub struct Rounded {
     layers: Vec<(SpriteVisual, CompositionBrush)>,
     border: Vec<SpriteVisual>,
     look: Option<(f32, f32, (u8, u8, u8, u8), bool, u32, usize)>,
+    /// "Scale": how big the corners are against the radius fitted (1: as fitted). Every corner
+    /// piece follows it, so a panel growing out of a rounder shape can start with its corners.
+    corners: Option<CompositionPropertySet>,
+    /// The radius fitted (pixels).
+    radius: f32,
+}
+
+/// The corner pieces of `nine` follow `corners`' "Scale".
+fn follow_corners(c: &Compositor, nine: &CompositionNineGridBrush, corners: &CompositionPropertySet) -> Result<()> {
+    for side in ["LeftInsetScale", "TopInsetScale", "RightInsetScale", "BottomInsetScale"] {
+        let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from("p.Scale"))?;
+        ex.SetReferenceParameter(&HSTRING::from("p"), corners)?;
+        nine.StartAnimation(&HSTRING::from(side), &ex)?;
+    }
+    Ok(())
 }
 
 /// Liquid glass for a pop-up panel: its part of the screen copy, taken a little larger than
@@ -1493,7 +1508,28 @@ impl Rounded {
                 }
             }
         }
-        Rounded { layers, border: Vec::new(), look: None }
+        let corners = panel.Compositor().and_then(|c| c.CreatePropertySet()).ok();
+        if let Some(p) = &corners {
+            let _ = p.InsertScalar(&HSTRING::from("Scale"), 1.0);
+        }
+        Rounded { layers, border: Vec::new(), look: None, corners, radius: 0.0 }
+    }
+
+    /// The property set whose "Scale" sizes the corners (see [`Rounded::corner_scale`]).
+    pub fn corners(&self) -> Option<&CompositionPropertySet> {
+        self.corners.as_ref()
+    }
+
+    /// The "Scale" that gives a `w` by `h` panel corners of radius `r` (0: the radius fitted),
+    /// as near as fits.
+    pub fn corner_scale(&self, r: f32, w: f32, h: f32) -> f32 {
+        if self.radius <= 0.0 {
+            return 1.0;
+        }
+        let want = if r > 0.0 { r / self.radius } else { 1.0 };
+        // Each corner piece is `rounded_brush`'s inset wide, a little more than the radius.
+        let inset = self.radius.ceil().max(1.0) + 1.0;
+        want.min(w.min(h) / (2.0 * inset)).max(0.05)
     }
 
     /// Rounds the layers by `r` pixels and outlines them with a `thick` line of `edge`.
@@ -1517,7 +1553,18 @@ impl Rounded {
             return Ok(());
         }
         let c = &gfx.compositor;
-        let mask: CompositionBrush = gfx.rounded_brush(r, None)?.cast()?;
+        self.radius = r;
+        let corners = self.corners.clone();
+        let follow = |nine: &CompositionNineGridBrush| {
+            if let Some(p) = &corners {
+                if let Err(e) = follow_corners(c, nine, p) {
+                    crate::health::log(&format!("panel corners can't follow: {e}"));
+                }
+            }
+        };
+        let mask_grid = gfx.rounded_brush(r, None)?;
+        follow(&mask_grid);
+        let mask: CompositionBrush = mask_grid.cast()?;
         for (sprite, brush) in &self.layers {
             if let (true, Some(a)) = (brush.cast::<CompositionBackdropBrush>().is_ok(), area.as_ref()) {
                 sprite.SetBrush(&lens(c, panel, a, r, reach, scale, &mask)?)?;
@@ -1537,10 +1584,12 @@ impl Rounded {
         }
         if liquid {
             // The same light as the dock's glass (sized by this panel's own scale: `thick`).
-            self.border = liquid_rim(gfx, panel, r, thick, cfg.liquid_rim / 100.0)?;
+            self.border = liquid_rim_with(gfx, panel, r, thick, cfg.liquid_rim / 100.0, &follow)?;
         } else {
             let border = c.CreateSpriteVisual()?;
-            border.SetBrush(&gfx.rounded_brush(r, Some((thick, edge)))?)?;
+            let line = gfx.rounded_brush(r, Some((thick, edge)))?;
+            follow(&line);
+            border.SetBrush(&line)?;
             border.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             panel.Children()?.InsertAtTop(&border)?;
             self.border = vec![border];
@@ -1554,6 +1603,11 @@ impl Rounded {
 /// brightly at the top-left and bottom-right corners and dimly elsewhere, with a soft lit band
 /// just inside the rim. `rim` is how bright (0 to 1); `s` the display scale. Returns its layers.
 pub fn liquid_rim(gfx: &Gfx, panel: &ContainerVisual, r: f32, s: f32, rim: f32) -> Result<Vec<SpriteVisual>> {
+    liquid_rim_with(gfx, panel, r, s, rim, &|_| {})
+}
+
+/// [`liquid_rim`], handing each rounded piece to `each` (to make its corners follow something).
+fn liquid_rim_with(gfx: &Gfx, panel: &ContainerVisual, r: f32, s: f32, rim: f32, each: &dyn Fn(&CompositionNineGridBrush)) -> Result<Vec<SpriteVisual>> {
     let c = &gfx.compositor;
     // How much light each part of the edge gets: corner to corner, across the glass.
     let light = |peak: f32| -> Result<CompositionLinearGradientBrush> {
@@ -1573,7 +1627,9 @@ pub fn liquid_rim(gfx: &Gfx, panel: &ContainerVisual, r: f32, s: f32, rim: f32) 
     for (thick, peak) in [(6.0 * s, 33.0 * rim), (3.0 * s, 47.0 * rim), (s.max(1.0), 255.0 * rim)] {
         let layer = c.CreateSpriteVisual()?;
         let brush = c.CreateMaskBrush()?;
-        brush.SetSource(&gfx.rounded_brush(r, Some((thick, white)))?)?;
+        let ring = gfx.rounded_brush(r, Some((thick, white)))?;
+        each(&ring);
+        brush.SetSource(&ring)?;
         brush.SetMask(&light(peak)?)?;
         layer.SetBrush(&brush)?;
         layer.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;

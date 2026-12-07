@@ -705,7 +705,7 @@ impl Menu {
             self.w = pw as f32 / s;
             self.room = ph as f32 / s;
             let room = RECT { left: x, top: y, right: x + pw, bottom: y + ph };
-            let moved = self.stage.place(self.hwnd, self.from, room, room, s);
+            let moved = self.stage.place(self.hwnd, self.from, 0.0, room, room, s);
             if (self.win.2, self.win.3) != (pw, ph) {
                 let _ = self.surface.Resize(SizeInt32 { Width: pw, Height: ph });
             }
@@ -844,7 +844,7 @@ impl Menu {
 
     /// The layers that move as it opens and closes.
     fn glass(&self) -> crate::morph::Glass<'_> {
-        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush }
+        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush, round: &self.round }
     }
 
     /// A mouse message's position, in the room's pixels.

@@ -146,8 +146,10 @@ struct Calendar {
     round: crate::gfx::Rounded,
     /// Where the window and panel are, and the panel growing out of the island.
     stage: crate::morph::Stage,
-    /// The clock-and-tray island on screen: the panel grows out of it.
+    /// The clock, as its highlight on screen: the panel grows out of it.
     from: RECT,
+    /// How round the shape it grows from is (pixels).
+    from_r: f32,
     /// The panel's full height in pixels (the glass can be shorter while cards leave).
     win_h: f32,
     /// A card being swiped with the mouse, or springing back.
@@ -194,12 +196,13 @@ pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|c| c.open)))
 }
 
-/// The clock was clicked. The panel grows out of `from`, the clock-and-tray island on screen.
-pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
+/// The clock was clicked. The panel grows out of `from`, its highlight on screen (corners
+/// `from_r` pixels round).
+pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32) {
     if is_open() {
         close();
     } else {
-        open(engine, zone, dock_top, from);
+        open(engine, zone, dock_top, from, from_r);
     }
 }
 
@@ -288,7 +291,7 @@ pub fn close() {
     hook(false);
 }
 
-fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
+fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32) {
     if WIN.with(|w| w.borrow().is_none()) {
         let Some(c) = create(engine) else { return };
         WIN.with(|w| *w.borrow_mut() = Some(c));
@@ -301,6 +304,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
         c.hover = None;
         c.zone = zone;
         c.from = from;
+        c.from_r = from_r;
         c.open = true;
         c.dock_top = dock_top;
         c.nh = c.notes_height();
@@ -391,6 +395,7 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             round,
             stage,
             from: RECT::default(),
+            from_r: 0.0,
             win_h: 0.0,
             drag: None,
             back: None,
@@ -417,7 +422,7 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
 impl Calendar {
     /// The layers that move as it opens and closes.
     fn glass(&self) -> crate::morph::Glass<'_> {
-        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush }
+        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush, round: &self.round }
     }
 
     /// Puts the panel centred above the clock, its bottom just above the dock, in a window that
@@ -439,7 +444,7 @@ impl Calendar {
             let most = ((self.height_for(MAX_CARDS + 1) + H) * s).round() as i32;
             let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
             let room = RECT { top: panel.bottom - most.max(h), ..panel };
-            let moved = self.stage.place(self.hwnd, self.from, panel, room, s);
+            let moved = self.stage.place(self.hwnd, self.from, self.from_r, panel, room, s);
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
             self.win_h = h as f32;
             let (dark, _) = crate::settings::theme();

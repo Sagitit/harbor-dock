@@ -1,8 +1,10 @@
 //! Pop-ups grow out of what was clicked and shrink back into it.
 //!
-//! The glass (blur, tint, outline) starts as the clicked shape and stretches to the panel on a
-//! curve that settles with a slight give. The contents stay still on the screen (the glass
-//! uncovers them, never squashes them) and fade in early on. Closing is the reverse: the contents fade first, and the glass dissolves as it shrinks back into the shape.
+//! The glass (blur, tint, outline) starts as the clicked shape, its size and its rounded
+//! corners, and stretches to the panel on a curve that settles with a slight give. The contents
+//! stay still on the screen (the glass uncovers them, never squashes them) and fade in early
+//! on. Closing is the opening played backwards: the contents fade out, and the glass shrinks
+//! back into the shape on the mirror of the same curve, solid until it lands.
 //!
 //! The window is made big enough for both shapes and stays still while the glass moves (moving
 //! or resizing a window every frame is what makes motion choppy). Off the panel it lets the
@@ -18,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 pub const OPEN_MS: u32 = 350;
-pub const CLOSE_MS: u32 = 220;
+pub const CLOSE_MS: u32 = 300;
 /// The timer a pop-up gets when its panel has finished opening: it hands it to [`Stage::settle`].
 pub const TIMER_SETTLE: usize = 0x4D50;
 
@@ -28,7 +30,11 @@ pub struct Glass<'a> {
     pub panel: &'a ContainerVisual,
     pub content: &'a SpriteVisual,
     pub brush: &'a CompositionSurfaceBrush,
+    /// The panel's rounded corners (they start as the shape's).
+    pub round: &'a crate::gfx::Rounded,
 }
+
+const SCALE: &str = "Scale";
 
 /// The window, on screen, that holds both `from` and `room`, with `pad` pixels round them for
 /// the curve's give.
@@ -68,6 +74,8 @@ pub struct Stage {
     panel: RECT,
     /// The shape it grows from, on screen.
     from: RECT,
+    /// How round the shape's corners are (pixels; 0: as round as the panel's).
+    from_r: f32,
     /// When it last started opening (None while closing or closed).
     opened: Cell<Option<Instant>>,
     /// The window's region now (window pixels; None: the whole window).
@@ -77,6 +85,7 @@ pub struct Stage {
     jumped: Cell<bool>,
     open_ease: CubicBezierEasingFunction,
     close_ease: CubicBezierEasingFunction,
+    slide_ease: CubicBezierEasingFunction,
 }
 
 impl Stage {
@@ -85,25 +94,31 @@ impl Stage {
             frame: RECT::default(),
             panel: RECT::default(),
             from: RECT::default(),
+            from_r: 0.0,
             opened: Cell::new(None),
             clipped: Cell::new(None),
             jumped: Cell::new(false),
             // Overshoots by about 2% and settles back: a slight give rather than a hard stop.
             open_ease: c.CreateCubicBezierEasingFunction(v2(0.25, 1.0), v2(0.3, 1.08))?,
-            close_ease: c.CreateCubicBezierEasingFunction(v2(0.35, 0.0), v2(0.25, 1.0))?,
+            // The opening curve backwards (without its give: backwards that would be a bulge).
+            close_ease: c.CreateCubicBezierEasingFunction(v2(0.7, 0.0), v2(0.75, 0.0))?,
+            // Quick to start, gentle to land, no overshoot (it must stay inside the window).
+            slide_ease: c.CreateCubicBezierEasingFunction(v2(0.2, 0.9), v2(0.3, 1.0))?,
         })
     }
 
-    /// Puts the window where it holds `from` (the shape clicked) and `room` (all the space the
-    /// panel may take while open), with the panel itself at `panel` (screen pixels; `s` is the
-    /// display scale). Returns true if the window moved: anything moving in it is then out of
-    /// place, so call [`Stage::rest`].
-    pub fn place(&mut self, hwnd: HWND, from: RECT, panel: RECT, room: RECT, s: f32) -> bool {
+    /// Puts the window where it holds `from` (the shape clicked, its corners `from_r` pixels
+    /// round, or 0 for the panel's own) and `room` (all the space the panel may take while
+    /// open), with the panel itself at `panel` (screen pixels; `s` is the display scale).
+    /// Returns true if the window moved: anything moving in it is then out of place, so call
+    /// [`Stage::rest`].
+    pub fn place(&mut self, hwnd: HWND, from: RECT, from_r: f32, panel: RECT, room: RECT, s: f32) -> bool {
         let frame = on_screen(frame_for(from, union(room, panel), (24.0 * s).round() as i32));
         let moved = frame != self.frame;
         self.frame = frame;
         self.panel = panel;
         self.from = from;
+        self.from_r = from_r;
         unsafe {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top, SWP_NOACTIVATE);
         }
@@ -208,12 +223,39 @@ impl Stage {
         }
         let _ = g.content.StopAnimation(&HSTRING::from("Opacity"));
         let _ = g.brush.StopAnimation(&HSTRING::from("Offset"));
+        if let Some(p) = g.round.corners() {
+            let _ = p.StopAnimation(&HSTRING::from(SCALE));
+            let _ = p.InsertScalar(&HSTRING::from(SCALE), 1.0);
+        }
         let (bx, by) = self.base();
         let _ = g.panel.SetOffset(v3(bx, by, 0.0));
         let _ = g.panel.SetSize(v2((self.panel.right - self.panel.left) as f32, (self.panel.bottom - self.panel.top) as f32));
         let _ = g.panel.SetOpacity(1.0);
         let _ = g.content.SetOpacity(1.0);
         let _ = g.brush.SetOffset(v2(0.0, 0.0));
+    }
+
+    /// The open panel changes size: the glass slides from `old` (on screen) to where the panel
+    /// is now, over `dur` ms, on the compositor. Its contents' picture rides on its top.
+    pub fn slide(&self, c: &Compositor, g: &Glass, old: RECT, dur: u32) {
+        self.rest(g);
+        let (from, to) = (self.local(old), self.local(self.panel));
+        let _ = g.panel.SetOffset(v3(from.left as f32, from.top as f32, 0.0));
+        let _ = g.panel.SetSize(v2((from.right - from.left) as f32, (from.bottom - from.top) as f32));
+        let run = || -> Result<()> {
+            let a = c.CreateVector3KeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, v3(to.left as f32, to.top as f32, 0.0), &self.slide_ease)?;
+            a.SetDuration(ms(dur))?;
+            g.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
+            let a = c.CreateVector2KeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, v2((to.right - to.left) as f32, (to.bottom - to.top) as f32), &self.slide_ease)?;
+            a.SetDuration(ms(dur))?;
+            g.panel.StartAnimation(&HSTRING::from("Size"), &a)?;
+            Ok(())
+        };
+        if run().is_err() {
+            self.rest(g);
+        }
     }
 
     /// Grows the glass out of the clicked shape (`open`), or shrinks it back in. A window not
@@ -226,12 +268,18 @@ impl Stage {
         let size = |r: RECT| v2((r.right - r.left) as f32, (r.bottom - r.top) as f32);
         // The contents' shift that keeps them where they'll be when open.
         let shift = v2((to.left - from.left) as f32, (to.top - from.top) as f32);
+        // The corners as round as the shape's (or the panel's own, if that's all that fits).
+        let (fw, fh) = ((from.right - from.left) as f32, (from.bottom - from.top) as f32);
+        let corner_from = g.round.corner_scale(self.from_r, fw, fh);
         let jumped = self.jumped.replace(false);
         if jumped || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             self.rest(g);
             let _ = g.panel.SetOffset(pos(from));
             let _ = g.panel.SetSize(size(from));
             let _ = g.brush.SetOffset(shift);
+            if let Some(p) = g.round.corners() {
+                let _ = p.InsertScalar(&HSTRING::from(SCALE), corner_from);
+            }
             let _ = g.panel.SetOpacity(0.0);
             let _ = g.content.SetOpacity(0.0);
         }
@@ -263,27 +311,36 @@ impl Stage {
             a.InsertKeyFrameWithEasingFunction(1.0, if open { v2(0.0, 0.0) } else { shift }, ease)?;
             a.SetDuration(ms(dur))?;
             g.brush.StartAnimation(&HSTRING::from("Offset"), &a)?;
-            // The glass comes in over the shape quickly. Closing, it dissolves as it shrinks, so it
-            // melts into the shape instead of landing on it and covering it.
+            // The corners go from the shape's to the panel's (and back) with the size.
+            if let Some(p) = g.round.corners() {
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                a.InsertExpressionKeyFrame(0.0, &start)?;
+                a.InsertKeyFrameWithEasingFunction(1.0, if open { 1.0 } else { corner_from }, ease)?;
+                a.SetDuration(ms(dur))?;
+                p.StartAnimation(&HSTRING::from(SCALE), &a)?;
+            }
+            // The glass is there, solid, the whole way: it lifts straight off the shape (only a
+            // blink to come in) and lands back in it (only a blink to go).
             let a = c.CreateScalarKeyFrameAnimation()?;
             a.InsertExpressionKeyFrame(0.0, &start)?;
             if open {
-                a.InsertKeyFrame(0.25, 1.0)?;
+                a.InsertKeyFrame(0.06, 1.0)?;
             } else {
-                a.InsertExpressionKeyFrame(0.25, &start)?;
+                a.InsertExpressionKeyFrame(0.94, &start)?;
                 a.InsertKeyFrame(1.0, 0.0)?;
             }
             a.SetDuration(ms(dur))?;
             g.panel.StartAnimation(&HSTRING::from("Opacity"), &a)?;
             // The contents fade in early (the glass is already most of the way: no empty box),
-            // and out first when closing.
+            // and out at the mirror of that, gone just before the glass reaches the shape.
             let a = c.CreateScalarKeyFrameAnimation()?;
             a.InsertExpressionKeyFrame(0.0, &start)?;
             if open {
                 a.InsertExpressionKeyFrame(0.15, &start)?;
                 a.InsertKeyFrame(0.65, 1.0)?;
             } else {
-                a.InsertKeyFrame(0.35, 0.0)?;
+                a.InsertExpressionKeyFrame(0.35, &start)?;
+                a.InsertKeyFrame(0.85, 0.0)?;
                 a.InsertKeyFrame(1.0, 0.0)?;
             }
             a.SetDuration(ms(dur))?;
