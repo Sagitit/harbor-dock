@@ -398,12 +398,12 @@ impl Dock {
         let icon_px = (m.base * m.mag).ceil();
         // Icons are drawn again when their look changes (the styles follow light or dark mode too).
         let (dark, accent) = crate::settings::icon_theme();
-        let accent_key = if self.cfg.effective_icon_style() == IconStyle::Material {
+        let accent_key = if matches!(self.cfg.effective_icon_style(), IconStyle::Mono | IconStyle::Material) {
             [accent.r.to_bits(), accent.g.to_bits(), accent.b.to_bits()]
         } else {
             [0; 3]
         };
-        let icon_style = format!("{}|{}|{}|{dark}|{accent_key:?}", self.cfg.icon_shape.trim().to_lowercase(), self.cfg.icon_background.trim().to_lowercase(), self.cfg.icon_style.trim().to_lowercase());
+        let icon_style = format!("{}|{}|{}|{}|{dark}|{accent_key:?}", self.cfg.icon_shape.trim().to_lowercase(), self.cfg.icon_background.trim().to_lowercase(), self.cfg.icon_style.trim().to_lowercase(), self.cfg.icon_tint.trim().to_lowercase());
         if (icon_px - self.icon_cache_px).abs() > 0.5 || icon_style != self.icon_cache_style {
             self.icon_cache.clear();
             self.icon_cache_px = icon_px;
@@ -524,7 +524,8 @@ impl Dock {
                     c => Some(parse_color(c, (44, 44, 46, 255))),
                 };
                 let style = self.cfg.effective_icon_style();
-                if let Ok(s) = self.gfx.icon_surface(&pixels, w, h, px, shape, tile, style) {
+                let tint = crate::gfx::IconTint::from_setting(&self.cfg.icon_tint);
+                if let Ok(s) = self.gfx.icon_surface(&pixels, w, h, px, shape, tile, style, tint) {
                     // Apps come and go all day: don't keep every icon ever seen.
                     if self.icon_cache.len() >= 96 {
                         self.icon_cache.clear();
