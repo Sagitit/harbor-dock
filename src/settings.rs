@@ -478,6 +478,7 @@ impl Settings {
             "hide_taskbar" => c.hide_taskbar,
             "magic_lamp" => c.magic_lamp,
             "oled_care" => c.oled_care,
+            "auto_update" => c.auto_update,
             "bounce_on_launch" => c.bounce_on_launch,
             "only_this_display_apps" => c.only_this_display_apps,
             _ => false,
@@ -499,6 +500,7 @@ impl Settings {
             "hide_taskbar" => c.hide_taskbar = v,
             "magic_lamp" => c.magic_lamp = v,
             "oled_care" => c.oled_care = v,
+            "auto_update" => c.auto_update = v,
             "bounce_on_launch" => c.bounce_on_launch = v,
             "only_this_display_apps" => c.only_this_display_apps = v,
             "startup" => {
@@ -808,6 +810,19 @@ impl Settings {
                 Section {
                     header: None,
                     rows: vec![row("about", "\u{E946}", &format!("Harbor Dock {}", env!("CARGO_PKG_VERSION")), "A lightweight macOS-style dock for Windows", Note)],
+                },
+                Section {
+                    header: Some("Updates"),
+                    rows: vec![
+                        row(
+                            "auto_update",
+                            "\u{E896}",
+                            "Automatic updates",
+                            "Download new versions in the background and switch over when you're away from the PC",
+                            Toggle,
+                        ),
+                        row("check_update", "\u{E895}", "Check for updates", &crate::update::status_text(), Button("Check now")),
+                    ],
                 },
                 Section {
                     header: Some("More"),
@@ -1400,6 +1415,7 @@ fn run(hwnd: HWND, action: Action) {
         }
         Action::Button("open_file") => crate::apps::launch(&crate::apps::system_program("notepad.exe"), &format!("\"{}\"", crate::config::config_path().display())),
         Action::Button("setup") => crate::open_setup(),
+        Action::Button("check_update") => crate::update::check_now(),
         Action::Button("quit") => unsafe { PostQuitMessage(0) },
         Action::Button(_) => {}
     }

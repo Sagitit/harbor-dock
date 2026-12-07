@@ -81,9 +81,20 @@ pub fn handle_start() -> bool {
         return false;
     }
     let (Ok(me), Some(target)) = (std::env::current_exe(), installed_exe()) else { return true };
+    if std::env::args().any(|a| a.eq_ignore_ascii_case("--update")) {
+        // A downloaded update putting itself in place (see `update`).
+        crate::update::run_update(&me, &target);
+        return false;
+    }
     if same_path(&me, &target) {
         // The installed copy: keep its entry in Settings > Apps current (its version, say).
         write_uninstall_entry(&target);
+        // An update downloaded last time and not put in yet: now, before the dock starts (only
+        // when no copy runs: "--settings" to a running dock isn't a restart).
+        let skip = std::env::args().any(|a| a.eq_ignore_ascii_case("--skip-update"));
+        if !skip && !dock_running() && crate::update::switch_at_start() {
+            return false;
+        }
         return true;
     }
     if cfg!(debug_assertions) || declined(&me) {
@@ -142,6 +153,24 @@ fn offer_plainly(me: &Path, target: &Path, kind: Kind) -> Choice {
         IDNO => Choice::JustRun,
         _ => Choice::Cancel,
     }
+}
+
+/// Is this program the installed copy?
+pub(crate) fn is_installed_copy() -> bool {
+    match (std::env::current_exe(), installed_exe()) {
+        (Ok(me), Some(target)) => same_path(&me, &target),
+        _ => false,
+    }
+}
+
+fn dock_running() -> bool {
+    unsafe { FindWindowW(w!("HarborDockController"), None).is_ok_and(|h| !h.is_invalid()) }
+}
+
+/// Installs or updates without asking (an update downloaded by `update`).
+pub(crate) fn install_quietly(me: &Path, target: &Path) -> std::io::Result<()> {
+    one_at_a_time();
+    install(me, target)
 }
 
 fn install(me: &Path, target: &Path) -> std::io::Result<()> {
@@ -326,6 +355,7 @@ fn uninstall_work(delete_settings: bool) -> std::result::Result<Option<PathBuf>,
     // Whatever the running copy didn't put back on its way out.
     crate::taskbar::ensure_visible();
     crate::dock::set_startup(false);
+    crate::update::forget();
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let _ = std::fs::remove_file(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Harbor Dock.lnk"));
     }

@@ -17,6 +17,7 @@ mod gfx;
 mod health;
 mod install;
 mod install_ui;
+mod update;
 mod preview;
 mod minanim;
 mod premin;
@@ -117,6 +118,8 @@ const TIMER_HEALTH: usize = 41;
 const HEALTH_EVERY_MS: u32 = 5000;
 /// Controller timer: restart to put the drawing right, a moment after trouble was seen.
 const TIMER_REPAIR: usize = 42;
+/// Online updates: time to ask GitHub, or to switch to a downloaded update (see `update`).
+const TIMER_UPDATE: usize = 43;
 /// Health checks in a row that found a dock hidden by Windows.
 static CLOAKED_CHECKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The dock window seen hidden by Windows on the last health check (0: none).
@@ -381,6 +384,10 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     check_health();
                     SetTimer(hwnd, TIMER_HEALTH, HEALTH_EVERY_MS, None);
                 },
+                TIMER_UPDATE => unsafe {
+                    update::tick();
+                    SetTimer(hwnd, TIMER_UPDATE, update::tick_every_ms(), None);
+                },
                 TIMER_REPAIR => unsafe {
                     if DOCKS.with(|d| d.try_borrow_mut().is_err()) {
                         // A menu is open: once it closes.
@@ -489,6 +496,11 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if minanim::enabled() && unsafe { IsWindow(w).as_bool() && !IsIconic(w).as_bool() } {
                 snapshot::capture_soon(w, hwnd, WM_APP_SNAP_READY, snapshot::Purpose::PreMinimize);
             }
+            LRESULT(0)
+        }
+        update::WM_APP_UPDATE => {
+            // Settings shows where updates stand.
+            settings::config_changed();
             LRESULT(0)
         }
         install::WM_APP_QUIT => unsafe {
@@ -892,6 +904,8 @@ fn main() {
         // Remember which compositor is running now, then check every few seconds.
         let _ = health::dwm_restarted();
         SetTimer(ctl, TIMER_HEALTH, HEALTH_EVERY_MS, None);
+        update::init(ctl);
+        SetTimer(ctl, TIMER_UPDATE, update::tick_every_ms(), None);
         if std::env::var("HARBOR_TEST_REPAIR").is_ok_and(|v| v == "1") {
             // For checking the self-restart: act as if the drawing broke.
             health::want_repair("test (HARBOR_TEST_REPAIR=1)");

@@ -67,6 +67,8 @@ pub struct Config {
     /// OLED care: the dock drifts a few pixels now and then and dims while you're away, so its
     /// still picture doesn't burn into an OLED screen.
     pub oled_care: bool,
+    /// Download new versions in the background and switch to them when the PC is idle.
+    pub auto_update: bool,
     /// Clock, date, tray icons and network/sound/battery at the dock's right end.
     pub status_area: bool,
     /// Show seconds in the clock.
@@ -129,6 +131,7 @@ impl Default for Config {
             window_previews: true,
             magic_lamp: true,
             oled_care: false,
+            auto_update: true,
             status_area: true,
             clock_seconds: false,
             preview_title_size: 14.0,
@@ -536,7 +539,10 @@ SETTINGS
   oled_care          true/false (default false): for OLED screens. The dock (with the clock and
                      tray) drifts by a few pixels every couple of minutes, and dims after two
                      minutes without the mouse or keyboard, so nothing stays lit in one place.
-  status_area        true/false (default true): the clock and date, tray icons, and network,
+  auto_update        true/false (default true): the installed Harbor Dock downloads new versions
+                     from GitHub in the background and switches to them when you're away from
+                     the PC for a few minutes, or the next time it starts.
+  status_area       true/false (default true): the clock and date, tray icons, and network,
                      sound and battery icons at the right end of the dock. Click the clock for
                      notifications and the calendar, the network/sound/battery icons for Quick
                      Settings, and tray icons as on the taskbar. Scroll on them to change volume.

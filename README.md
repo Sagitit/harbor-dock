@@ -61,10 +61,10 @@ Auto-hide that only gets out of the way when a window needs the room, a dock on 
 ## Getting started
 
 1. Download **HarborDock.exe** from the [latest release](https://github.com/Sagitit/harbor-dock/releases/latest).
-2. Double-click it and choose **Yes** to install. It goes in your own apps folder (no admin needed) and starts. Choose **No** to just run it without installing.
+2. Double-click it and choose **Install**. It goes in your own apps folder (no admin needed) and starts. Choose **Just run it** to run it without installing.
 3. Right-click the dock and choose **Start with Windows** to keep it.
 
-To update, download the new HarborDock.exe and choose **Yes** again. To uninstall, open **Settings > Apps > Installed apps**, find Harbor Dock and choose **Uninstall**.
+Once installed, Harbor Dock keeps itself up to date: new versions download in the background and go in when you're away from the PC (or the next time it starts). You can turn this off, or check right away, in **Settings > About**. To update by hand, download the new HarborDock.exe and choose **Update**. To uninstall, open **Settings > Apps > Installed apps**, find Harbor Dock and choose **Uninstall**.
 
 > [!NOTE]
 > The first time, Windows SmartScreen may say it "protected your PC", because the program isn't signed. Click **More info**, then **Run anyway**.
