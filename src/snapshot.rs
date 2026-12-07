@@ -72,6 +72,17 @@ impl FrameCache {
         self.frames.get(&key).filter(|c| c.pid == pid).map(|c| (c.frame.clone(), c.full))
     }
 
+    /// A thumbnail for the preview of a minimized window. A full-size capture still in memory (the
+    /// writer was too busy to save it on minimize, see `minimized`) stays as it is for the
+    /// restore: the preview gets a shrunk copy instead.
+    fn preview(&mut self, key: isize, pid: u32) -> Option<Arc<Snap>> {
+        let c = self.frames.get(&key).filter(|c| c.pid == pid)?;
+        if c.full && edge(&c.frame) > PREVIEW_EDGE {
+            return resized(&c.frame, PREVIEW_EDGE).map(Arc::new);
+        }
+        self.demote(key, pid)
+    }
+
     fn demote(&mut self, key: isize, pid: u32) -> Option<Arc<Snap>> {
         let c = self.frames.get_mut(&key).filter(|c| c.pid == pid)?;
         c.shrink();
@@ -139,7 +150,7 @@ pub fn get(hwnd: HWND) -> Option<Arc<Snap>> {
 
 pub fn get_preview(hwnd: HWND) -> Option<Arc<Snap>> {
     let pid = owner_pid(hwnd);
-    let thumb = SNAPS.with(|s| s.borrow_mut().demote(hwnd.0 as isize, pid));
+    let thumb = SNAPS.with(|s| s.borrow_mut().preview(hwnd.0 as isize, pid));
     thumb.or_else(|| load_preview(hwnd, pid))
 }
 
@@ -894,6 +905,20 @@ mod tests {
         assert!(!queue.begin(5, Purpose::Foreground));
         // The stalled window still gets no second worker.
         assert!(!queue.begin(1, Purpose::Foreground));
+    }
+
+    #[test]
+    fn a_preview_leaves_a_retained_sharp_frame_sharp() {
+        let mut cache = FrameCache::default();
+        cache.insert(1, 1, Arc::new(frame(1920, 1080, 10)), true);
+        let thumb = cache.preview(1, 1).unwrap();
+        assert_eq!((thumb.w, thumb.h), (960, 540));
+        let (kept, full) = cache.get_full(1, 1).unwrap();
+        assert_eq!((kept.w, full), (1920, true));
+        // Once demoted (saved on minimize), the preview is the cached thumbnail itself.
+        cache.demote(1, 1);
+        assert_eq!(cache.preview(1, 1).unwrap().w, 960);
+        assert_eq!(cache.pixel_bytes(), 960 * 540 * 4);
     }
 
     #[test]
