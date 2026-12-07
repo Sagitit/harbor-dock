@@ -290,6 +290,8 @@ struct Settings {
     frames: crate::frames::FrameClock,
     anim_last: Option<Instant>,
     save_pending: bool,
+    /// The last save was a quick one (while dragging) that may not have reached the disk.
+    unsynced: bool,
     tracking: bool,
 }
 
@@ -441,6 +443,7 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             frames: crate::frames::FrameClock::new(),
             anim_last: None,
             save_pending: false,
+            unsynced: false,
             tracking: false,
         })
     }
@@ -598,7 +601,8 @@ impl Settings {
         self.save(false);
     }
 
-    /// Saves the settings; while a slider is dragged, at most every 120 ms.
+    /// Saves the settings. While a slider is dragged (`throttle`): at most every 120 ms, and
+    /// without waiting for the disk; letting go saves for good. Nothing changed: no write.
     fn save(&mut self, throttle: bool) {
         if throttle && self.last_save.elapsed().as_millis() < 120 {
             if !self.save_pending {
@@ -610,9 +614,16 @@ impl Settings {
             return;
         }
         self.save_pending = false;
+        if self.cfg == self.saved_cfg && (throttle || !self.unsynced) {
+            return;
+        }
         self.last_save = Instant::now();
-        match self.cfg.save() {
-            Ok(_) => self.saved_cfg = self.cfg.clone(),
+        let saved = if throttle { self.cfg.save_quick() } else { self.cfg.save() };
+        match saved {
+            Ok(_) => {
+                self.saved_cfg = self.cfg.clone();
+                self.unsynced = throttle;
+            }
             Err(error) if !throttle && self.dragging.is_none() => {
                 self.cfg = self.saved_cfg.clone();
                 crate::config::report_save_error(self.hwnd, &error);
@@ -1432,7 +1443,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let _ = KillTimer(hwnd, TIMER_SAVE);
                         with(|s| {
                             if s.save_pending {
-                                s.save(false);
+                                let dragging = s.dragging.is_some();
+                                s.save(dragging);
                             }
                         });
                     }

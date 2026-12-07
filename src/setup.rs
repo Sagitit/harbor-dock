@@ -127,7 +127,7 @@ pub fn done() -> bool {
 
 fn mark_done() {
     let _ = std::fs::create_dir_all(crate::config::config_dir());
-    let _ = std::fs::write(done_marker(), b"1");
+    crate::config::write_if_changed(&done_marker(), "1");
 }
 
 /// Opens the setup screen, or brings it to the front if it's already open.

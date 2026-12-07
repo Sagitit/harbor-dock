@@ -184,26 +184,70 @@ fn cached(hwnd: HWND, pid: u32) -> Option<Arc<Snap>> {
 /// Drop snapshots of windows that no longer exist.
 pub fn keep_only(alive: &[HWND]) {
     SNAPS.with(|s| s.borrow_mut().frames.retain(|k, _| alive.iter().any(|h| h.0 as isize == *k)));
-    prune_disk(&folder());
+    // Every dock asks on each refresh; the folder is looked through at most every 10 seconds,
+    // away from the UI.
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let due = LAST.lock().is_ok_and(|mut last| {
+        let due = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    });
+    if due {
+        let _ = std::thread::Builder::new().name("Harbor snapshot tidy".into()).spawn(|| prune_disk(&folder()));
+    }
+}
+
+/// The most the recovery images may take on disk, and how long one is kept.
+const DISK_BUDGET: u64 = 64 * 1024 * 1024;
+const DISK_MAX_AGE: Duration = Duration::from_secs(3 * 24 * 3600);
+
+/// A link or junction (never followed: deleting through one could hit someone else's files).
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
 }
 
 fn prune_disk(folder: &Path) {
-    if let Ok(dir) = std::fs::read_dir(folder) {
-        for f in dir.flatten() {
-            let name = f.file_name().to_string_lossy().to_string();
-            // Staging files belong to this run's writer while it works. Any other one was left
-            // by an earlier run (`{key}.tmp` by older versions, `{key}.{pid}.tmp` by one that
-            // quit mid-write).
-            if let Some(stem) = name.strip_suffix(".tmp") {
-                if stem.rsplit_once('.').map(|(_, pid)| pid) != Some(&*std::process::id().to_string()) {
-                    let _ = std::fs::remove_file(f.path());
-                }
-                continue;
-            }
-            let Some(key) = name.strip_suffix(".bin").and_then(|k| isize::from_str_radix(k, 16).ok()) else { continue };
-            if !unsafe { IsWindow(HWND(key as *mut _)) }.as_bool() {
+    if std::fs::symlink_metadata(folder).map_or(true, |m| is_link(&m) || !m.is_dir()) {
+        return;
+    }
+    let Ok(dir) = std::fs::read_dir(folder) else { return };
+    let mut kept: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    for f in dir.flatten() {
+        let name = f.file_name().to_string_lossy().to_string();
+        let Ok(meta) = f.metadata() else { continue };
+        if is_link(&meta) || !meta.is_file() {
+            continue;
+        }
+        // Staging files belong to this run's writer while it works. Any other one was left
+        // by an earlier run (`{key}.tmp` by older versions, `{key}.{pid}.tmp` by one that
+        // quit mid-write).
+        if let Some(stem) = name.strip_suffix(".tmp") {
+            if stem.rsplit_once('.').map(|(_, pid)| pid) != Some(&*std::process::id().to_string()) {
                 let _ = std::fs::remove_file(f.path());
             }
+            continue;
+        }
+        let Some(key) = name.strip_suffix(".bin").and_then(|k| isize::from_str_radix(k, 16).ok()) else { continue };
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let old = modified.elapsed().is_ok_and(|age| age > DISK_MAX_AGE);
+        if old || !unsafe { IsWindow(HWND(key as *mut _)) }.as_bool() {
+            let _ = std::fs::remove_file(f.path());
+            continue;
+        }
+        kept.push((modified, meta.len(), f.path()));
+    }
+    // Over the budget: the oldest go first.
+    let mut total: u64 = kept.iter().map(|k| k.1).sum();
+    kept.sort_unstable();
+    for (_, len, path) in kept {
+        if total <= DISK_BUDGET {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total -= len;
         }
     }
 }

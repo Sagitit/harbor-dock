@@ -231,12 +231,10 @@ pub fn move_to(key: &str, screen_x: i32) {
             order.push(id);
         }
     }
-    let path = order_path();
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, order.join("\n")).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    if ORDER.with(|o| *o.borrow() != order) {
+        crate::config::write_if_changed(&order_path(), &order.join("\n"));
+        ORDER.with(|o| *o.borrow_mut() = order);
     }
-    ORDER.with(|o| *o.borrow_mut() = order);
     notify();
 }
 

@@ -163,7 +163,7 @@ mod tests {
         let occupied = std::env::temp_dir().join(format!("harbor-config-failure-{}.fixture", std::process::id()));
         std::fs::write(&occupied, b"file").unwrap();
         let path = occupied.join("config.json");
-        let result = Config::default().save_to(&path);
+        let result = Config::default().save_to(&path, true);
         std::fs::remove_file(occupied).unwrap();
         assert!(result.is_err());
     }
@@ -176,12 +176,12 @@ mod tests {
         let first = Config { icon_size: 64.0, ..Config::default() };
         let second = Config { icon_size: 68.0, ..Config::default() };
         let third = Config { icon_size: 78.0, ..Config::default() };
-        let original = first.save_to(&path).unwrap();
-        let last = second.save_to(&path).unwrap();
+        let original = first.save_to(&path, true).unwrap();
+        let last = second.save_to(&path, true).unwrap();
         let backup = path.with_extension("json.bak");
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
         let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        assert!(third.save_to(&path).is_err());
+        assert!(third.save_to(&path, true).is_err());
         drop(open);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), last);
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
@@ -258,15 +258,25 @@ impl Config {
     }
 
     pub fn save(&self) -> io::Result<String> {
-        self.save_to(&config_path())
+        self.save_to(&config_path(), true)
     }
 
-    fn save_to(&self, path: &Path) -> io::Result<String> {
+    /// For a slider being dragged: swaps the new file in like [`Config::save`], but doesn't wait
+    /// for the disk or touch the backup. The save when the slider is let go does both.
+    pub fn save_quick(&self) -> io::Result<String> {
+        self.save_to(&config_path(), false)
+    }
+
+    fn save_to(&self, path: &Path, durable: bool) -> io::Result<String> {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        write_safely(path, &text)?;
+        if durable {
+            write_safely(path, &text)?;
+        } else {
+            write_atomic(path, &text, false)?;
+        }
         Ok(text)
     }
 
@@ -295,14 +305,20 @@ impl Config {
 fn write_safely(path: &Path, text: &str) -> io::Result<()> {
     // Only a file that reads back as settings becomes the backup.
     if let Ok(previous) = std::fs::read_to_string(path) {
+        if previous == text {
+            // Already saved (a quick save may not have reached the disk yet: make sure it has).
+            return std::fs::OpenOptions::new().write(true).open(path)?.sync_all();
+        }
         if serde_json::from_str::<Config>(previous.trim_start_matches('\u{feff}')).is_ok() {
-            write_atomic(&path.with_extension("json.bak"), &previous)?;
+            write_atomic(&path.with_extension("json.bak"), &previous, true)?;
         }
     }
-    write_atomic(path, text)
+    write_atomic(path, text, true)
 }
 
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+/// Writes `text` to a new file of its own (never one someone else made), then swaps it in.
+/// `durable`: wait until it is on the disk first.
+pub fn write_atomic(path: &Path, text: &str, durable: bool) -> io::Result<()> {
     use std::io::Write;
     let mut staging = path.as_os_str().to_os_string();
     static NEXT_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -311,7 +327,7 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staging)?;
     let written = (|| {
         file.write_all(text.as_bytes())?;
-        file.sync_all()
+        if durable { file.sync_all() } else { Ok(()) }
     })();
     drop(file);
     let result = written.and_then(|()| std::fs::rename(&staging, path));
@@ -508,5 +524,13 @@ PINNED APPS
   or a Store app as shell:AppsFolder\<AppID>.
   Change the order of the entries to change the order on the dock.
 "##;
-    let _ = std::fs::write(config_dir().join("HOW-TO-CUSTOMIZE.txt"), help);
+    write_if_changed(&config_dir().join("HOW-TO-CUSTOMIZE.txt"), help);
+}
+
+/// Writes a small file only when it doesn't already hold `text` (each dock asks at start).
+pub fn write_if_changed(path: &Path, text: &str) {
+    if std::fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
+        return;
+    }
+    let _ = write_atomic(path, text, false);
 }

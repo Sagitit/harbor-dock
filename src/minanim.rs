@@ -230,7 +230,7 @@ pub fn set_enabled(on: bool) {
             if let Some(dir) = held_marker().parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(held_marker(), b"1");
+            crate::config::write_if_changed(&held_marker(), "1");
         }
     } else {
         release_windows_animation();

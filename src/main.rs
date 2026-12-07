@@ -358,7 +358,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     // Once Windows has listed the new icon, show it next to the clock (only the
                     // first time: after that it stays where you put it).
                     if tray::promote_own(trayicon::UID) {
-                        let _ = std::fs::write(config::config_dir().join("tray-icon-placed"), "");
+                        config::write_if_changed(&config::config_dir().join("tray-icon-placed"), "");
                     } else if OWN_TRAY_TRIES.fetch_add(1, Ordering::Relaxed) < 20 {
                         unsafe {
                             SetTimer(hwnd, TIMER_OWN_TRAY, 1500, None);

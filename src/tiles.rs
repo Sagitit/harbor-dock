@@ -127,7 +127,7 @@ pub fn chosen() -> Vec<Tile> {
 
 pub fn save(tiles: &[Tile]) {
     let text: String = tiles.iter().map(|t| format!("{}\n", t.id())).collect();
-    let _ = std::fs::write(file(), text);
+    crate::config::write_if_changed(&file(), &text);
 }
 
 // ---------------------------------------------------------------- HDR
