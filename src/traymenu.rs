@@ -90,8 +90,15 @@ fn log_with(line: impl FnOnce() -> String) {
 /// `at` is the icon's centre on screen; the glass menu goes above `dock_top`, centred on
 /// `centre_x`. `owner` is the window it was clicked in (for its DPI).
 pub fn right_click(engine: &Rc<Engine>, owner: HWND, key: &str, at: POINT, centre_x: i32, dock_top: i32) {
-    ensure_hook();
     let pid = crate::tray::owner_pid(key);
+    if pid == std::process::id() {
+        // Harbor Dock's own icon: its menu is already the glass one, so there's nothing to
+        // read (waiting to read it held the menu out of sight for most of a second).
+        PENDING.with(|p| p.borrow_mut().take());
+        crate::tray::click(key, crate::tray::Click::Right, at);
+        return;
+    }
+    ensure_hook();
     PENDING.with(|p| {
         *p.borrow_mut() = Some(Pending {
             key: key.to_string(),
