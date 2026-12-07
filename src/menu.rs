@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -139,6 +139,57 @@ struct Row {
     h: f32,
 }
 
+/// Where a row is drawn this frame (DIPs from the top of the content): a group's items slide
+/// out from under it as it unfolds, so they're cut to the room opened so far, and fade in.
+#[derive(Clone, Copy)]
+struct Placed {
+    top: f32,
+    clip: (f32, f32),
+    alpha: f32,
+}
+
+/// A group unfolding or folding: quick at first, settling gently.
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// When an unfolding that's `e` of the way (eased) would have started, so one turned round
+/// half-way carries on from where it is.
+fn started_at(e: f32) -> std::time::Instant {
+    let t = 1.0 - (1.0 - e.clamp(0.0, 1.0)).cbrt();
+    let now = std::time::Instant::now();
+    now.checked_sub(std::time::Duration::from_secs_f32(t * UNFOLD_MS / 1000.0)).unwrap_or(now)
+}
+
+/// Where each row is drawn, and how tall the content is: rows of a group that is unfolding or
+/// folding (`reveal`: 0 folded .. 1 open, `fade`: how visible a row is) take only the room
+/// opened so far, and the rows after them move along.
+fn place_rows(rows: &[Row], reveal: impl Fn(usize) -> f32, fade: impl Fn((usize, Option<usize>), f32) -> f32) -> (Vec<Placed>, f32) {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut y = PAD;
+    let mut i = 0;
+    while i < rows.len() {
+        let row = rows[i];
+        if row.at.1.is_none() {
+            out.push(Placed { top: y, clip: (f32::MIN, f32::MAX), alpha: 1.0 });
+            y += row.h;
+            i += 1;
+            continue;
+        }
+        let g = row.at.0;
+        let n = rows[i..].iter().take_while(|r| r.at.0 == g && r.at.1.is_some()).count();
+        let full: f32 = rows[i..i + n].iter().map(|r| r.h).sum();
+        let r = reveal(g).clamp(0.0, 1.0);
+        let shown = full * r;
+        for k in &rows[i..i + n] {
+            out.push(Placed { top: y - (full - shown) + (k.top - row.top), clip: (y, y + shown), alpha: fade(k.at, r) });
+        }
+        y += shown;
+        i += n;
+    }
+    (out, y + PAD)
+}
+
 fn scroll_to_row(offset: f32, row: &Row, viewport: f32, content: f32) -> f32 {
     let max_scroll = (content - viewport).max(0.0);
     if row.top < offset + PAD {
@@ -183,9 +234,21 @@ struct Menu {
     place: Place,
     s: f32,
     w: f32,
+    /// The panel's height this frame (it grows and shrinks as groups unfold and fold).
     h: f32,
+    /// The window's height: room for the panel with its tallest group open, so the window
+    /// never has to change size (and jump) while a group unfolds. The panel sits at its
+    /// bottom (rising out of the dock) or top (dropping down from a box).
+    room: f32,
+    /// The content's height once the groups have finished moving.
     content_h: f32,
     scroll: f32,
+    /// The window's place and size as last set (screen pixels).
+    win: (i32, i32, i32, i32),
+    /// The panel's top and height as last set (pixels in the window).
+    shown_px: (i32, i32),
+    /// The part of the window that takes the mouse (width, top, bottom in pixels): the panel.
+    region: (i32, i32, i32),
     drops_down: bool,
     open: bool,
     /// Animations: hover highlights fading (row, how lit), switch knobs sliding (item id,
@@ -195,6 +258,9 @@ struct Menu {
     knobs: Vec<(usize, f32)>,
     ticks: Vec<(usize, f32)>,
     unfolding: Option<std::time::Instant>,
+    /// Groups folding away (top-level index, when each started, how long it had been
+    /// unfolding by then: its items that never came in stay hidden).
+    folding: Vec<(usize, std::time::Instant, f32)>,
     frames: crate::frames::FrameClock,
     last_frame: Option<std::time::Instant>,
 }
@@ -281,6 +347,9 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.knobs.clear();
         m.ticks.clear();
         m.unfolding = None;
+        m.folding.clear();
+        m.shown_px = (-1, -1);
+        m.region = (-1, -1, -1);
         if !m.layout() {
             return None;
         }
@@ -441,14 +510,19 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             s: 1.0,
             w: 0.0,
             h: 0.0,
+            room: 0.0,
             content_h: 0.0,
             scroll: 0.0,
+            win: (0, 0, 0, 0),
+            shown_px: (-1, -1),
+            region: (-1, -1, -1),
             drops_down: false,
             open: false,
             glows: Vec::new(),
             knobs: Vec::new(),
             ticks: Vec::new(),
             unfolding: None,
+            folding: Vec::new(),
             frames: crate::frames::FrameClock::new(),
             last_frame: None,
         })
@@ -485,9 +559,15 @@ impl Menu {
 
     /// Works out the rows, the size, and puts the window in place.
     fn layout(&mut self) -> bool {
+        let (entries, open) = (&self.entries, self.unfolded);
+        self.folding.retain(|&(f, _, _)| matches!(entries.get(f), Some(Entry::Group { .. })) && open != Some(f));
         let mut rows = Vec::new();
         let mut y = PAD;
         let mut widest: f32 = 0.0;
+        // The content's height when settled (only the open group's items count), and the
+        // tallest any group's items make it.
+        let mut settled = PAD * 2.0;
+        let mut tallest_group: f32 = 0.0;
         for (i, e) in self.entries.iter().enumerate() {
             let h = match e {
                 Entry::Separator => SEP_H,
@@ -497,6 +577,7 @@ impl Menu {
             };
             rows.push(Row { at: (i, None), top: y, h });
             y += h;
+            settled += h;
             match e {
                 Entry::Item { text, indent, .. } => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_NORMAL) + if *indent { INDENT } else { 0.0 }),
                 Entry::Header(text) => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_SEMI_BOLD) - GLYPH_W + 12.0),
@@ -507,9 +588,16 @@ impl Menu {
                             widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_NORMAL) + INDENT);
                         }
                     }
+                    let sub_h = |sub: &Entry| if matches!(sub, Entry::Separator) { SEP_H } else { ROW_H };
+                    let all: f32 = entries.iter().map(sub_h).sum();
+                    tallest_group = tallest_group.max(all);
                     if self.unfolded == Some(i) {
+                        settled += all;
+                    }
+                    // A folding group's items stay until they've slid away.
+                    if self.unfolded == Some(i) || self.is_folding(i) {
                         for (j, sub) in entries.iter().enumerate() {
-                            let h = if matches!(sub, Entry::Separator) { SEP_H } else { ROW_H };
+                            let h = sub_h(sub);
                             rows.push(Row { at: (i, Some(j)), top: y, h });
                             y += h;
                         }
@@ -525,7 +613,13 @@ impl Menu {
             Place::Dropdown { min_w, .. } => min_w.max(120.0),
         };
         let w = (INSET * 2.0 + self.lead() + widest + TRAIL_W).max(min_w).min(MAX_W.max(min_w));
-        self.content_h = y + PAD;
+        self.content_h = settled;
+        // The window has room for the tallest group open (the open one's items already count).
+        let open_h = self.unfolded.and_then(|i| match self.entries.get(i) {
+            Some(Entry::Group { entries, .. }) => Some(entries.iter().map(|e| if matches!(e, Entry::Separator) { SEP_H } else { ROW_H }).sum::<f32>()),
+            _ => None,
+        });
+        let room_h = settled - open_h.unwrap_or(0.0) + tallest_group;
         unsafe {
             let s = self.s;
             let anchor = match self.place {
@@ -542,7 +636,7 @@ impl Menu {
             let bottom_edge = (screen.bottom - margin).max(top_edge + 1);
             let right_edge = (screen.right - margin).max(screen.left + margin + 1);
             let pw = crate::gfx::fit((w * s).round() as i32, 1, right_edge - screen.left - margin);
-            let desired = ((self.content_h * s).round() as i32).max(1);
+            let desired = ((room_h * s).round() as i32).max(1);
             let (x, y, ph, drops_down) = match self.place {
                 Place::Above { centre_x, bottom } => {
                     let bottom = crate::gfx::fit(bottom, top_edge + 1, bottom_edge);
@@ -559,25 +653,138 @@ impl Menu {
             let x = crate::gfx::fit(x, screen.left + margin, right_edge - pw);
             self.drops_down = drops_down;
             self.w = pw as f32 / s;
-            self.h = ph as f32 / s;
-            self.scroll = self.scroll.clamp(0.0, (self.content_h - self.h).max(0.0));
+            self.room = ph as f32 / s;
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE);
-            let _ = self.surface.Resize(SizeInt32 { Width: pw, Height: ph });
-            let (wf, hf, r) = (pw as f32, ph as f32, RADIUS * s);
-            let _ = self.panel.SetSize(v2(wf, hf));
+            if (self.win.2, self.win.3) != (pw, ph) {
+                let _ = self.surface.Resize(SizeInt32 { Width: pw, Height: ph });
+            }
+            if self.win != (x, y, pw, ph) {
+                self.win = (x, y, pw, ph);
+                self.shown_px = (-1, -1);
+            }
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-            let _ = self.round.fit(&self.gfx, &self.panel, r, self.s.max(1.0).round(), edge);
+            let _ = self.round.fit(&self.gfx, &self.panel, RADIUS * s, self.s.max(1.0).round(), edge);
         }
+        self.fit_height();
         true
+    }
+
+    /// How open group `g` is: 0 folded .. 1 open, eased.
+    fn reveal(&self, g: usize) -> f32 {
+        let t = |t0: std::time::Instant| t0.elapsed().as_secs_f32() * 1000.0 / UNFOLD_MS;
+        if self.unfolded == Some(g) {
+            self.unfolding.map_or(1.0, |t0| ease_out(t(t0)))
+        } else {
+            self.folding.iter().find(|f| f.0 == g).map_or(0.0, |&(_, t0, _)| 1.0 - ease_out(t(t0)))
+        }
+    }
+
+    /// How visible a group's item `j` is when the group has been unfolding for `ms` (each comes
+    /// in a little after the one above).
+    fn stagger(ms: f32, j: usize) -> f32 {
+        ease_out((ms - j as f32 * UNFOLD_STAGGER_MS) / UNFOLD_MS)
+    }
+
+    /// How visible a row of a group folding away is: it fades as the group closes, from however
+    /// far it had faded in (one that never showed stays hidden).
+    fn fold_fade(&self, at: (usize, Option<usize>), r: f32) -> f32 {
+        let opened = self.folding.iter().find(|f| f.0 == at.0).map_or(f32::INFINITY, |f| f.2);
+        r * at.1.map_or(1.0, |j| Self::stagger(opened, j))
+    }
+
+    /// Row `i` can be picked: its item mostly showing (a group's items only once they've come in,
+    /// so a quick second click or Enter can't choose one still hidden).
+    fn visible(&self, i: usize, placed: &[Placed]) -> bool {
+        let (Some(p), Some(r)) = (placed.get(i), self.rows.get(i)) else { return false };
+        let shown = (p.top + r.h).min(p.clip.1) - p.top.max(p.clip.0);
+        p.alpha >= 0.6 && shown >= r.h * 0.5
+    }
+
+    /// Group `g` is folding away.
+    fn is_folding(&self, g: usize) -> bool {
+        self.folding.iter().any(|f| f.0 == g)
+    }
+
+    /// Group `g` starts folding away from how open it is now.
+    fn fold(&mut self, g: usize) {
+        let now = self.reveal(g);
+        // How far its items had come in.
+        let opened = match (self.unfolded == Some(g), self.unfolding) {
+            (true, Some(t0)) => t0.elapsed().as_secs_f32() * 1000.0,
+            (true, None) => f32::INFINITY,
+            _ => self.folding.iter().find(|f| f.0 == g).map_or(f32::INFINITY, |f| f.2),
+        };
+        self.folding.retain(|f| f.0 != g);
+        if now > 0.0 {
+            self.folding.push((g, started_at(1.0 - now), opened));
+        }
+    }
+
+    /// Where each row is drawn this frame, and the content's height (`settled`: once the
+    /// groups have finished moving).
+    fn placed(&self, settled: bool) -> (Vec<Placed>, f32) {
+        if settled {
+            let open = self.unfolded;
+            return place_rows(&self.rows, |g| if Some(g) == open { 1.0 } else { 0.0 }, |_, _| 1.0);
+        }
+        place_rows(
+            &self.rows,
+            |g| self.reveal(g),
+            |at, r| if self.unfolded == Some(at.0) { self.unfold(at) } else { self.fold_fade(at, r) },
+        )
+    }
+
+    /// The panel's height follows the groups unfolding and folding.
+    fn fit_height(&mut self) {
+        let (_, content) = self.placed(false);
+        self.h = content.min(self.room).max(1.0);
+        self.scroll = self.scroll.clamp(0.0, (content - self.h).max(0.0));
+        self.place_panel();
+    }
+
+    /// The panel's top in the window (DIPs).
+    fn panel_top(&self) -> f32 {
+        self.shown_px.0.max(0) as f32 / self.s
+    }
+
+    /// Puts the panel at its height: its bottom on the window's bottom (rising out of the dock)
+    /// or its top on the window's top (dropping down from a box). Only the panel takes the mouse.
+    fn place_panel(&mut self) {
+        let (pw, ph) = (self.win.2, self.win.3);
+        let h = ((self.h * self.s).round() as i32).clamp(1, ph.max(1));
+        let top = if self.drops_down { 0 } else { ph - h };
+        if self.shown_px != (top, h) {
+            self.shown_px = (top, h);
+            // Moving it ends the rise it may still be in (only a group clicked straight away).
+            let _ = self.panel.StopAnimation(&HSTRING::from("Offset"));
+            let _ = self.panel.SetOffset(v3(0.0, top as f32, 0.0));
+            let _ = self.panel.SetSize(v2(pw as f32, h as f32));
+        }
+        // While a group moves the region only grows (a frame early is fine: that part is
+        // see-through), so the panel is never cut short.
+        let moving = self.unfolding.is_some() || !self.folding.is_empty();
+        let want = if moving && self.region.0 == pw && self.region.1 >= 0 {
+            (pw, self.region.1.min(top), self.region.2.max(top + h))
+        } else {
+            (pw, top, top + h)
+        };
+        if want != self.region {
+            self.region = want;
+            unsafe {
+                let _ = SetWindowRgn(self.hwnd, CreateRectRgn(0, want.1, want.0, want.2), true);
+            }
+        }
     }
 
     fn animate(&self, up: bool) {
         let c = &self.gfx.compositor;
         // Out of the dock it rises; out of a box it drops down.
         let by = RISE_BY * self.s * if self.drops_down { -0.7 } else { 1.0 };
+        // From where the panel sits in its window.
+        let base = self.shown_px.0.max(0) as f32;
         let run = || -> Result<()> {
-            let (from, to, ease, dur) = if up { (by, 0.0, &self.ease_out, RISE_MS) } else { (0.0, by, &self.ease_in, SINK_MS) };
+            let (from, to, ease, dur) = if up { (base + by, base, &self.ease_out, RISE_MS) } else { (base, base + by, &self.ease_in, SINK_MS) };
             let a = c.CreateVector3KeyFrameAnimation()?;
             a.InsertKeyFrame(0.0, v3(0.0, from, 0.0))?;
             a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, to, 0.0), ease)?;
@@ -595,6 +802,10 @@ impl Menu {
 
     /// Can this row be hovered and clicked?
     fn active(&self, row: usize) -> bool {
+        // Not the items of a group folding away.
+        if self.rows.get(row).is_some_and(|r| r.at.1.is_some() && self.is_folding(r.at.0)) {
+            return false;
+        }
         self.rows.get(row).and_then(|r| self.entry(r.at)).is_some_and(|e| match e {
             Entry::Item { enabled, .. } => *enabled,
             Entry::Group { .. } => true,
@@ -603,16 +814,31 @@ impl Menu {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        let (x, y) = (x / self.s, y / self.s);
+        let (x, y) = (x / self.s, y / self.s - self.panel_top());
         if x < INSET || x >= self.w - INSET || !(0.0..self.h).contains(&y) {
             return None;
         }
         let y = y + self.scroll;
-        self.rows.iter().position(|r| y >= r.top && y < r.top + r.h).filter(|&i| self.active(i))
+        let (placed, _) = self.placed(false);
+        placed
+            .iter()
+            .zip(&self.rows)
+            .position(|(p, r)| y >= p.top && y < p.top + r.h && y >= p.clip.0 && y < p.clip.1)
+            .filter(|&i| self.active(i) && self.visible(i, &placed))
+    }
+
+    /// Scrolls (if the menu is taller than the screen) so row `i` shows, once the groups have
+    /// finished moving.
+    fn scroll_to(&mut self, i: usize) {
+        let (placed, content) = self.placed(true);
+        if let (Some(p), Some(r)) = (placed.get(i), self.rows.get(i)) {
+            let row = Row { top: p.top, ..*r };
+            self.scroll = scroll_to_row(self.scroll, &row, content.min(self.room), content);
+        }
     }
 
     fn scroll_wheel(&mut self, delta: i16, x: f32, y: f32) {
-        let max_scroll = (self.content_h - self.h).max(0.0);
+        let max_scroll = (self.placed(false).1 - self.h).max(0.0);
         let scroll = (self.scroll - delta as f32 / 120.0 * ROW_H * 3.0).clamp(0.0, max_scroll);
         if scroll != self.scroll {
             self.scroll = scroll;
@@ -659,14 +885,23 @@ impl Menu {
                 let icons = w!("Segoe Fluent Icons");
                 let on_accent_c = if dark { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } };
                 let w = self.w;
-                for (i, row) in self.rows.iter().enumerate() {
+                let origin = Matrix3x2::translation(off.x as f32, off.y as f32);
+                let (placed, _) = self.placed(false);
+                for (i, (row, p)) in self.rows.iter().zip(&placed).enumerate() {
                     let Some(e) = self.entry(row.at) else { continue };
-                    let (shown, dy) = self.unfold(row.at);
-                    let offset = dy - self.scroll;
-                    if shown <= 0.0 || row.top + offset + row.h <= 0.0 || row.top + offset >= self.h {
+                    let offset = p.top - row.top - self.scroll;
+                    let (clip_top, clip_bottom) = ((p.clip.0 - self.scroll).max(0.0), (p.clip.1 - self.scroll).min(self.h));
+                    if p.alpha <= 0.0 || clip_bottom <= clip_top || row.top + offset + row.h <= 0.0 || row.top + offset >= self.h {
                         continue;
                     }
-                    fade.set(shown);
+                    fade.set(p.alpha);
+                    // A group's items only show in the room opened for them so far.
+                    let nested = row.at.1.is_some();
+                    if nested {
+                        ctx.SetTransform(&origin);
+                        ctx.PushAxisAlignedClip(&D2D_RECT_F { left: 0.0, top: clip_top * s, right: w * s, bottom: clip_bottom * s }, D2D1_ANTIALIAS_MODE_ALIASED);
+                    }
+                    let drawn = (|| -> Result<()> {
                     ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32 + offset * s));
                     let rect = |l: f32, r: f32| D2D_RECT_F { left: l * s, top: row.top * s, right: r * s, bottom: (row.top + row.h) * s };
                     let nested = row.at.1.is_some();
@@ -759,19 +994,20 @@ impl Menu {
                             }
                             text(t, rect(INSET + GLYPH_W, w - INSET - 40.0), FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.92)?.cast()?, ui)?;
                             // The chevron turns over as the group unfolds.
-                            let open = self.unfolded == Some(row.at.0);
-                            let turn = match (open, self.unfolding) {
-                                (true, Some(t0)) => (t0.elapsed().as_secs_f32() * 1000.0 / UNFOLD_MS).clamp(0.0, 1.0),
-                                (true, None) => 1.0,
-                                _ => 0.0,
-                            };
-                            let turn = 1.0 - (1.0 - turn).powi(3);
+                            let turn = self.reveal(row.at.0);
                             let r = rect(w - INSET - 40.0, w - INSET - 8.0);
                             let centre = D2D_POINT_2F { x: (r.left + r.right) / 2.0, y: (r.top + r.bottom) / 2.0 };
                             ctx.SetTransform(&(Matrix3x2::rotation(180.0 * turn, centre.x, centre.y) * Matrix3x2::translation(off.x as f32, off.y as f32 + offset * s)));
                             text("\u{E70D}", r, 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.7)?.cast()?, icons)?;
                         }
                     }
+                    Ok(())
+                    })();
+                    if nested {
+                        ctx.SetTransform(&origin);
+                        ctx.PopAxisAlignedClip();
+                    }
+                    drawn?;
                 }
                 Ok(())
             })();
@@ -806,13 +1042,25 @@ impl Menu {
         match self.entry(at)? {
             Entry::Item { id, enabled: true, mark, .. } => Some((*id, *mark != Mark::None)),
             Entry::Group { .. } => {
-                let opening = self.unfolded != Some(at.0);
-                self.unfolded = if opening { Some(at.0) } else { None };
-                self.unfolding = if opening { Some(std::time::Instant::now()) } else { None };
+                // Each carries on from where it is, if clicked again while still moving.
+                let g = at.0;
+                let now = self.reveal(g);
+                if self.unfolded == Some(g) {
+                    self.fold(g);
+                    self.unfolded = None;
+                    self.unfolding = None;
+                } else {
+                    if let Some(open) = self.unfolded {
+                        self.fold(open);
+                    }
+                    self.folding.retain(|f| f.0 != g);
+                    self.unfolded = Some(g);
+                    self.unfolding = Some(started_at(now));
+                }
                 self.layout();
                 self.hover = self.rows.iter().position(|r| r.at == at);
                 if let Some(i) = self.hover {
-                    self.scroll = scroll_to_row(self.scroll, &self.rows[i], self.h, self.content_h);
+                    self.scroll_to(i);
                 }
                 self.draw();
                 self.start_anim();
@@ -924,12 +1172,26 @@ impl Menu {
                 _ => None,
             });
             let total = UNFOLD_MS + UNFOLD_STAGGER_MS * n.unwrap_or(0) as f32;
-            if n.is_some() && (now - t0).as_secs_f32() * 1000.0 < total {
+            if n.is_some() && now.saturating_duration_since(t0).as_secs_f32() * 1000.0 < total {
                 busy = true;
             } else {
                 self.unfolding = None;
             }
         }
+        if !self.folding.is_empty() {
+            let before = self.folding.len();
+            self.folding.retain(|&(_, t0, _)| now.saturating_duration_since(t0).as_secs_f32() * 1000.0 < UNFOLD_MS);
+            busy |= !self.folding.is_empty();
+            if self.folding.len() != before {
+                // Folded away: its items go.
+                let at = self.hover.and_then(|h| self.rows.get(h)).map(|r| r.at);
+                let held = self.pressed.and_then(|h| self.rows.get(h)).map(|r| r.at);
+                self.layout();
+                self.hover = at.and_then(|at| self.rows.iter().position(|r| r.at == at));
+                self.pressed = held.and_then(|at| self.rows.iter().position(|r| r.at == at));
+            }
+        }
+        self.fit_height();
         self.draw();
         if !busy {
             self.frames.stop();
@@ -942,12 +1204,10 @@ impl Menu {
         self.glows.iter().find(|g| g.0 == at).map(|g| g.1).unwrap_or(0.0)
     }
 
-    /// A nested row coming in as its group unfolds: (how visible, how far it still has to drop).
-    fn unfold(&self, at: (usize, Option<usize>)) -> (f32, f32) {
-        let (Some(t0), Some(j)) = (self.unfolding, at.1) else { return (1.0, 0.0) };
-        let t = ((t0.elapsed().as_secs_f32() * 1000.0 - j as f32 * UNFOLD_STAGGER_MS) / UNFOLD_MS).clamp(0.0, 1.0);
-        let e = 1.0 - (1.0 - t).powi(3);
-        (e, (1.0 - e) * -8.0)
+    /// How visible a nested row is as its group unfolds (each a little after the one above).
+    fn unfold(&self, at: (usize, Option<usize>)) -> f32 {
+        let (Some(t0), Some(j)) = (self.unfolding, at.1) else { return 1.0 };
+        Self::stagger(t0.elapsed().as_secs_f32() * 1000.0, j)
     }
 
     /// Up/down arrows move the highlight between rows that can be clicked.
@@ -957,11 +1217,17 @@ impl Menu {
             return;
         }
         let mut i = self.hover.map(|h| h as isize).unwrap_or(if by > 0 { -1 } else { n });
+        let (placed, _) = self.placed(false);
         for _ in 0..n {
             i = (i + by).rem_euclid(n);
-            if self.active(i as usize) {
+            let (row_i, at) = (i as usize, self.rows[i as usize].at);
+            if self.active(row_i) && !self.visible(row_i, &placed) && at.1.is_some() && self.unfolded == Some(at.0) {
+                // The open group's items haven't come in yet: stay put rather than skip past them.
+                return;
+            }
+            if self.active(row_i) && self.visible(row_i, &placed) {
                 self.hover = Some(i as usize);
-                self.scroll = scroll_to_row(self.scroll, &self.rows[i as usize], self.h, self.content_h);
+                self.scroll_to(i as usize);
                 self.start_anim();
                 return;
             }
@@ -1019,8 +1285,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let (x, y) = xy(lp);
                 let picked = with(|m| {
-                    m.pressed = None;
-                    let p = m.hit(x, y).and_then(|r| m.press(r));
+                    // Only a row pressed and let go on (rows move while a group unfolds).
+                    let down = m.pressed.take();
+                    let p = m.hit(x, y).filter(|&r| Some(r) == down).and_then(|r| m.press(r));
                     m.draw();
                     p
                 });
@@ -1058,7 +1325,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         with(|m| m.step(1));
                     }
                     VK_RETURN | VK_SPACE | VK_RIGHT | VK_LEFT => {
-                        picked_row(with(|m| m.hover.and_then(|r| m.press(r))).flatten());
+                        picked_row(with(|m| m.hover.filter(|&r| m.visible(r, &m.placed(false).0)).and_then(|r| m.press(r))).flatten());
                     }
                     _ => {}
                 }
@@ -1094,10 +1361,14 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     unsafe {
         if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
             let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
-            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|m| m.hwnd)));
-            if let Some(h) = mine {
+            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|m| (m.hwnd, m.region))));
+            if let Some((h, region)) = mine {
                 let mut r = RECT::default();
                 let _ = GetWindowRect(h, &mut r);
+                // Only the panel is the menu: the rest of its window is see-through.
+                if region.1 >= 0 {
+                    (r.top, r.bottom) = (r.top + region.1, r.top + region.2);
+                }
                 let inside = pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
                 let showing = WIN.with(|w| w.try_borrow().map(|w| w.as_ref().is_some_and(|m| m.open)).unwrap_or(true));
                 if !inside && showing {
@@ -1164,6 +1435,28 @@ mod tests {
         measured.unwrap();
         assert!(actual.bottom <= anchor.top);
         assert!(actual.top >= mi.rcWork.top);
+    }
+
+    #[test]
+    fn a_half_open_group_makes_half_its_room_and_the_rows_after_follow() {
+        // A group (row 0) with two items, then one more row.
+        let rows = [
+            Row { at: (0, None), top: PAD, h: ROW_H },
+            Row { at: (0, Some(0)), top: PAD + ROW_H, h: ROW_H },
+            Row { at: (0, Some(1)), top: PAD + ROW_H * 2.0, h: ROW_H },
+            Row { at: (1, None), top: PAD + ROW_H * 3.0, h: ROW_H },
+        ];
+        let (open, h_open) = place_rows(&rows, |_| 1.0, |_, r| r);
+        assert_eq!(h_open, PAD * 2.0 + ROW_H * 4.0);
+        assert_eq!(open[3].top, rows[3].top);
+        let (half, h_half) = place_rows(&rows, |_| 0.5, |_, r| r);
+        assert_eq!(h_half, PAD * 2.0 + ROW_H * 3.0);
+        assert_eq!(half[3].top, PAD + ROW_H * 2.0);
+        // The items slide out from under the group, cut to the room made so far.
+        assert_eq!(half[1].clip, (PAD + ROW_H, PAD + ROW_H * 2.0));
+        assert_eq!(half[2].top + ROW_H, PAD + ROW_H * 2.0);
+        let (_, h_shut) = place_rows(&rows, |_| 0.0, |_, r| r);
+        assert_eq!(h_shut, PAD * 2.0 + ROW_H * 2.0);
     }
 
     #[test]
