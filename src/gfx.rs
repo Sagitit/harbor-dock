@@ -431,7 +431,7 @@ impl Gfx {
 /// tile stays as big as in the other styles (the dock sees the bigger picture and lets it
 /// overhang the icon's spot by as much).
 fn tile_spill(px: f32, style: IconStyle) -> f32 {
-    (px * if matches!(style, IconStyle::Soft | IconStyle::Clay) { 0.12 } else if style == IconStyle::Skeuo { 0.09 } else { 0.0 }).round()
+    (px * if matches!(style, IconStyle::Soft | IconStyle::Clay) { 0.12 } else { 0.0 }).round()
 }
 
 /// Draws a tiled icon (see `Gfx::tiled_icon`) with its picture's top-left corner at `origin`,
@@ -469,7 +469,7 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                 };
                 let stop = |position: f32, c: D2D1_COLOR_F| D2D1_GRADIENT_STOP { position, color: c };
 
-                // Tile colour: the setting, else what the style calls for. Flat and 3D take it
+                // Tile colour: the setting, else what the style calls for. Flat takes it
                 // from the icon: its own edge colour (full-square icons), else a soft tint of its
                 // colour (light, or dark for very light icons).
                 let from_icon = if info.full_bleed || info.badge {
@@ -496,22 +496,11 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                     _ => from_icon,
                 });
                 let shade = |d: f32| color([bg[0] + d, bg[1] + d, bg[2] + d, bg[3]]);
-                let badge_colours = info.badge && user.is_none() && matches!(style, IconStyle::Flat | IconStyle::GlassColor | IconStyle::Clay | IconStyle::Skeuo);
+                let badge_colours = info.badge && user.is_none() && matches!(style, IconStyle::Flat | IconStyle::GlassColor | IconStyle::Clay);
                 let fill = match style {
                     // Neumorphism: a solid, matte soft grey, gently convex: a touch lighter to the
                     // top left, darker to the bottom right.
                     IconStyle::Soft => gradient(&[stop(0.0, shade(0.035)), stop(1.0, shade(-0.045))], (l, t), (l + ts, t + ts))?,
-                    // Realistic 3D: lit from above, the colour kept (lighter towards white at the
-                    // top, deeper, not greyer, at the bottom).
-                    IconStyle::Skeuo => {
-                        let (top, bottom) = if badge_colours { (info.badge_top, info.badge_bottom) } else { ([bg[0], bg[1], bg[2]], [bg[0], bg[1], bg[2]]) };
-                        let deep = |v: [f32; 3], k: f32| color([v[0] * k, v[1] * k, v[2] * k, 1.0]);
-                        gradient(
-                            &[stop(0.0, color(mix(top, [1.0; 3], 0.30))), stop(0.45, color(mix(top, bottom, 0.45))), stop(1.0, deep(bottom, 0.52))],
-                            (l, t),
-                            (l, t + ts),
-                        )?
-                    }
                     // Apple's glass icons: the colour a little lighter at the top, deeper below.
                     IconStyle::GlassColor if badge_colours => {
                         let c = |v: [f32; 3], d: f32| color([v[0] + d, v[1] + d, v[2] + d, 1.0]);
@@ -587,13 +576,8 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                     let d = |v: f32| v * 0.25;
                     blurred(&geom, [d(bg[0]), d(bg[1]), d(bg[2]), if dark { 0.75 } else { 0.45 }], ts * 0.045, 0.0, ts * 0.05)?;
                 }
-                if style == IconStyle::Skeuo {
-                    // Realistic 3D: the tile stands off the dock over a soft shadow, as macOS's
-                    // icons do (about 1/80 of the icon down, blurred as far).
-                    blurred(&geom, [0.0, 0.0, 0.0, if dark { 0.75 } else { 0.55 }], ts * 0.028, 0.0, ts * 0.04)?;
-                }
                 ctx.FillGeometry(&geom, &fill, None::<&ID2D1Brush>);
-                if matches!(style, IconStyle::Clay | IconStyle::Skeuo) {
+                if style == IconStyle::Clay {
                     // Its soft, rounded edges: light gathering inside the top edge and shade inside
                     // the bottom one (blurred shadows of everything outside the tile, kept inside it).
                     let around = factory.CreateRectangleGeometry(&D2D_RECT_F { left: l - ts, top: t - ts, right: l + ts * 2.0, bottom: t + ts * 2.0 })?;
@@ -615,28 +599,6 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                     ctx.PushLayer(&layer, None::<&ID2D1Layer>);
                     ManuallyDrop::drop(&mut layer.geometricMask);
                     let result = (|| -> Result<()> {
-                        if style == IconStyle::Skeuo {
-                            // A narrow bevel: a lit lip along the top edge, shade inside the bottom.
-                            blurred(&frame, [0.0, 0.0, 0.0, 0.60], ts * 0.03, 0.0, -ts * 0.045)?;
-                            blurred(&frame, [1.0, 1.0, 1.0, 0.75], ts * 0.015, 0.0, ts * 0.028)?;
-                            // The gloss: a wide, curved highlight over the top half, brightest at
-                            // the top and ending in a soft curve, like light on a glazed surface.
-                            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                                center: D2D_POINT_2F { x: l + ts / 2.0, y: t - ts * 0.30 },
-                                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                                radiusX: ts * 0.98,
-                                radiusY: ts * 0.78,
-                            };
-                            let white = |a: f32| color([1.0, 1.0, 1.0, a]);
-                            let stops = rt.CreateGradientStopCollection(
-                                &[stop(0.0, white(0.50)), stop(0.38, white(0.46)), stop(0.75, white(0.22)), stop(0.97, white(0.12)), stop(1.0, white(0.0))],
-                                D2D1_GAMMA_2_2,
-                                D2D1_EXTEND_MODE_CLAMP,
-                            )?;
-                            let gloss = ctx.CreateRadialGradientBrush(&props, None, &stops)?;
-                            ctx.FillEllipse(&D2D1_ELLIPSE { point: props.center, radiusX: props.radiusX, radiusY: props.radiusY }, &gloss);
-                            return Ok(());
-                        }
                         // Shade up from the bottom edge, in a deeper tone of the tile's colour.
                         let d = |v: f32| v * 0.35;
                         blurred(&frame, [d(bg[0]), d(bg[1]), d(bg[2]), 0.60], ts * 0.07, -ts * 0.015, -ts * 0.06)?;
@@ -671,7 +633,7 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                 });
                 let source: &[u8] = match (style, &glyph) {
                     (_, Some(g)) => &g.px,
-                    (IconStyle::Glass | IconStyle::GlassColor | IconStyle::Soft | IconStyle::Clay | IconStyle::Skeuo, _) => {
+                    (IconStyle::Glass | IconStyle::GlassColor | IconStyle::Soft | IconStyle::Clay, _) => {
                         restyled = restyle_pixels(pixels, w, h, info, style, [bg[0], bg[1], bg[2]], dark);
                         &restyled
                     }
@@ -696,19 +658,16 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                     ctx.FillGeometry(g, &brush, None::<&ID2D1Brush>);
                     Ok(())
                 };
-                // The visible icon, `content` wide at most, centred; `below` more pixels of the
-                // picture under it are drawn too (where 3D's glyph has its body and shadow).
-                let centred = |content: f32, below: f32| {
+                let centred = |content: f32| {
                     let s = (content / bw).min(content / bh);
                     let (dw, dh) = (bw * s, bh * s);
                     let (x, y) = (l + (ts - dw) / 2.0, t + (ts - dh) / 2.0);
-                    let below = below.min(h as f32 - by1).max(0.0);
                     ctx.DrawBitmap(
                         &bmp,
-                        Some(&D2D_RECT_F { left: x, top: y, right: x + dw, bottom: y + dh + below * s }),
+                        Some(&D2D_RECT_F { left: x, top: y, right: x + dw, bottom: y + dh }),
                         1.0,
                         D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                        Some(&D2D_RECT_F { left: bx0, top: by0, right: bx1, bottom: by1 + below }),
+                        Some(&D2D_RECT_F { left: bx0, top: by0, right: bx1, bottom: by1 }),
                         None,
                     );
                 };
@@ -755,15 +714,12 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                     }
                     _ => {}
                 }
-                let size = bw.max(bh).max(8.0);
                 match (style, square, &glyph) {
                     (_, _, Some(g)) => glyph_only(g),
                     // Only the glyph of a full-square icon is kept: the tile is its background now.
-                    (IconStyle::Mono | IconStyle::Material | IconStyle::Glass | IconStyle::Soft, true, _) => centred(ts * 0.9, 0.0),
+                    (IconStyle::Mono | IconStyle::Material | IconStyle::Glass | IconStyle::Soft, true, _) => centred(ts * 0.9),
                     (_, true, _) => fill_with_icon(&geom, l, t, ts)?,
-                    // 3D's glyph a little smaller, for its body and shadow under it.
-                    (IconStyle::Skeuo, false, _) => centred(ts * shape.content() * 0.90, size * 0.22),
-                    (_, false, _) => centred(ts * shape.content(), 0.0),
+                    (_, false, _) => centred(ts * shape.content()),
                 }
                 // The tile's edges.
                 let lit_edges = |hi: f32, lo: f32, width: f32| -> Result<()> {
@@ -825,11 +781,6 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                         ctx.DrawGeometry(&outline(l + d, t + d, ts - d * 2.0)?, &rim, line, None::<&ID2D1StrokeStyle>);
                         let edge = if luminance([bg[0], bg[1], bg[2]]) > 0.5 { color([0.0, 0.0, 0.0, 0.12]) } else { color([0.0, 0.0, 0.0, 0.35]) };
                         ctx.DrawGeometry(&geom, &solid(edge)?, line * 0.75, None::<&ID2D1StrokeStyle>);
-                    }
-                    // A bevelled edge.
-                    IconStyle::Skeuo => {
-                        // The bevel is drawn inside it (above): just a crisp dark outline.
-                        ctx.DrawGeometry(&geom, &solid(color([0.0, 0.0, 0.0, 0.30]))?, line * 0.9, None::<&ID2D1StrokeStyle>);
                     }
                     _ => {
                         // A faint rim so tiles stay distinct from a similar-coloured dock.
@@ -2067,8 +2018,6 @@ pub enum IconStyle {
     Clay,
     /// Every icon as a single-colour glyph on a plain tile.
     Mono,
-    /// Skeuomorphic: glossy, lit and shaded like a real object.
-    Skeuo,
     /// Material You: a tile in a pastel tone of the app's colour.
     Material,
     /// Each app's own shape, no tile (the same as the "Original icons" shape).
@@ -2077,14 +2026,13 @@ pub enum IconStyle {
 
 impl IconStyle {
     /// Every style: (style, its setting, the name shown).
-    pub const ALL: [(IconStyle, &'static str, &'static str); 9] = [
+    pub const ALL: [(IconStyle, &'static str, &'static str); 8] = [
         (IconStyle::Flat, "flat", "Flat (macOS)"),
         (IconStyle::Glass, "glass", "Liquid glass (clear)"),
         (IconStyle::GlassColor, "glass-color", "Liquid glass (colour)"),
         (IconStyle::Soft, "soft", "Soft 3D (neumorphism)"),
         (IconStyle::Clay, "clay", "Soft 3D (clay)"),
         (IconStyle::Mono, "mono", "Monochrome glyphs"),
-        (IconStyle::Skeuo, "3d", "Realistic 3D"),
         (IconStyle::Material, "material", "Material You"),
         (IconStyle::Freeform, "freeform", "Freeform (each app's own shape)"),
     ];
@@ -2096,7 +2044,6 @@ impl IconStyle {
             "soft" | "neumorphism" | "neumorphic" | "soft 3d" => IconStyle::Soft,
             "clay" | "claymorphism" | "soft 3d clay" | "puffy" | "inflated" => IconStyle::Clay,
             "mono" | "monochrome" | "glyph" | "glyphs" => IconStyle::Mono,
-            "3d" | "skeuo" | "skeuomorphic" | "realistic" => IconStyle::Skeuo,
             "material" | "material you" | "android" => IconStyle::Material,
             "freeform" | "free" | "custom" | "silhouette" => IconStyle::Freeform,
             _ => IconStyle::Flat,
@@ -2108,8 +2055,7 @@ impl IconStyle {
 /// part of a full-square icon that stands out from its background) becomes a height map lit
 /// from the top left:
 /// - the two liquid glass styles: see `glass_pixels`;
-/// - soft 3D: see `soft_pixels`;
-/// - 3D: the whole icon, its glyph raised, shaded and glossy, casting a shadow.
+/// - soft 3D: see `soft_pixels` and `clay_pixels`.
 /// Premultiplied BGRA, the same size as the icon.
 fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, surface: [f32; 3], dark: bool) -> Vec<u8> {
     let (w, h) = (w as usize, h as usize);
@@ -2147,90 +2093,7 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
     if style == IconStyle::Clay {
         return clay_pixels(&col, &alpha, &mask, w, h, size, cut, surface);
     }
-    if matches!(style, IconStyle::Glass | IconStyle::GlassColor) {
-        return glass_pixels(&col, &alpha, &mask, w, h, size, by0, by1 - by0, cut, style == IconStyle::GlassColor, dark);
-    }
-    skeuo_pixels(&col, &alpha, &mask, w, h, size, by0, by1 - by0, cut, surface, dark)
-}
-
-/// Realistic 3D: the glyph as a solid object standing on its tile, lit from above (a little
-/// from the left):
-/// - its face: a rounded bevel along its outline, lighter where it turns to the light and
-///   darker where it turns away, a crisp shine on the edges facing the light, and a sheen that
-///   fades down the face;
-/// - its body: the face's shape repeated a few pixels lower in a deeper tone of its colour, so
-///   it has thickness (a full-square icon's glyph picks up some of the tile's colour, `back`,
-///   there, as light bounces off the tile);
-/// - its shadow: soft, dropped below it onto the tile.
-/// A full-square icon keeps only its glyph: the tile stands in for its background.
-/// `top` and `tall`: where the visible icon starts and how tall it is. Premultiplied BGRA.
-#[allow(clippy::too_many_arguments)]
-fn skeuo_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize, size: f32, top: f32, tall: f32, cut: bool, back: [f32; 3], dark: bool) -> Vec<u8> {
-    let n = w * h;
-    let px = |f: f32| (size * f).round().max(1.0) as usize;
-    let (depth, rb, rsh) = (px(0.055), px(0.026), px(0.05));
-    let drop = depth + px(0.025);
-    let bevel = blur(&blur(mask, w, h, rb), w, h, rb);
-    let shadow = blur(&blur(mask, w, h, rsh), w, h, rsh);
-    // Undo the blur's spreading, so the steepest slope is about 1.
-    let kb = (2 * rb + 1) as f32 / 2.0 * 1.6;
-    let norm = |x: f32, y: f32, z: f32| {
-        let len = (x * x + y * y + z * z).sqrt();
-        [x / len, y / len, z / len]
-    };
-    let light = norm(-0.35, -1.0, 1.0);
-    let half = norm(light[0], light[1], light[2] + 1.0);
-    let flat_shine = half[2].powi(40);
-    let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-    let scale = |c: [f32; 3], k: f32| [c[0] * k, c[1] * k, c[2] * k];
-    let face_of = |i: usize| if cut { mask[i] } else { alpha[i] };
-    let shadow_strength = if dark { 0.72 } else { 0.55 };
-    let mut out = vec![0u8; n * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            let g = face_of(i);
-            // The body below the face: the nearest face pixel straight above, within `depth`.
-            let (mut body, mut body_c) = (0.0f32, [0.0f32; 3]);
-            for k in 1..=depth.min(y) {
-                let j = (y - k) * w + x;
-                let b = face_of(j);
-                if b > body {
-                    body = b;
-                    let deep = scale(col[j], 0.55 - 0.28 * k as f32 / depth as f32);
-                    body_c = if cut { mix3(deep, scale(back, 0.55), 0.3) } else { deep };
-                }
-            }
-            let s = if y >= drop { shadow[(y - drop) * w + x] } else { 0.0 } * shadow_strength;
-            if g <= 0.0 && body <= 0.0 && s <= 0.0 {
-                continue;
-            }
-            let gx = (bevel[y * w + (x + 1).min(w - 1)] - bevel[y * w + x.saturating_sub(1)]) * kb;
-            let gy = (bevel[(y + 1).min(h - 1) * w + x] - bevel[y.saturating_sub(1) * w + x]) * kb;
-            let nrm = norm(-gx, -gy, 1.0);
-            let lit = nrm[0] * light[0] + nrm[1] * light[1] + nrm[2] * light[2] - light[2];
-            let shine = ((nrm[0] * half[0] + nrm[1] * half[1] + nrm[2] * half[2]).max(0.0).powi(40) - flat_shine).max(0.0);
-            let f = ((y as f32 - top) / tall.max(1.0)).clamp(0.0, 1.0);
-            let mut c = scale(col[i], (1.0 + lit * 1.1).max(0.0));
-            c = mix3(c, [1.0; 3], 0.16 * (1.0 - f) * (1.0 - f));
-            c = mix3(c, [1.0; 3], (shine * 2.0 + lit.max(0.0) * 0.45).min(0.85));
-            // Face over body over shadow.
-            let ba = body * (1.0 - g);
-            let sa = s * (1.0 - g) * (1.0 - body);
-            let a = g + ba + sa;
-            if a <= 0.0 {
-                continue;
-            }
-            let c = [(c[0] * g + body_c[0] * ba) / a, (c[1] * g + body_c[1] * ba) / a, (c[2] * g + body_c[2] * ba) / a];
-            let a = a.clamp(0.0, 1.0);
-            let o = &mut out[i * 4..i * 4 + 4];
-            o[0] = (c[2].clamp(0.0, 1.0) * a * 255.0).round() as u8;
-            o[1] = (c[1].clamp(0.0, 1.0) * a * 255.0).round() as u8;
-            o[2] = (c[0].clamp(0.0, 1.0) * a * 255.0).round() as u8;
-            o[3] = (a * 255.0).round() as u8;
-        }
-    }
-    out
+    glass_pixels(&col, &alpha, &mask, w, h, size, by0, by1 - by0, cut, style == IconStyle::GlassColor, dark)
 }
 
 /// Apple's Liquid Glass, rebuilt from the glyph (`mask`, from `restyle_pixels`), lit from the
@@ -2751,22 +2614,9 @@ mod mono_tests {
     }
 
     #[test]
-    fn three_d_glyph_has_body_shine_and_shadow() {
-        assert_eq!(IconStyle::from_setting("3d"), IconStyle::Skeuo);
-        let px = plus([200, 40, 40]);
-        let info = analyze(&px, 64, 64).unwrap();
-        let out = restyle_pixels(&px, 64, 64, &info, IconStyle::Skeuo, [0.2, 0.2, 0.25], true);
-        // Keeps its colour on its face.
-        let (c, a) = at(&out, 32, 32);
-        assert!(c[0] > 2.0 * c[1] && a > 0.95, "face {c:?} {a}");
-        // Lit along its top edge.
-        assert!(luminance(at(&out, 32, 13).0) > luminance(c) + 0.05);
-        // Its body shows just under its bottom edge: solid, and a deeper red.
-        let (b, ba) = at(&out, 32, 52);
-        assert!(ba > 0.6 && b[0] > 2.0 * b[1] && b[0] < c[0], "body {b:?} {ba}");
-        // And its soft shadow further down.
-        let (s, sa) = at(&out, 32, 54);
-        assert!(sa > 0.1 && luminance(s) < 0.2, "shadow {s:?} {sa}");
+    fn old_3d_setting_falls_back_to_flat() {
+        assert_eq!(IconStyle::from_setting("3d"), IconStyle::Flat);
+        assert!(IconStyle::ALL.iter().all(|(_, key, _)| *key != "3d"));
     }
 }
 

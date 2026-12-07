@@ -53,7 +53,7 @@ pub struct Config {
     /// Give every app icon the same outline: "squircle", "rounded", "square", "circle",
     /// "hexagon", "teardrop", "leaf" or "original".
     pub icon_shape: String,
-    /// How icon tiles are drawn: "flat", "glass", "glass-color", "soft", "clay", "mono", "3d",
+    /// How icon tiles are drawn: "flat", "glass", "glass-color", "soft", "clay", "mono",
     /// "material" or "freeform".
     pub icon_style: String,
     /// Whose colour the "mono" and "material" icons take: "auto" (plain for mono, the Windows
@@ -524,8 +524,6 @@ SETTINGS
                        "clay"      soft 3D: cushion tiles in each app's colour, puffy logos
                        "mono"      every icon as a glyph on a dark or white tile, its detail kept
                                    as lighter and fainter ink (like iPhone dark and tinted icons)
-                       "3d"        glossy, realistic 3D: lit tiles with a bevel, gloss and shadow,
-                                   logos raised off them with depth
                        "material"  Material You: flat two-tone glyphs on tiles in tones of the
                                    Windows accent colour (like Android's themed icons)
                        "freeform"  each app's own shape, no tile
