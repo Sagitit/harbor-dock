@@ -173,15 +173,16 @@ fn hide(menu: HWND) {
         let ex = GetWindowLongPtrW(menu, GWL_EXSTYLE);
         SetWindowLongPtrW(menu, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
         let _ = SetLayeredWindowAttributes(menu, COLORREF(0), 0, LWA_ALPHA);
-        let _ = SetWindowPos(menu, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(menu, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
 }
 
-/// Brings a hidden menu window back where it was.
+/// Brings a hidden menu window back where it was. Like hiding it, done without waiting on its
+/// app (a hung app must not hold the dock up).
 fn unhide(menu: HWND, rect: RECT) {
     unsafe {
         let _ = SetLayeredWindowAttributes(menu, COLORREF(0), 255, LWA_ALPHA);
-        let _ = SetWindowPos(menu, None, rect.left, rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(menu, None, rect.left, rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
 }
 

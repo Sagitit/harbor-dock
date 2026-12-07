@@ -152,6 +152,9 @@ pub struct Liquid {
     /// the glass: see `set_paused`).
     item: GraphicsCaptureItem,
     session: Option<GraphicsCaptureSession>,
+    /// Capture has just started again: the copy still shows the screen from before the pause
+    /// until the first new frame is drawn.
+    stale: bool,
     token: windows::Foundation::EventRegistrationToken,
     surface: CompositionDrawingSurface,
     /// The copy, laid out like the dock window (not shown itself: the glass pieces take their
@@ -239,7 +242,7 @@ impl Liquid {
                 vivid: 1.45,
             }));
             FEEDS.with(|f| f.borrow_mut().push(feed.clone()));
-            Ok(Liquid { hwnd, feed, pool, item, session: Some(session), token, surface, visual, size, _device: device })
+            Ok(Liquid { hwnd, feed, pool, item, session: Some(session), stale: false, token, surface, visual, size, _device: device })
         }
     }
 
@@ -253,7 +256,13 @@ impl Liquid {
             }
         } else if self.session.is_none() {
             self.session = start_session(&self.pool, &self.item).ok();
+            self.stale = self.session.is_some();
         }
+    }
+
+    /// Still showing the screen from before a pause (no new frame drawn since it ended).
+    pub fn stale(&self) -> bool {
+        self.stale
     }
 
     /// The blur and colour boost from the settings.
@@ -269,6 +278,7 @@ impl Liquid {
         let fresh = self.feed.try_borrow().map(|f| f.fresh).unwrap_or(false);
         if fresh && !skip {
             self.redraw();
+            self.stale = false;
         }
     }
 

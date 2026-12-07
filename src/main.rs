@@ -132,10 +132,6 @@ pub fn request_window_snapshot(hwnd: HWND) {
 
 /// The dock is about to minimize `hwnd`: its picture as it is right now, for the effect and the
 /// previews (waiting a moment for it; a window that doesn't answer keeps its older picture).
-pub fn snapshot_on_press(hwnd: HWND) {
-    snapshot::capture_on_press(hwnd, controller(), WM_APP_SNAP_READY);
-}
-
 pub fn snapshot_before_minimize(hwnd: HWND) {
     snapshot::capture_before_minimize(hwnd, controller(), WM_APP_SNAP_READY, std::time::Duration::from_millis(250));
 }
@@ -203,6 +199,8 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 TIMER_PREVIEW => with_dock(hwnd, |d| d.on_preview_timer()),
                 TIMER_PREVIEW_HIDE => with_dock(hwnd, |d| d.on_preview_hide_timer()),
                 TIMER_STATUS => with_dock(hwnd, |d| d.on_status_timer()),
+                TIMER_REVEAL => with_dock(hwnd, |d| d.finish_reveal()),
+                TIMER_STOW => with_dock(hwnd, |d| d.on_stow_timer()),
                 _ => false,
             }
         }

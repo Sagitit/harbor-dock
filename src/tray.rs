@@ -760,6 +760,12 @@ unsafe fn on_icon_message(b: &[u8]) -> (bool, bool) {
                     }
                 };
                 let t = &mut icons[i];
+                // Taken back by a new copy of its app (the old one has gone): it starts afresh,
+                // with no callback or message layout carried over from the old copy.
+                if t.owner != owner && !unsafe { IsWindow(t.owner) }.as_bool() {
+                    t.callback = 0;
+                    t.version = 0;
+                }
                 t.owner = owner;
                 t.uid = uid;
                 if !owner_exe.is_empty() {

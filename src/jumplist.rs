@@ -83,7 +83,14 @@ fn sync() {
         fresh.push((path, Cached { stamp, hay, lines }));
     }
     let Ok(mut c) = CACHE.lock() else { return };
-    c.extend(fresh);
+    // Another reader may have published meanwhile: keep a result only if the file is still the
+    // one it read (a slow, older read never replaces a newer one).
+    for (path, entry) in fresh {
+        let now = std::fs::metadata(&path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
+        if now == Some(entry.stamp) && c.get(&path).is_none_or(|e| e.stamp != entry.stamp) {
+            c.insert(path, entry);
+        }
+    }
     let seen: std::collections::HashSet<_> = listed.into_iter().map(|(p, _)| p).collect();
     c.retain(|p, _| seen.contains(p));
 }

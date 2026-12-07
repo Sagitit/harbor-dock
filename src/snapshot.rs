@@ -205,6 +205,9 @@ pub fn keep_only(alive: &[HWND]) {
     }
 }
 
+/// Held while a picture file is swapped in, and while the tidy-up checks and deletes one.
+static DISK_SWAP: Mutex<()> = Mutex::new(());
+
 /// The most the recovery images may take on disk, and how long one is kept.
 const DISK_BUDGET: u64 = 64 * 1024 * 1024;
 const DISK_MAX_AGE: Duration = Duration::from_secs(3 * 24 * 3600);
@@ -220,7 +223,7 @@ fn prune_disk(folder: &Path) {
         return;
     }
     let Ok(dir) = std::fs::read_dir(folder) else { return };
-    let mut kept: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut kept: Vec<(std::time::SystemTime, u64, std::path::PathBuf, isize)> = Vec::new();
     for f in dir.flatten() {
         let name = f.file_name().to_string_lossy().to_string();
         let Ok(meta) = f.metadata() else { continue };
@@ -252,14 +255,20 @@ fn prune_disk(folder: &Path) {
             let _ = std::fs::remove_file(f.path());
             continue;
         }
-        kept.push((modified, meta.len(), f.path()));
+        kept.push((modified, meta.len(), f.path(), key));
     }
-    // Over the budget: the oldest go first.
+    // Over the budget: the oldest go first. Each is checked again just before it goes, with
+    // the writer held off: its window may have been minimized since (a new picture swapped in).
     let mut total: u64 = kept.iter().map(|k| k.1).sum();
     kept.sort_unstable();
-    for (_, len, path) in kept {
+    for (modified, len, path, key) in kept {
         if total <= DISK_BUDGET {
             break;
+        }
+        let _swap = DISK_SWAP.lock();
+        let unchanged = std::fs::symlink_metadata(&path).is_ok_and(|m| m.modified().ok() == Some(modified) && m.len() == len);
+        if !unchanged || unsafe { IsIconic(HWND(key as *mut _)) }.as_bool() {
+            continue;
         }
         if std::fs::remove_file(path).is_ok() {
             total -= len;
@@ -381,7 +390,11 @@ fn store_checkpoint(dir: &Path, key: isize, pid: u32, snap: &Snap, full: bool) -
         file.write_all(&frame.pixels)
     })();
     drop(file);
-    let result = written.and_then(|()| std::fs::rename(&tmp, dest));
+    // Swapped in while the tidy-up isn't deciding what to delete (see `prune_disk`).
+    let result = written.and_then(|()| {
+        let _swap = DISK_SWAP.lock();
+        std::fs::rename(&tmp, dest)
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
     }
@@ -583,10 +596,8 @@ fn keep_ready(hwnd: HWND, pid: u32, snap: Option<Snap>, seed: bool) -> bool {
 /// No preview seed is queued: the minimize right after saves this picture at full size.
 pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duration) -> bool {
     let now = Instant::now();
-    // Asked for already when the mouse went down on its icon (see `capture_on_press`)? A quick
-    // click's press is as good as its release; after a longer hold the window may have changed
-    // meanwhile, so the picture must come from now.
-    let asked = PRESSED.take().filter(|(h, t)| *h == hwnd.0 as isize && now.duration_since(*t) < Duration::from_millis(250)).map_or(now, |(_, t)| t);
+    // Only a picture taken from now on counts: the window may have changed since the last one.
+    let asked = now;
     // That picture is already in.
     if cached(hwnd, owner_pid(hwnd)).is_some_and(|s| s.taken >= asked) {
         return true;
@@ -621,18 +632,6 @@ pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duratio
         }
         std::thread::sleep(Duration::from_millis(4));
     }
-}
-
-thread_local! {
-    /// The window whose icon the mouse went down on, and when (see `capture_on_press`).
-    static PRESSED: std::cell::Cell<Option<(isize, Instant)>> = const { std::cell::Cell::new(None) };
-}
-
-/// The mouse went down on the icon of `hwnd`, the window in front: a release will minimize it,
-/// so start its picture now. Main thread.
-pub fn capture_on_press(hwnd: HWND, notify: HWND, msg: u32) {
-    PRESSED.set(Some((hwnd.0 as isize, Instant::now())));
-    capture_soon(hwnd, notify, msg, Purpose::Preview);
 }
 
 fn keep(hwnd: HWND, pid: u32, snap: Arc<Snap>) {

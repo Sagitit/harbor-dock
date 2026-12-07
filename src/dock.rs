@@ -36,6 +36,12 @@ pub const TIMER_STATUS: usize = 11;
 pub const TIMER_OLED: usize = 12;
 /// The docks were busy (a menu open) when asked to match the displays: try again shortly.
 pub const TIMER_SYNC: usize = 13;
+/// Dock timer: the dock's return has waited long enough for the glass's first new picture.
+pub const TIMER_REVEAL: usize = 14;
+/// Dock timer: the slide away has finished (the glass can stop copying the screen).
+pub const TIMER_STOW: usize = 15;
+/// The longest a return waits for the glass's first new picture.
+const REVEAL_WAIT_MS: u32 = 80;
 
 /// Sent to the controller window: re-check which displays should have a dock.
 pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
@@ -199,6 +205,10 @@ pub struct Dock {
     tucked: bool,
     /// Tucked and the slide away has finished: nobody sees the glass any more.
     stowed: bool,
+    /// A return (sliding back up, or showing again after full screen) waiting for the glass's
+    /// first new picture: see `finish_reveal`.
+    reveal_slide: bool,
+    reveal_show: bool,
     /// OLED care: how far along its slow drift the dock is (one step every couple of minutes),
     /// when it last moved, and whether it's dimmed because you're away.
     oled_step: usize,
@@ -272,6 +282,8 @@ impl Dock {
             drag: None,
             tucked: false,
             stowed: false,
+            reveal_slide: false,
+            reveal_show: false,
             oled_step: 0,
             oled_moved: std::time::Instant::now(),
             oled_dim: false,
@@ -787,10 +799,23 @@ impl Dock {
         let hide = self.cfg.hide_in_fullscreen && apps::foreground_is_fullscreen(self.monitor);
         if hide != self.hidden {
             self.hidden = hide;
-            // Liquid glass starts copying the screen again before the dock shows.
+            // Liquid glass starts copying the screen again before the dock shows, and the dock
+            // waits for its first new picture (see `finish_reveal`).
             self.sync_liquid();
-            unsafe {
-                let _ = ShowWindow(self.hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            if hide {
+                self.reveal_show = false;
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            } else if self.liquid.as_ref().is_some_and(|l| l.stale()) {
+                self.reveal_show = true;
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_REVEAL, REVEAL_WAIT_MS, None);
+                }
+            } else {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
             }
         }
     }
@@ -1153,19 +1178,30 @@ impl Dock {
         }
         let m = self.metrics();
         self.tucked = true;
-        // The glass keeps following the screen while it slides away; it stops once out of
-        // sight (see `on_region_timer`).
+        self.reveal_slide = false;
         let rest = self.rest_offset();
         let _ = self.gfx.root.SetOffset(v3(rest.X, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
-        // Shrink the input area to the edge strip once the slide has finished.
         unsafe {
+            // Shrink the input area to the edge strip once the slide has finished.
             SetTimer(self.hwnd, TIMER_REGION, (self.cfg.animation_ms as f32 * 1.6).clamp(140.0, 700.0) as u32 + 80, None);
+            // The glass keeps following the screen while it slides away, however slow the
+            // animation is set; it stops once out of sight (see `on_stow_timer`).
+            SetTimer(self.hwnd, TIMER_STOW, (self.cfg.animation_ms as f32 * 1.6) as u32 + 120, None);
+        }
+    }
+
+    /// The slide away has finished: the glass stops copying the screen.
+    pub fn on_stow_timer(&mut self) {
+        if self.tucked && !self.stowed {
+            self.stowed = true;
+            self.sync_liquid();
         }
     }
 
     fn untuck(&mut self) {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
+            let _ = KillTimer(self.hwnd, TIMER_STOW);
         }
         if !self.tucked {
             return;
@@ -1173,8 +1209,32 @@ impl Dock {
         self.tucked = false;
         self.stowed = false;
         self.sync_liquid();
-        let _ = self.gfx.root.SetOffset(self.rest_offset());
         self.set_rest_region();
+        // Back from a pause, the glass still shows the screen as it was: rise once it has a
+        // current picture (a frame or two; at most a moment).
+        if self.liquid.as_ref().is_some_and(|l| l.stale()) {
+            self.reveal_slide = true;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_REVEAL, REVEAL_WAIT_MS, None);
+            }
+        } else {
+            let _ = self.gfx.root.SetOffset(self.rest_offset());
+        }
+    }
+
+    /// Finishes a return held back for the glass's first new picture (or its wait ran out).
+    pub fn finish_reveal(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_REVEAL);
+        }
+        if std::mem::take(&mut self.reveal_slide) && !self.tucked {
+            let _ = self.gfx.root.SetOffset(self.rest_offset());
+        }
+        if std::mem::take(&mut self.reveal_show) && !self.hidden {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- OLED care
@@ -1420,10 +1480,6 @@ impl Dock {
         if !self.hovering {
             self.set_rest_region();
         }
-        if self.tucked && !self.stowed {
-            self.stowed = true;
-            self.sync_liquid();
-        }
     }
 
     /// Where on screen the icon of the app that owns `hwnd` sits, so minimizing that window
@@ -1636,12 +1692,6 @@ impl Dock {
             self.drag = Some(Drag { item: i, start: (x, y), pos: (x, y), active: false, target: None, remove: false });
             unsafe {
                 SetCapture(self.hwnd);
-            }
-            // A click on the app in front minimizes it on release: start taking its picture now,
-            // so the release seldom has to wait for it.
-            let fg = unsafe { GetForegroundWindow() };
-            if self.items[i].windows == [fg] && !unsafe { IsIconic(fg) }.as_bool() {
-                crate::snapshot_on_press(fg);
             }
         } else {
             self.status_press(x, y);
@@ -2830,6 +2880,9 @@ impl Dock {
             l.on_frame(away);
         }
         self.sync_liquid();
+        if (self.reveal_slide || self.reveal_show) && !self.liquid.as_ref().is_some_and(|l| l.stale()) {
+            self.finish_reveal();
+        }
     }
 
     /// Liquid glass copies the screen only while someone can see it: not while the dock is
