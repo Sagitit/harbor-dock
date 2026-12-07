@@ -1936,6 +1936,11 @@ impl Dock {
     /// new entries (the menu then stays open), or None to close the menu and return it.
     fn run_menu(&mut self, entries: Vec<crate::menu::Entry>, centre_x: Option<i32>, toggle: Option<fn(&mut Dock, usize) -> Option<Vec<crate::menu::Entry>>>) -> Option<usize> {
         use crate::menu::{Event, Place, Reply};
+        // The menu holds the dock until it closes: a return still waiting for the glass's
+        // first new picture happens now, not after the menu.
+        if self.reveal_slide || self.reveal_show {
+            self.finish_reveal();
+        }
         let m = self.metrics();
         let mut wr = RECT::default();
         let mut pt = POINT::default();

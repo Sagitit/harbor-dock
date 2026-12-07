@@ -256,7 +256,9 @@ impl Liquid {
             }
         } else if self.session.is_none() {
             self.session = start_session(&self.pool, &self.item).ok();
-            self.stale = self.session.is_some();
+            // Until a new frame is drawn (if capture couldn't start again, none comes, and a
+            // return waits out its short limit).
+            self.stale = true;
         }
     }
 
@@ -276,19 +278,20 @@ impl Liquid {
     /// The screen behind the dock changed: redraw the copy from the newest frame.
     pub fn on_frame(&mut self, skip: bool) {
         let fresh = self.feed.try_borrow().map(|f| f.fresh).unwrap_or(false);
-        if fresh && !skip {
-            self.redraw();
+        // Only a picture really drawn ends the wait for a current one.
+        if fresh && !skip && self.redraw() {
             self.stale = false;
         }
     }
 
-    /// Draws the copy again from the newest frame (after a settings change).
-    pub fn redraw(&mut self) {
+    /// Draws the copy again from the newest frame (after a settings change). True if it drew.
+    pub fn redraw(&mut self) -> bool {
         let feed = self.feed.clone();
-        let Ok(mut f) = feed.try_borrow_mut() else { return };
+        let Ok(mut f) = feed.try_borrow_mut() else { return false };
         f.fresh = false;
-        if let Some(frame) = f.last.as_ref() {
-            let _ = self.draw(&f, frame);
+        match f.last.as_ref() {
+            Some(frame) => self.draw(&f, frame).is_ok(),
+            None => false,
         }
     }
 

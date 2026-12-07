@@ -252,7 +252,7 @@ fn prune_disk(folder: &Path) {
             continue;
         }
         if modified.elapsed().is_ok_and(|age| age > DISK_MAX_AGE) {
-            let _ = std::fs::remove_file(f.path());
+            remove_if_unchanged(&f.path(), modified, meta.len(), key);
             continue;
         }
         kept.push((modified, meta.len(), f.path(), key));
@@ -265,15 +265,21 @@ fn prune_disk(folder: &Path) {
         if total <= DISK_BUDGET {
             break;
         }
-        let _swap = DISK_SWAP.lock();
-        let unchanged = std::fs::symlink_metadata(&path).is_ok_and(|m| m.modified().ok() == Some(modified) && m.len() == len);
-        if !unchanged || unsafe { IsIconic(HWND(key as *mut _)) }.as_bool() {
-            continue;
-        }
-        if std::fs::remove_file(path).is_ok() {
+        if remove_if_unchanged(&path, modified, len, key) {
             total -= len;
         }
     }
+}
+
+/// Deletes a recovery image the tidy-up chose, unless it has changed since (a new picture
+/// swapped in) or its window has been minimized meanwhile: checked with the writer held off.
+fn remove_if_unchanged(path: &Path, modified: std::time::SystemTime, len: u64, key: isize) -> bool {
+    let _swap = DISK_SWAP.lock();
+    let unchanged = std::fs::symlink_metadata(path).is_ok_and(|m| m.modified().ok() == Some(modified) && m.len() == len);
+    if !unchanged || unsafe { IsIconic(HWND(key as *mut _)) }.as_bool() {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
 }
 
 fn folder() -> std::path::PathBuf {

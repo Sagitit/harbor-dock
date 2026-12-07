@@ -82,11 +82,12 @@ fn sync() {
         let lines = Some(parse(&bytes));
         fresh.push((path, Cached { stamp, hay, lines }));
     }
-    let Ok(mut c) = CACHE.lock() else { return };
     // Another reader may have published meanwhile: keep a result only if the file is still the
-    // one it read (a slow, older read never replaces a newer one).
-    for (path, entry) in fresh {
-        let now = std::fs::metadata(&path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
+    // one it read (a slow, older read never replaces a newer one). The files are looked at
+    // before taking the cache, so a right-click never waits on the disk.
+    let current: Vec<_> = fresh.iter().map(|(path, _)| std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))).collect();
+    let Ok(mut c) = CACHE.lock() else { return };
+    for ((path, entry), now) in fresh.into_iter().zip(current) {
         if now == Some(entry.stamp) && c.get(&path).is_none_or(|e| e.stamp != entry.stamp) {
             c.insert(path, entry);
         }

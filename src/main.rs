@@ -199,8 +199,16 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 TIMER_PREVIEW => with_dock(hwnd, |d| d.on_preview_timer()),
                 TIMER_PREVIEW_HIDE => with_dock(hwnd, |d| d.on_preview_hide_timer()),
                 TIMER_STATUS => with_dock(hwnd, |d| d.on_status_timer()),
-                TIMER_REVEAL => with_dock(hwnd, |d| d.finish_reveal()),
-                TIMER_STOW => with_dock(hwnd, |d| d.on_stow_timer()),
+                // While the dock is busy (its menu open), these must not be lost: try again shortly.
+                TIMER_REVEAL | TIMER_STOW => {
+                    let done = with_dock(hwnd, |d| if id == TIMER_REVEAL { d.finish_reveal() } else { d.on_stow_timer() });
+                    if !done && DOCKS.with(|d| d.try_borrow_mut().is_err()) {
+                        unsafe {
+                            SetTimer(hwnd, id, 16, None);
+                        }
+                    }
+                    true
+                }
                 _ => false,
             }
         }
