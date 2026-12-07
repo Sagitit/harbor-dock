@@ -234,11 +234,14 @@ static WRITER: LazyLock<Option<mpsc::SyncSender<SaveJob>>> = LazyLock::new(|| {
     Some(send)
 });
 
+/// `full`: the sharp image saved on minimize. Those are rare (one per minimize, and only one
+/// cached picture is ever above thumbnail size), so they always get a place in the queue, even
+/// with preview seeds still pending; seeds are dropped when it's busy.
 fn save(hwnd: HWND, pid: u32, snap: Arc<Snap>, full: bool) {
     if let Some(writer) = &*WRITER {
         let bytes = snap.pixels.len();
         let queued_before = WRITER_PIXELS.fetch_add(bytes, Ordering::AcqRel);
-        if queued_before.saturating_add(bytes) <= WRITER_PIXEL_BUDGET {
+        if full || queued_before.saturating_add(bytes) <= WRITER_PIXEL_BUDGET {
             let _ = writer.try_send(SaveJob { key: hwnd.0 as isize, pid, snap, full });
         } else {
             WRITER_PIXELS.fetch_sub(bytes, Ordering::AcqRel);
@@ -272,7 +275,9 @@ fn store_checkpoint(dir: &Path, key: isize, pid: u32, snap: &Snap, full: bool) -
     let frame = smaller.as_ref().unwrap_or(snap);
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{key:x}.{}.tmp", std::process::id()));
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    // This run's writer is the only one using this name: one left by a crashed run that had the
+    // same process id is simply overwritten.
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
     let written = (|| {
         file.write_all(&CACHE_VERSION)?;
         for v in [pid, frame.w, frame.h] {
@@ -393,8 +398,11 @@ struct CaptureQueue {
 static CAPTURES: LazyLock<Mutex<CaptureQueue>> = LazyLock::new(|| Mutex::new(CaptureQueue::default()));
 const CAPTURE_LIMIT: usize = 2;
 /// A capture still running after this is stuck on a window that stopped responding. It keeps
-/// its window from getting a second worker, but no longer takes up one of the shared slots.
+/// its window from getting a second worker, but no longer takes up one of the shared slots...
 const CAPTURE_STALL: Duration = Duration::from_secs(2);
+/// ...up to this many workers in all, stuck ones included: each holds a thread and the window's
+/// bitmap until its window answers.
+const CAPTURE_THREADS: usize = 4;
 
 impl CaptureQueue {
     fn begin(&mut self, window: isize, purpose: Purpose) -> bool {
@@ -405,7 +413,7 @@ impl CaptureQueue {
             return false;
         }
         let running = self.in_flight.values().filter(|(_, since)| since.elapsed() < CAPTURE_STALL).count();
-        if running >= CAPTURE_LIMIT {
+        if running >= CAPTURE_LIMIT || self.in_flight.len() >= CAPTURE_THREADS {
             return false;
         }
         self.in_flight.insert(window, (purpose, Instant::now()));
@@ -454,24 +462,30 @@ pub fn take_ready() -> Option<(HWND, Purpose, bool)> {
         (h, pid, snap, purpose)
     };
     let hwnd = HWND(h as *mut _);
-    Some((hwnd, purpose, keep_ready(hwnd, pid, snap)))
+    Some((hwnd, purpose, keep_ready(hwnd, pid, snap, true)))
 }
 
-fn keep_ready(hwnd: HWND, pid: u32, snap: Option<Snap>) -> bool {
+/// `seed`: also queue it as the window's preview-size recovery image if it has none yet.
+fn keep_ready(hwnd: HWND, pid: u32, snap: Option<Snap>, seed: bool) -> bool {
     let Some(frame) = snap.filter(|_| owner_pid(hwnd) == pid && !unsafe { IsIconic(hwnd) }.as_bool()) else { return false };
     let frame = Arc::new(frame);
-    save(hwnd, pid, frame.clone(), false);
+    if seed {
+        save(hwnd, pid, frame.clone(), false);
+    }
     keep(hwnd, pid, frame);
     true
 }
 
 /// The dock is about to minimize `hwnd` (its icon was clicked): take its picture first, waiting
 /// at most `wait` for it, since a minimized window can't be captured. A window too slow to answer
-/// keeps the picture it had. Main thread. True when a fresh picture was kept.
+/// keeps the picture it had. Main thread. True when a picture taken after the click was kept.
+///
+/// No preview seed is queued: the minimize right after saves this picture at full size.
 pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duration) -> bool {
+    let asked = Instant::now();
     capture_soon(hwnd, notify, msg, Purpose::Preview);
     let h = hwnd.0 as isize;
-    let until = Instant::now() + wait;
+    let until = asked + wait;
     loop {
         {
             let Ok(mut pending) = CAPTURES.lock() else { return false };
@@ -479,7 +493,15 @@ pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duratio
                 let (_, pid, snap) = pending.ready.remove(i).unwrap();
                 pending.in_flight.remove(&h);
                 drop(pending);
-                return keep_ready(hwnd, pid, snap);
+                // A capture already running for it when the icon was clicked started before it:
+                // keep it (it's newer than what's cached), then take another one.
+                let current = snap.as_ref().is_some_and(|s| s.taken >= asked);
+                let kept = keep_ready(hwnd, pid, snap, false);
+                if current || !kept || Instant::now() >= until {
+                    return kept && current;
+                }
+                capture_soon(hwnd, notify, msg, Purpose::Preview);
+                continue;
             }
             // Nothing running for it (no free worker, or it has stopped responding).
             if !pending.in_flight.contains_key(&h) {
@@ -842,5 +864,17 @@ mod tests {
         assert!(!queue.begin(5, Purpose::Foreground));
         // The stalled window still gets no second worker.
         assert!(!queue.begin(1, Purpose::Foreground));
+    }
+
+    #[test]
+    fn stalled_captures_cannot_pile_up_past_the_thread_cap() {
+        let mut queue = CaptureQueue::default();
+        let long_ago = Instant::now().checked_sub(CAPTURE_STALL * 2).unwrap();
+        for key in 1..=CAPTURE_THREADS as isize {
+            queue.in_flight.insert(key, (Purpose::Foreground, long_ago));
+        }
+        assert!(!queue.begin(99, Purpose::PreMinimize));
+        queue.in_flight.remove(&1);
+        assert!(queue.begin(99, Purpose::PreMinimize));
     }
 }
