@@ -117,6 +117,9 @@ struct Feed {
     waiting: Arc<AtomicBool>,
     /// The newest frame, kept so a settings change or a pop-up opening shows at once.
     last: Option<Frame>,
+    /// The frame pool from before the last pause: `last` still comes from it, so it's closed
+    /// once a frame from the new one arrives.
+    retired: Option<Direct3D11CaptureFramePool>,
     /// A newer frame than the dock's own copy was drawn from.
     fresh: bool,
     /// The display's top-left corner on screen (capture pixels start there).
@@ -139,9 +142,17 @@ pub fn on_message(hwnd: HWND) {
     let Some(feed) = FEEDS.with(|f| f.borrow().iter().find(|f| f.borrow().hwnd == hwnd.0 as isize).cloned()) else { return };
     let Ok(mut f) = feed.try_borrow_mut() else { return };
     f.waiting.store(false, Ordering::Release);
+    let mut got = false;
     while let Ok(frame) = f.pool.TryGetNextFrame() {
         f.last = Some(frame);
         f.fresh = true;
+        got = true;
+    }
+    if got {
+        // The kept frame now comes from the current pool: the one from before the pause can go.
+        if let Some(old) = f.retired.take() {
+            let _ = old.Close();
+        }
     }
     let _ = draw_areas(&f);
 }
@@ -153,6 +164,8 @@ pub struct Liquid {
     /// The display being captured, and the capture while it runs (paused while nobody sees
     /// the glass: see `set_paused`).
     item: GraphicsCaptureItem,
+    /// The capture's graphics device (a fresh frame pool is made on it for each restart).
+    winrt: IDirect3DDevice,
     session: Option<GraphicsCaptureSession>,
     /// Capture has just started again: the copy still shows the screen from before the pause
     /// until the first new frame is drawn.
@@ -206,15 +219,8 @@ impl Liquid {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(monitor, &mut mi);
             let item: GraphicsCaptureItem = factory_interop()?.CreateForMonitor(monitor)?;
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, item.Size()?)?;
             let waiting = Arc::new(AtomicBool::new(false));
-            let (w, h) = (waiting.clone(), hwnd.0 as isize);
-            let token = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
-                if !w.swap(true, Ordering::AcqRel) {
-                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_LIQUID, WPARAM(0), LPARAM(0));
-                }
-                Ok(())
-            }))?;
+            let (pool, token) = open_pool(&winrt_device, &item, &waiting, hwnd.0 as isize)?;
             let session = start_session(&pool, &item)?;
 
             let mut wr = RECT::default();
@@ -237,6 +243,7 @@ impl Liquid {
                 pool: pool.clone(),
                 waiting,
                 last: None,
+                retired: None,
                 fresh: false,
                 origin: if test { POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top + 260 } } else { POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top } },
                 monitor: mi.rcMonitor,
@@ -245,7 +252,7 @@ impl Liquid {
                 vivid: 1.45,
             }));
             FEEDS.with(|f| f.borrow_mut().push(feed.clone()));
-            Ok(Liquid { hwnd, feed, pool, item, session: Some(session), stale: false, token, surface, visual, size, _device: device })
+            Ok(Liquid { hwnd, feed, pool, item, winrt: winrt_device, session: Some(session), stale: false, token, surface, visual, size, _device: device })
         }
     }
 
@@ -258,11 +265,47 @@ impl Liquid {
                 let _ = s.Close();
             }
         } else if self.session.is_none() {
-            self.session = start_session(&self.pool, &self.item).ok();
+            // A frame pool takes one capture session only: the next one needs a fresh pool.
+            self.session = self
+                .reopen()
+                .inspect_err(|e| crate::health::log(&format!("liquid glass: copying the screen couldn't start again: {}", e.message())))
+                .ok();
             // Until a new frame is drawn (if capture couldn't start again, none comes, and a
             // return waits out its short limit).
             self.stale = true;
         }
+    }
+
+    /// A new frame pool and capture session in place of the paused ones. The old pool is kept
+    /// until a frame from the new one arrives: the newest frame, still in use, comes from it.
+    fn reopen(&mut self) -> Result<GraphicsCaptureSession> {
+        let feed = self.feed.clone();
+        let mut f = feed.try_borrow_mut().map_err(|_| Error::from(E_FAIL))?;
+        let (pool, token) = open_pool(&self.winrt, &self.item, &f.waiting, self.hwnd.0 as isize)?;
+        let session = match start_session(&pool, &self.item) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = pool.RemoveFrameArrived(token);
+                let _ = pool.Close();
+                return Err(e);
+            }
+        };
+        let _ = self.pool.RemoveFrameArrived(self.token);
+        let old = std::mem::replace(&mut self.pool, pool.clone());
+        self.token = token;
+        f.pool = pool;
+        if f.retired.is_some() {
+            // The kept frame still comes from the pool retired before: the one just replaced
+            // gave none, so it can go now.
+            let _ = old.Close();
+        } else {
+            f.retired = Some(old);
+        }
+        // The kept frame is from before the pause: not a new picture for the dock.
+        f.fresh = false;
+        // A frame the old pool announced is gone with it: let the new pool announce its own.
+        f.waiting.store(false, Ordering::Release);
+        Ok(session)
     }
 
     /// Still showing the screen from before a pause (no new frame drawn since it ended).
@@ -395,6 +438,9 @@ impl Drop for Liquid {
             let _ = s.Close();
         }
         let _ = self.pool.Close();
+        if let Some(old) = self.feed.try_borrow_mut().ok().and_then(|mut f| f.retired.take()) {
+            let _ = old.Close();
+        }
         let me = self.hwnd.0 as isize;
         FEEDS.with(|f| f.borrow_mut().retain(|f| f.try_borrow().map(|f| f.hwnd != me).unwrap_or(true)));
         if FEEDS.with(|f| f.borrow().is_empty()) {
@@ -417,6 +463,28 @@ impl Drop for Liquid {
 /// Why liquid glass's graphics device stopped working, if it has (a display driver reset).
 pub fn lost() -> Option<Error> {
     D3D_DEVICE.with(|d| d.borrow().as_ref().and_then(|d| unsafe { d.GetDeviceRemovedReason().err() }))
+}
+
+/// A frame pool for capturing `item`: each new frame tells dock window `hwnd` (once, until the
+/// dock takes it: see `waiting`).
+fn open_pool(device: &IDirect3DDevice, item: &GraphicsCaptureItem, waiting: &Arc<AtomicBool>, hwnd: isize) -> Result<(Direct3D11CaptureFramePool, windows::Foundation::EventRegistrationToken)> {
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, item.Size()?)?;
+    let w = waiting.clone();
+    let token = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+        if !w.swap(true, Ordering::AcqRel) {
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as *mut _), WM_APP_LIQUID, WPARAM(0), LPARAM(0));
+            }
+        }
+        Ok(())
+    }));
+    match token {
+        Ok(token) => Ok((pool, token)),
+        Err(e) => {
+            let _ = pool.Close();
+            Err(e)
+        }
+    }
 }
 
 /// Starts capturing the display into `pool` (no mouse pointer, no yellow frame).

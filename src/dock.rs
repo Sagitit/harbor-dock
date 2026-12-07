@@ -2932,7 +2932,7 @@ impl Dock {
 
     /// Liquid glass copies the screen only while someone can see it: not while the dock is
     /// tucked away or hidden for a full-screen app, unless a pop-up with liquid glass is open.
-    fn sync_liquid(&mut self) {
+    pub fn sync_liquid(&mut self) {
         let paused = (self.stowed || self.hidden) && !crate::liquid::popups_showing();
         if let Some(l) = self.liquid.as_mut() {
             l.set_paused(paused);

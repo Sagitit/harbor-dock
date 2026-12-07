@@ -542,6 +542,9 @@ fn check_health() {
             health::want_repair(CLOAK_TROUBLE);
         }
     }
+    // Liquid glass whose screen copy couldn't start again (Windows refused it for a moment):
+    // try again.
+    for_each_dock(|d| d.sync_liquid());
     keep_a_dock();
     if let Some(reason) = health::take_wanted() {
         REPAIR_FOR_CLOAK.store(reason == CLOAK_TROUBLE, Ordering::Relaxed);
