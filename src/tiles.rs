@@ -208,8 +208,11 @@ pub fn set_dark_mode(dark: bool) {
         for name in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, PERSONALIZE, name, REG_DWORD.0, Some(&v as *const _ as *const _), 4);
         }
-        // Tell every window the colours changed.
+    }
+    // Tell every window the colours changed: away from the UI, since each window may take a
+    // while to answer (the panel shows the new state straight away meanwhile).
+    std::thread::spawn(|| unsafe {
         let topic = w!("ImmersiveColorSet");
         let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(topic.as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
-    }
+    });
 }

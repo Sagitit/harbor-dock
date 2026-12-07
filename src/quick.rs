@@ -242,12 +242,14 @@ fn switch_radio(wifi: bool, on: bool, hmon: isize) {
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
+        // Read everything first: the panel paints from the same lock, so hold it only to store.
         let (w, b) = read_radios();
+        let (network, paired) = (read_network(), read_paired());
         if let Ok(mut l) = LIVE.lock() {
             l.wifi = w;
             l.bluetooth = b;
-            l.network = read_network();
-            l.paired = read_paired();
+            l.network = network;
+            l.paired = paired;
         }
         tell_panel();
         let _ = hmon;

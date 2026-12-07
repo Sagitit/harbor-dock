@@ -490,6 +490,10 @@ impl Dock {
                 };
                 let style = self.cfg.effective_icon_style();
                 if let Ok(s) = self.gfx.icon_surface(&pixels, w, h, px, shape, tile, style) {
+                    // Apps come and go all day: don't keep every icon ever seen.
+                    if self.icon_cache.len() >= 96 {
+                        self.icon_cache.clear();
+                    }
                     self.icon_cache.insert(p.clone(), s.clone());
                     return Some(s);
                 }

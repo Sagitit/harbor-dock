@@ -79,7 +79,23 @@ pub fn resolve_target(path: &str) -> Target {
         return Target { exe: None, aumid: Some(p[APPS_FOLDER.len()..].to_lowercase()), exe_name: None };
     }
     if p.to_lowercase().ends_with(".lnk") {
-        return resolve_shortcut(p).unwrap_or_default();
+        // Each dock asks on every refresh: read a shortcut again only when the file changed.
+        thread_local! {
+            static SHORTCUTS: std::cell::RefCell<HashMap<String, (Option<std::time::SystemTime>, Target)>> = std::cell::RefCell::new(HashMap::new());
+        }
+        let stamp = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let Some(t) = SHORTCUTS.with(|s| s.borrow().get(p).filter(|(when, _)| stamp.is_some() && *when == stamp).map(|(_, t)| t.clone())) {
+            return t;
+        }
+        let t = resolve_shortcut(p).unwrap_or_default();
+        SHORTCUTS.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() > 256 {
+                s.clear();
+            }
+            s.insert(p.to_string(), (stamp, t.clone()));
+        });
+        return t;
     }
     let exe = expand_env(p).to_lowercase();
     Target { exe_name: Some(file_name(&exe)), exe: Some(exe), aumid: None }
@@ -321,6 +337,19 @@ fn hosted_core_window_pid(frame: HWND, frame_pid: u32) -> Option<u32> {
 impl WindowScanner {
     /// Lists app windows, topmost first.
     pub fn scan(&mut self) -> Vec<WinInfo> {
+        // One scan serves every dock refreshing for the same change.
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(std::time::Instant, Vec<WinInfo>)>> = const { std::cell::RefCell::new(None) };
+        }
+        if let Some(wins) = LAST.with(|l| l.borrow().as_ref().filter(|(t, _)| t.elapsed().as_millis() < 60).map(|(_, w)| w.clone())) {
+            return wins;
+        }
+        let wins = self.scan_now();
+        LAST.with(|l| *l.borrow_mut() = Some((std::time::Instant::now(), wins.clone())));
+        wins
+    }
+
+    fn scan_now(&mut self) -> Vec<WinInfo> {
         let mut hwnds: Vec<HWND> = Vec::new();
         unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
             unsafe { (*(lp.0 as *mut Vec<HWND>)).push(hwnd) };
@@ -491,7 +520,9 @@ pub fn load_icon(path: &str, size: i32) -> Option<(Vec<u8>, u32, u32)> {
     let icon = load_icon_now(path, size);
     ICONS.with(|c| {
         let mut c = c.borrow_mut();
-        if c.len() > 96 {
+        // At most 96 icons and 24 MiB of pixels.
+        let bytes: usize = c.values().flatten().map(|(p, _, _)| p.len()).sum();
+        if c.len() > 96 || bytes > 24 << 20 {
             c.clear();
         }
         c.insert(key, icon.clone());
