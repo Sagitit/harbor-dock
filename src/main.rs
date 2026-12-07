@@ -130,6 +130,12 @@ pub fn request_window_snapshot(hwnd: HWND) {
     snapshot::capture_soon(hwnd, controller(), WM_APP_SNAP_READY, snapshot::Purpose::Preview);
 }
 
+/// The dock is about to minimize `hwnd`: its picture as it is right now, for the effect and the
+/// previews (waiting a moment for it; a window that doesn't answer keeps its older picture).
+pub fn snapshot_before_minimize(hwnd: HWND) {
+    snapshot::capture_before_minimize(hwnd, controller(), WM_APP_SNAP_READY, std::time::Duration::from_millis(250));
+}
+
 /// Opens the setup screen once the current message is handled (from Settings).
 pub fn open_setup() {
     unsafe {

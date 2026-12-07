@@ -1779,7 +1779,7 @@ impl Dock {
                 self.bring_back(*windows.last().unwrap());
             } else {
                 // Keep its last look for the previews while it's minimized.
-                crate::request_window_snapshot(fg);
+                crate::snapshot_before_minimize(fg);
                 apps::minimize(&self.gfx.engine(), fg);
             }
         } else {

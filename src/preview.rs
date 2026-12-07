@@ -202,9 +202,9 @@ impl Preview {
         let aspects: Vec<f32> = windows
             .iter()
             .map(|&hwnd| {
-                let snap = if unsafe { IsIconic(hwnd).as_bool() } { crate::snapshot::get(hwnd) } else { None };
-                let (w, h) = match snap {
-                    Some(sn) => (sn.w as f32, sn.h as f32),
+                let snapshot_size = if unsafe { IsIconic(hwnd).as_bool() } { crate::snapshot::preview_dimensions(hwnd) } else { None };
+                let (w, h) = match snapshot_size {
+                    Some((w, h)) => (w as f32, h as f32),
                     None => {
                         let mut r = RECT::default();
                         let live = !unsafe { IsIconic(hwnd).as_bool() } && unsafe { GetWindowRect(hwnd, &mut r) }.is_ok();
@@ -260,7 +260,7 @@ impl Preview {
             // The × sits centred in the title band (above the picture), like the title.
             let close = [rect[2] - 4.0 * s - cs, pad + (title_h - cs) / 2.0, rect[2] - 4.0 * s, pad + (title_h + cs) / 2.0];
             let picture = [left + inner, pad + title_h, left + inner + box_w, pad + title_h + box_h];
-            let snap = if unsafe { IsIconic(hwnd).as_bool() } { crate::snapshot::get(hwnd) } else { None };
+            let snap = if unsafe { IsIconic(hwnd).as_bool() } { crate::snapshot::get_preview(hwnd) } else { None };
             if let Some(snap) = snap {
                 // Minimized: Windows has no live picture, so show how it looked last.
                 if let (Ok(surface), Ok(sprite)) = (self.gfx.image_surface(&snap.pixels, snap.w, snap.h), c.CreateSpriteVisual()) {

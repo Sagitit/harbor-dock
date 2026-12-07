@@ -273,9 +273,24 @@ const QUIET_MS: u64 = 1500;
 /// into the icon. Restores that Windows starts itself (Alt+Tab etc.) just appear: the window
 /// is already on screen by then, so the effect can't stand in for it.
 /// Returns false only when there's no recent picture to play it with.
-/// With `any_age`, an older picture will do (better than the window just vanishing).
+/// With `any_age`, an older picture will do (better than the window just vanishing), unless
+/// Windows' own shrink is playing this minimize (it wasn't switched off for it): two effects at
+/// once, one of them from an old picture, would be worse than Windows' alone.
 pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT, any_age: bool) -> bool {
     if !ENABLED.load(Ordering::Relaxed) {
+        return true;
+    }
+    if any_age && windows_animation() {
+        // A cover shown for it that didn't fit any more (too old) goes away too, instead of
+        // staying on the screen over whatever comes next.
+        LAMP.with(|l| {
+            if let Some(lamp) = l.try_borrow_mut().ok().as_mut().and_then(|l| l.as_mut()) {
+                if lamp.standby.as_ref().is_some_and(|s| s.target == target.0 as isize) {
+                    log("minimize: Windows animates it; waiting cover put away");
+                    lamp.clear_standby();
+                }
+            }
+        });
         return true;
     }
     unsafe {
@@ -355,7 +370,7 @@ pub fn restore(engine: &Rc<Engine>, target: HWND, icon: RECT, dock: HWND, glass:
         return true;
     }
     let t0 = Instant::now();
-    let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get(target)) else {
+    let (Some(win), Some(snap)) = (restored_rect(target), snapshot::get_for_restore(target)) else {
         log(&format!("restore: no picture of the window ({})", restored_rect(target).is_some()));
         return false;
     };
