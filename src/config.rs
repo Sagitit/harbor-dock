@@ -56,6 +56,9 @@ pub struct Config {
     /// How icon tiles are drawn: "flat", "glass", "glass-color", "soft", "clay", "mono", "3d",
     /// "material" or "freeform".
     pub icon_style: String,
+    /// Whose colour the "mono" and "material" icons take: "auto" (plain for mono, the Windows
+    /// accent for Material You), "plain", "accent" or "app" (each app's own colour).
+    pub icon_tint: String,
     /// Tile colour behind icons when icon_shape isn't "original": "auto" (from each icon) or #RRGGBBAA.
     pub icon_background: String,
     /// Hide the Windows taskbar completely while Harbor Dock runs (it comes back when you quit).
@@ -126,6 +129,7 @@ impl Default for Config {
             smart_hide: true,
             icon_shape: "squircle".into(),
             icon_style: "flat".into(),
+            icon_tint: "auto".into(),
             icon_background: "auto".into(),
             hide_taskbar: false,
             window_previews: true,
@@ -518,11 +522,20 @@ SETTINGS
                        "glass-color" liquid glass, colour: each app's colours, shiny glass edges
                        "soft"      neumorphism: tiles raised out of the dock, plain glyphs
                        "clay"      soft 3D: cushion tiles in each app's colour, puffy logos
-                       "mono"      every icon as a single-colour glyph
-                       "3d"        glossy, realistic 3D tiles
-                       "material"  Material You: tiles and glyphs in the Windows accent colour
+                       "mono"      every icon as a glyph on a dark or white tile, its detail kept
+                                   as lighter and fainter ink (like iPhone dark and tinted icons)
+                       "3d"        glossy, realistic 3D: lit tiles with a bevel, gloss and shadow,
+                                   logos raised off them with depth
+                       "material"  Material You: flat two-tone glyphs on tiles in tones of the
+                                   Windows accent colour (like Android's themed icons)
                        "freeform"  each app's own shape, no tile
                      (Also in the right-click menu: "Icon style".)
+  icon_tint          The colour of "mono" and "material" icons (they follow light or dark mode):
+                       "auto"      the style's own: plain for mono, Windows accent for material
+                       "plain"     no colour: white, black and greys
+                       "accent"    tones of the Windows accent colour (like tinted phone icons)
+                       "app"       each app in tones of its own colour
+                     (Also in Settings, Appearance: "Glyph colour".)
   icon_background    Tile colour behind icons: "auto" picks a colour from each icon,
                      or set one colour for all, e.g. "#2C2C2EFF" (dark), "#F2F2F7FF" (light),
                      "#000000FF" (black) or "#FFFFFF33" (see-through frost).

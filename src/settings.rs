@@ -563,6 +563,7 @@ impl Settings {
                 let st = c.effective_icon_style();
                 crate::gfx::IconStyle::ALL.iter().find(|s| s.0 == st).map_or("flat", |s| s.1).into()
             }
+            "icon_tint" => crate::gfx::IconTint::from_setting(&c.icon_tint).setting().into(),
             "icon_background" => preset(&TILES, if c.icon_background.trim().is_empty() { "auto" } else { &c.icon_background }),
             "indicator_color" => preset(&MARK_COLORS, &c.indicator_color),
             "indicator_style" => match c.indicator_style.trim().to_lowercase().as_str() {
@@ -586,6 +587,7 @@ impl Settings {
         match key {
             "icon_shape" => self.cfg.icon_shape = v.into(),
             "icon_style" => self.cfg.select_icon_style(v),
+            "icon_tint" => self.cfg.icon_tint = v.into(),
             "indicator_style" => self.cfg.indicator_style = v.into(),
             "icon_background" => {
                 let Some(t) = TILES.iter().find(|t| t.0 == v) else { return };
@@ -662,6 +664,7 @@ impl Settings {
                     backgrounds.push(("custom".into(), "Custom".into()));
                 }
                 let freeform = self.cfg.effective_icon_style() == crate::gfx::IconStyle::Freeform;
+                let glyphs = matches!(self.cfg.effective_icon_style(), crate::gfx::IconStyle::Mono | crate::gfx::IconStyle::Material);
                 let mut sections = vec![
                     Section {
                         header: None,
@@ -681,6 +684,16 @@ impl Settings {
                                 "How the tiles are drawn. They follow Windows' light or dark mode",
                                 Choice(crate::gfx::IconStyle::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
                             ),
+                            Row {
+                                enabled: glyphs,
+                                ..row(
+                                    "icon_tint",
+                                    "\u{E2B1}",
+                                    "Glyph colour",
+                                    "For Monochrome and Material You: plain, the Windows accent colour, or each app's own colour",
+                                    Choice(crate::gfx::IconTint::ALL.iter().map(|t| (t.1.to_string(), t.2.to_string())).collect()),
+                                )
+                            },
                             Row {
                                 enabled: !freeform,
                                 ..row(
