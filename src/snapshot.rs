@@ -255,18 +255,15 @@ static WRITER: LazyLock<Option<mpsc::SyncSender<SaveJob>>> = LazyLock::new(|| {
 
 /// `full`: the sharp image saved on minimize. Preview seeds are dropped when the writer is busy;
 /// a sharp image still finds a free place in the queue (see `SEED_JOBS`) and some room past
-/// the pixel budget.
-fn save(hwnd: HWND, pid: u32, snap: Arc<Snap>, full: bool) {
-    if let Some(writer) = &*WRITER {
-        let bytes = snap.pixels.len();
-        let jobs_before = WRITER_JOBS.fetch_add(1, Ordering::AcqRel);
-        let pixels_before = WRITER_PIXELS.fetch_add(bytes, Ordering::AcqRel);
-        // From here the job gives both counts back when it's dropped: refused, or written.
-        let job = SaveJob { key: hwnd.0 as isize, pid, snap, full };
-        if writer_admits(full, jobs_before, pixels_before, bytes) {
-            let _ = writer.try_send(job);
-        }
-    }
+/// the pixel budget. True when it was queued.
+fn save(hwnd: HWND, pid: u32, snap: Arc<Snap>, full: bool) -> bool {
+    let Some(writer) = &*WRITER else { return false };
+    let bytes = snap.pixels.len();
+    let jobs_before = WRITER_JOBS.fetch_add(1, Ordering::AcqRel);
+    let pixels_before = WRITER_PIXELS.fetch_add(bytes, Ordering::AcqRel);
+    // From here the job gives both counts back when it's dropped: refused, or written.
+    let job = SaveJob { key: hwnd.0 as isize, pid, snap, full };
+    writer_admits(full, jobs_before, pixels_before, bytes) && writer.try_send(job).is_ok()
 }
 
 fn write_snapshot(job: SaveJob) -> std::io::Result<()> {
@@ -398,8 +395,12 @@ fn read_frame_pixels(file: &mut (impl Read + Seek), w: u32, h: u32, limit: u32) 
 pub fn minimized(hwnd: HWND) {
     let pid = owner_pid(hwnd);
     if let Some((s, full)) = SNAPS.with(|c| c.borrow().get_full(hwnd.0 as isize, pid)) {
-        save(hwnd, pid, s, full);
-        SNAPS.with(|s| s.borrow_mut().demote(hwnd.0 as isize, pid));
+        let queued = save(hwnd, pid, s, full);
+        // A sharp image the busy writer couldn't take stays sharp in memory for the restore
+        // (until the next capture shrinks it, as for any other window).
+        if queued || !full {
+            SNAPS.with(|s| s.borrow_mut().demote(hwnd.0 as isize, pid));
+        }
     }
 }
 
@@ -420,7 +421,8 @@ pub enum Purpose {
 struct CaptureQueue {
     /// Windows being captured: why, and since when.
     in_flight: HashMap<isize, (Purpose, Instant)>,
-    ready: VecDeque<(isize, u32, Option<Snap>)>,
+    /// Finished captures: window, owner, picture (if it worked), and when it started.
+    ready: VecDeque<(isize, u32, Option<Snap>, Instant)>,
 }
 
 static CAPTURES: LazyLock<Mutex<CaptureQueue>> = LazyLock::new(|| Mutex::new(CaptureQueue::default()));
@@ -471,7 +473,7 @@ pub fn capture_soon(hwnd: HWND, notify: HWND, msg: u32, purpose: Purpose) {
         let mut pending = CAPTURES.lock().unwrap();
         if unsafe { PostMessageW(HWND(n as *mut _), msg, WPARAM(0), LPARAM(0)) }.is_ok() {
             // The message handler takes the same lock before reading the completion.
-            pending.ready.push_back((h, pid, snap));
+            pending.ready.push_back((h, pid, snap, started));
         } else {
             pending.in_flight.remove(&h);
         }
@@ -485,7 +487,7 @@ pub fn capture_soon(hwnd: HWND, notify: HWND, msg: u32, purpose: Purpose) {
 pub fn take_ready() -> Option<(HWND, Purpose, bool)> {
     let (h, pid, snap, purpose) = {
         let mut pending = CAPTURES.lock().ok()?;
-        let (h, pid, snap) = pending.ready.pop_front()?;
+        let (h, pid, snap, _) = pending.ready.pop_front()?;
         let (purpose, _) = pending.in_flight.remove(&h)?;
         (h, pid, snap, purpose)
     };
@@ -518,12 +520,12 @@ pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duratio
         {
             let Ok(mut pending) = CAPTURES.lock() else { return false };
             if let Some(i) = pending.ready.iter().position(|(k, ..)| *k == h) {
-                let (_, pid, snap) = pending.ready.remove(i).unwrap();
+                let (_, pid, snap, started) = pending.ready.remove(i).unwrap();
                 pending.in_flight.remove(&h);
                 drop(pending);
                 // A capture already running for it when the icon was clicked started before it:
                 // keep it if it worked (it's newer than what's cached), then take another one.
-                let current = snap.as_ref().is_some_and(|s| s.taken >= asked);
+                let current = started >= asked;
                 let kept = keep_ready(hwnd, pid, snap, false);
                 if current || Instant::now() >= until {
                     return kept && current;

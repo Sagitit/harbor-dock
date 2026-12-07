@@ -277,7 +277,20 @@ const QUIET_MS: u64 = 1500;
 /// Windows' own shrink is playing this minimize (it wasn't switched off for it): two effects at
 /// once, one of them from an old picture, would be worse than Windows' alone.
 pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT, any_age: bool) -> bool {
-    if !ENABLED.load(Ordering::Relaxed) || (any_age && windows_animation()) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return true;
+    }
+    if any_age && windows_animation() {
+        // A cover shown for it that didn't fit any more (too old) goes away too, instead of
+        // staying on the screen over whatever comes next.
+        LAMP.with(|l| {
+            if let Some(lamp) = l.try_borrow_mut().ok().as_mut().and_then(|l| l.as_mut()) {
+                if lamp.standby.as_ref().is_some_and(|s| s.target == target.0 as isize) {
+                    log("minimize: Windows animates it; waiting cover put away");
+                    lamp.clear_standby();
+                }
+            }
+        });
         return true;
     }
     unsafe {
