@@ -60,9 +60,11 @@ Auto-hide that only gets out of the way when a window needs the room, a dock on 
 
 ## Getting started
 
-1. Download **HarborDock.exe** from the [latest release](https://github.com/Sagitit/harbor-dock/releases/latest). There is nothing to install.
-2. Double-click it. The dock appears at the bottom of your main screen.
+1. Download **HarborDock.exe** from the [latest release](https://github.com/Sagitit/harbor-dock/releases/latest).
+2. Double-click it and choose **Yes** to install. It goes in your own apps folder (no admin needed) and starts. Choose **No** to just run it without installing.
 3. Right-click the dock and choose **Start with Windows** to keep it.
+
+To update, download the new HarborDock.exe and choose **Yes** again. To uninstall, open **Settings > Apps > Installed apps**, find Harbor Dock and choose **Uninstall**.
 
 > [!NOTE]
 > The first time, Windows SmartScreen may say it "protected your PC", because the program isn't signed. Click **More info**, then **Run anyway**.
@@ -121,7 +123,7 @@ Everything is also in a plain settings file, `%APPDATA%\HarborDock\config.json` 
 
 | | |
 |---|---|
-| 📦 **Size** | ~1.6 MB, a single .exe with nothing to install |
+| 📦 **Size** | ~1.6 MB, a single .exe that installs itself |
 | 🧠 **Memory** | ~50 MB, including the live glass and previews |
 | 💤 **Idle CPU** | ~0%. It only wakes up when windows open or close, or you use it. |
 

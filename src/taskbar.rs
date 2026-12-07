@@ -54,8 +54,9 @@ fn autohide_state() -> u32 {
     unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 }
 }
 
-fn set_autohide(on: bool) {
-    let Some(&main) = taskbars().first() else { return };
+/// False if it didn't take (no taskbar to set it on: Explorer restarting, say).
+fn set_autohide(on: bool) -> bool {
+    let Some(&main) = taskbars().first() else { return false };
     let state = autohide_state();
     let new = if on { state | ABS_AUTOHIDE } else { state & !ABS_AUTOHIDE };
     let mut abd = APPBARDATA {
@@ -67,14 +68,48 @@ fn set_autohide(on: bool) {
     unsafe {
         SHAppBarMessage(ABM_SETSTATE, &mut abd);
     }
+    // Read back, with the same taskbar still there (without one the state reads as off).
+    let took = (autohide_state() & ABS_AUTOHIDE != 0) == on;
+    took && unsafe { IsWindow(main).as_bool() } && taskbars().first() == Some(&main)
+}
+
+/// A note that Harbor Dock switched Windows' taskbar auto-hide on, kept on disk: a copy that was
+/// ended before it could switch it back off (force-closed, or replaced by an update) leaves
+/// the job to the next one, or to the uninstaller.
+fn note_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("HarborDock").join("taskbar-autohide-was-ours"))
+}
+
+fn noted() -> bool {
+    note_path().is_some_and(|p| p.exists())
+}
+
+fn set_note(on: bool) {
+    let Some(p) = note_path() else { return };
+    if on {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&p, "");
+    } else {
+        let _ = std::fs::remove_file(&p);
+    }
 }
 
 /// Hide or show the taskbar to match the setting. Safe to call repeatedly.
 pub fn apply(hide: bool) {
     if hide {
         if autohide_state() & ABS_AUTOHIDE == 0 {
-            set_autohide(true);
+            if !set_autohide(true) {
+                return;
+            }
             WE_SET_AUTOHIDE.store(true, Ordering::Relaxed);
+            set_note(true);
+        } else if noted() {
+            // Already on, from a copy of ours that ended without switching it back off. (Without
+            // the note it may be the user's own setting: leave it alone.)
+            WE_SET_AUTOHIDE.store(true, Ordering::Relaxed);
+            set_note(true);
         }
         HIDDEN.store(true, Ordering::Relaxed);
         rehide();
@@ -84,8 +119,11 @@ pub fn apply(hide: bool) {
                 let _ = ShowWindow(h, SW_SHOWNA);
             }
         }
-        if WE_SET_AUTOHIDE.swap(false, Ordering::Relaxed) {
-            set_autohide(false);
+        if WE_SET_AUTOHIDE.swap(false, Ordering::Relaxed) || noted() {
+            // The note stays until it really is off.
+            if set_autohide(false) {
+                set_note(false);
+            }
         }
     }
 }
@@ -99,6 +137,10 @@ pub fn ensure_visible() {
                 let _ = ShowWindow(h, SW_SHOWNA);
             }
         }
+    }
+    // And auto-hide, if it was ours.
+    if noted() && set_autohide(false) {
+        set_note(false);
     }
 }
 

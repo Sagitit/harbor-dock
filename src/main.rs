@@ -15,6 +15,7 @@ mod config;
 mod dock;
 mod gfx;
 mod health;
+mod install;
 mod preview;
 mod minanim;
 mod premin;
@@ -489,6 +490,12 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             LRESULT(0)
         }
+        install::WM_APP_QUIT => unsafe {
+            // A newer copy is being installed, or Harbor Dock uninstalled: end the usual way
+            // (the taskbar comes back).
+            PostQuitMessage(0);
+            LRESULT(0)
+        },
         WM_APP_SYNC_DOCKS => {
             sync_docks();
             LRESULT(0)
@@ -776,6 +783,10 @@ fn fatal(msg: &str) -> ! {
 
 fn main() {
     unsafe {
+        // Installing, updating or uninstalling, when that's what this start is for.
+        if !install::handle_start() {
+            return;
+        }
         // One copy of the app at a time.
         let _mutex = CreateMutexW(None, true, w!("HarborDock.SingleInstance"));
         let want_settings = std::env::args().any(|a| a.eq_ignore_ascii_case("--settings"));
