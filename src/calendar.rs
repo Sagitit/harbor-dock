@@ -5,7 +5,7 @@
 //! Windows' own calendar lives inside its notification centre, which slides in from the right
 //! and can't be animated from outside smoothly, so the dock draws this one itself.
 
-use crate::gfx::{Engine, Gfx, ms, v2, v3};
+use crate::gfx::{Engine, Gfx, v2, v3};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -50,8 +50,6 @@ const NOTE_PAD: f32 = 12.0;
 /// Posted to the panel when the notifications have been read.
 const WM_APP_NOTES: u32 = WM_APP + 41;
 
-const RISE_MS: u32 = 300;
-const SINK_MS: u32 = 180;
 const TIMER_HIDE: usize = 1;
 /// Posted once per frame of the display while cards move (see [`crate::frames`]).
 const WM_APP_FRAME: u32 = WM_APP + 42;
@@ -113,17 +111,6 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// How far along the rise is at `t` (0 to 1), on the rise's curve (WinUI's "decelerate":
-/// a cubic Bezier from (0, 0) through (0.1, 0.9) and (0.2, 1.0) to (1, 1)).
-fn rise_curve(t: f32) -> f32 {
-    let bez = |a: f32, b: f32, u: f32| 3.0 * a * u * (1.0 - u) * (1.0 - u) + 3.0 * b * u * u * (1.0 - u) + u * u * u;
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..24 {
-        let mid = (lo + hi) / 2.0;
-        if bez(0.1, 0.2, mid) < t { lo = mid } else { hi = mid }
-    }
-    bez(0.9, 1.0, (lo + hi) / 2.0)
-}
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -151,17 +138,22 @@ struct Calendar {
     hwnd: HWND,
     gfx: Gfx,
     panel: ContainerVisual,
+    /// The panel's contents, and their picture.
+    content: SpriteVisual,
+    brush: CompositionSurfaceBrush,
     surface: CompositionDrawingSurface,
     /// Its smooth rounded corners and outline.
     round: crate::gfx::Rounded,
-    /// The window's height in pixels (the glass can be shorter while cards leave).
+    /// Where the window and panel are, and the panel growing out of the island.
+    stage: crate::morph::Stage,
+    /// The clock-and-tray island on screen: the panel grows out of it.
+    from: RECT,
+    /// The panel's full height in pixels (the glass can be shorter while cards leave).
     win_h: f32,
     /// A card being swiped with the mouse, or springing back.
     drag: Option<Drag>,
     back: Option<Back>,
     frames: crate::frames::FrameClock,
-    ease_in: CubicBezierEasingFunction,
-    ease_out: CubicBezierEasingFunction,
     dwrite: IDWriteFactory,
     /// Text styles already made: (font, weight, alignment, size, scale, cut off with "…").
     formats: RefCell<std::collections::HashMap<(usize, i32, i32, u32, u32, bool), IDWriteTextFormat>>,
@@ -184,9 +176,6 @@ struct Calendar {
     nh: f32,
     dock_top: i32,
     fx: Option<Fx>,
-    /// When it started rising out of the dock (while it's still rising, a change of height
-    /// carries the rise on instead of cutting it short).
-    rising: Cell<Option<std::time::Instant>>,
 }
 
 thread_local! {
@@ -205,12 +194,12 @@ pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|c| c.open)))
 }
 
-/// The clock was clicked.
-pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
+/// The clock was clicked. The panel grows out of `from`, the clock-and-tray island on screen.
+pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
     if is_open() {
         close();
     } else {
-        open(engine, zone, dock_top);
+        open(engine, zone, dock_top, from);
     }
 }
 
@@ -287,19 +276,19 @@ pub fn close() {
             return None;
         }
         c.open = false;
-        c.animate(false);
+        c.stage.grow(c.hwnd, &c.gfx.compositor, &c.glass(), false);
         Some(c.hwnd)
     })
     .flatten();
     if let Some(h) = hwnd {
         unsafe {
-            SetTimer(h, TIMER_HIDE, SINK_MS + 10, None);
+            SetTimer(h, TIMER_HIDE, crate::morph::CLOSE_MS + 10, None);
         }
     }
     hook(false);
 }
 
-fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
+fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
     if WIN.with(|w| w.borrow().is_none()) {
         let Some(c) = create(engine) else { return };
         WIN.with(|w| *w.borrow_mut() = Some(c));
@@ -311,6 +300,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
         c.selected = None;
         c.hover = None;
         c.zone = zone;
+        c.from = from;
         c.open = true;
         c.dock_top = dock_top;
         c.nh = c.notes_height();
@@ -320,7 +310,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
         unsafe {
             let _ = KillTimer(c.hwnd, TIMER_HIDE);
         }
-        c.animate(true);
+        c.stage.grow(c.hwnd, &c.gfx.compositor, &c.glass(), true);
         c.hwnd
     });
     let Some(hwnd) = hwnd else { return };
@@ -387,9 +377,7 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
         let _ = sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0));
         panel.Children().ok()?.InsertAtTop(&sprite).ok()?;
         gfx.root.Children().ok()?.InsertAtTop(&panel).ok()?;
-        // WinUI's curves: "decelerate" to arrive, "accelerate" to leave.
-        let ease_out = c.CreateCubicBezierEasingFunction(v2(0.1, 0.9), v2(0.2, 1.0)).ok()?;
-        let ease_in = c.CreateCubicBezierEasingFunction(v2(0.7, 0.0), v2(1.0, 0.5)).ok()?;
+        let stage = crate::morph::Stage::new(&c).ok()?;
         let dwrite = gfx.dwrite();
         let round = crate::gfx::Rounded::new(&panel);
         let t = today();
@@ -397,14 +385,16 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             hwnd,
             gfx,
             panel,
+            content: sprite,
+            brush,
             surface,
             round,
+            stage,
+            from: RECT::default(),
             win_h: 0.0,
             drag: None,
             back: None,
             frames: crate::frames::FrameClock::new(),
-            ease_in,
-            ease_out,
             dwrite,
             formats: RefCell::new(std::collections::HashMap::new()),
             year: t.y,
@@ -420,15 +410,21 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             nh: NOTE_HEAD + EMPTY_H + NOTE_PAD,
             fx: None,
             dock_top: 0,
-            rising: Cell::new(None),
         })
     }
 }
 
 impl Calendar {
-    /// Puts the window centred above the clock, its bottom just above the dock, and fits the
-    /// glass's rounded corners and outline to it.
-    fn layout(&mut self, dock_top: i32) {
+    /// The layers that move as it opens and closes.
+    fn glass(&self) -> crate::morph::Glass<'_> {
+        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush }
+    }
+
+    /// Puts the panel centred above the clock, its bottom just above the dock, in a window that
+    /// also holds the island it grows from and room for the most notifications it can show (so
+    /// the window needn't move when they come in), and fits the glass's rounded corners and
+    /// outline. Returns true if the window moved.
+    fn layout(&mut self, dock_top: i32) -> bool {
         unsafe {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(MonitorFromRect(&self.zone, MONITOR_DEFAULTTONEAREST), &mut mi);
@@ -440,75 +436,42 @@ impl Calendar {
             let centre = (self.zone.left + self.zone.right) / 2;
             let x = crate::gfx::fit(centre - w / 2, screen.left + (8.0 * s) as i32, screen.right - w - (8.0 * s) as i32);
             let y = dock_top - (10.0 * s) as i32 - h;
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let most = ((self.height_for(MAX_CARDS + 1) + H) * s).round() as i32;
+            let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            let room = RECT { top: panel.bottom - most.max(h), ..panel };
+            let moved = self.stage.place(self.hwnd, self.from, panel, room, s);
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
-            let (wf, hf, r) = (w as f32, h as f32, RADIUS * s);
-            let _ = self.panel.SetSize(v2(wf, hf));
-            // Still rising out of the dock (your notifications came in just after it opened, the
-            // first time after a start): carry on from where it is, now that the window is taller.
-            // Putting it straight in place would cut the rise short: it would just appear.
-            let since = self.rising.get().map(|t| t.elapsed().as_secs_f32() * 1000.0).filter(|e| *e < RISE_MS as f32);
-            match since {
-                Some(e) if self.win_h > 0.0 => self.carry_on_rising(e, self.win_h, hf),
-                _ => {
-                    let _ = self.panel.SetOffset(v3(0.0, 0.0, 0.0));
-                }
-            }
-            self.win_h = hf;
+            self.win_h = h as f32;
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-            let _ = self.round.fit(&self.gfx, &self.panel, r, s.max(1.0).round(), edge);
+            let _ = self.round.fit(&self.gfx, &self.panel, RADIUS * s, s.max(1.0).round(), edge);
+            moved
+        }
+    }
+
+    /// The panel's height changed while open: still growing (your notifications came in just
+    /// after it opened), it grows on to the new size from where it is; otherwise it's put there.
+    fn reshape(&mut self) {
+        let moved = self.layout(self.dock_top);
+        if self.stage.moving() && !moved {
+            self.stage.grow(self.hwnd, &self.gfx.compositor, &self.glass(), true);
+        } else {
+            self.stage.rest(&self.glass());
         }
     }
 
     /// While cards leave, the glass shrinks from the top without moving the window (resizing a
     /// window every frame can't keep up with the display): the panel moves down inside it.
     fn set_visible_height(&self, nh: f32) {
+        if self.stage.moving() {
+            self.stage.rest(&self.glass());
+        }
         let s = self.s;
         let (wf, ph) = (W * s, ((nh + H) * s).min(self.win_h));
         let top = self.win_h - ph;
-        let _ = self.panel.SetOffset(v3(0.0, top, 0.0));
+        let (bx, by) = self.stage.base();
+        let _ = self.panel.SetOffset(v3(bx, by + top, 0.0));
         let _ = self.panel.SetSize(v2(wf, ph));
-    }
-
-    /// The rise, `elapsed` ms in, with the window grown from `old_h` to `new_h` pixels tall (its
-    /// bottom staying put): the panel goes on from the same spot on the screen to the top.
-    fn carry_on_rising(&self, elapsed: f32, old_h: f32, new_h: f32) {
-        let k = rise_curve(elapsed / RISE_MS as f32);
-        let from = old_h * (1.0 - k) + (new_h - old_h);
-        let run = || -> Result<()> {
-            let a = self.gfx.compositor.CreateVector3KeyFrameAnimation()?;
-            a.InsertKeyFrame(0.0, v3(0.0, from.max(0.0), 0.0))?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, 0.0, 0.0), &self.ease_out)?;
-            a.SetDuration(ms((RISE_MS as f32 - elapsed).max(1.0) as u32))?;
-            self.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
-            Ok(())
-        };
-        if run().is_err() {
-            let _ = self.panel.SetOffset(v3(0.0, 0.0, 0.0));
-        }
-    }
-
-    /// Rises out of the dock (`true`) or sinks back into it.
-    fn animate(&self, up: bool) {
-        self.rising.set(up.then(std::time::Instant::now));
-        let c = &self.gfx.compositor;
-        let h = (self.nh + H) * self.s;
-        let run = || -> Result<()> {
-            let (from, to, ease, dur) = if up { (h, 0.0, &self.ease_out, RISE_MS) } else { (0.0, h, &self.ease_in, SINK_MS) };
-            let a = c.CreateVector3KeyFrameAnimation()?;
-            a.InsertKeyFrame(0.0, v3(0.0, from, 0.0))?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, to, 0.0), ease)?;
-            a.SetDuration(ms(dur))?;
-            self.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
-            let f = c.CreateScalarKeyFrameAnimation()?;
-            f.InsertKeyFrame(0.0, if up { 0.0 } else { 1.0 })?;
-            f.InsertKeyFrameWithEasingFunction(1.0, if up { 1.0 } else { 0.0 }, ease)?;
-            f.SetDuration(ms(if up { dur * 2 / 3 } else { dur }))?;
-            self.panel.StartAnimation(&HSTRING::from("Opacity"), &f)?;
-            Ok(())
-        };
-        let _ = run();
     }
 
     /// How many notification cards show, and how many more there are.
@@ -683,7 +646,7 @@ impl Calendar {
         self.nh = self.notes_height();
         self.hover = None;
         if self.open {
-            self.layout(self.dock_top);
+            self.reshape();
         }
         self.draw();
     }
@@ -797,7 +760,7 @@ impl Calendar {
             self.nh = nh;
             self.hover = None;
             if self.open {
-                self.layout(self.dock_top);
+                self.reshape();
             }
         }
         self.draw();
@@ -1072,16 +1035,14 @@ impl Calendar {
     }
 }
 
-fn xy(lp: LPARAM) -> (f32, f32) {
-    ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
-}
-
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_MOUSEMOVE => {
-                let (x, y) = xy(lp);
-                with(|c| c.on_move(x, y));
+                with(|c| {
+                    let (x, y) = c.stage.xy(lp);
+                    c.on_move(x, y)
+                });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
@@ -1093,8 +1054,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                let (x, y) = xy(lp);
-                with(|c| c.on_press(x, y));
+                with(|c| {
+                    let (x, y) = c.stage.xy(lp);
+                    c.on_press(x, y)
+                });
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
@@ -1107,7 +1070,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let (x, y) = xy(lp);
+                let (x, y) = with(|c| c.stage.xy(lp)).unwrap_or_default();
                 // The end of a swipe isn't a click.
                 if with(|c| c.on_release()) == Some(true) {
                     return LRESULT(0);
@@ -1137,6 +1100,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == crate::morph::TIMER_SETTLE => {
+                with(|c| c.stage.settle(hwnd));
+                LRESULT(0)
+            }
+            WM_NCHITTEST => match with(|c| c.stage.hit_test(lp)) {
+                Some(Some(r)) => r,
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
+            },
             WM_TIMER if wp.0 == TIMER_HIDE => {
                 let _ = KillTimer(hwnd, TIMER_HIDE);
                 if !is_open() {
@@ -1193,12 +1164,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     unsafe {
         if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
             let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
-            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|c| (c.hwnd, c.zone))));
-            if let Some((h, zone)) = mine {
+            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|c| (c.zone, c.stage.on_panel(pt)))));
+            if let Some((zone, in_panel)) = mine {
                 let in_zone = pt.x >= zone.left && pt.x < zone.right && pt.y >= zone.top && pt.y < zone.bottom;
-                let mut r = RECT::default();
-                let _ = GetWindowRect(h, &mut r);
-                let in_panel = pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
                 if !in_zone && !in_panel {
                     SetTimer(None, 0, 1, Some(close_soon));
                 }

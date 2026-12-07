@@ -6,7 +6,7 @@
 //! monitor itself (DDC/CI; the slider only shows when the monitor answers). Those can take a
 //! moment, so they run on a helper thread and the panel redraws when they're done.
 
-use crate::gfx::{Engine, Gfx, ms, v2, v3};
+use crate::gfx::{Engine, Gfx, v2};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -43,8 +43,6 @@ const SLIDER_H: f32 = 48.0;
 const FOOT_H: f32 = 48.0;
 const RADIUS: f32 = 8.0;
 
-const RISE_MS: u32 = 300;
-const SINK_MS: u32 = 180;
 const TIMER_HIDE: usize = 1;
 const TIMER_POLL: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -69,6 +67,8 @@ enum Hit {
     Track(Slider),
     Battery,
     Settings,
+    /// The power button: Lock, Sleep, Sign out, Restart, Shut down.
+    Power,
 }
 
 /// What the helper thread found out.
@@ -289,11 +289,16 @@ struct Quick {
     hwnd: HWND,
     gfx: Gfx,
     panel: ContainerVisual,
+    /// The panel's contents, and their picture.
+    content: SpriteVisual,
+    brush: CompositionSurfaceBrush,
     surface: CompositionDrawingSurface,
     /// Its smooth rounded corners and outline.
     round: crate::gfx::Rounded,
-    ease_in: CubicBezierEasingFunction,
-    ease_out: CubicBezierEasingFunction,
+    /// Where the window and panel are, and the panel growing out of the island.
+    stage: crate::morph::Stage,
+    /// The clock-and-tray island on screen: the panel grows out of it.
+    from: RECT,
     dwrite: IDWriteFactory,
     hover: Option<Hit>,
     /// The slider being dragged.
@@ -312,6 +317,8 @@ struct Quick {
     /// Choosing which tiles to show.
     editing: bool,
     open: bool,
+    /// The power menu is up over it (it stays open meanwhile).
+    menu_up: bool,
 }
 
 thread_local! {
@@ -330,12 +337,13 @@ pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|c| c.open)))
 }
 
-/// The network / sound / battery icons were clicked.
-pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
+/// The network / sound / battery icons were clicked. The panel grows out of `from`, the
+/// clock-and-tray island on screen.
+pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
     if is_open() {
         close();
     } else {
-        open(engine, zone, dock_top);
+        open(engine, zone, dock_top, from);
     }
 }
 
@@ -346,20 +354,20 @@ pub fn close() {
         }
         c.open = false;
         c.sliding = None;
-        c.animate(false);
+        c.stage.grow(c.hwnd, &c.gfx.compositor, &c.glass(), false);
         Some(c.hwnd)
     })
     .flatten();
     if let Some(h) = hwnd {
         unsafe {
             let _ = KillTimer(h, TIMER_POLL);
-            SetTimer(h, TIMER_HIDE, SINK_MS + 10, None);
+            SetTimer(h, TIMER_HIDE, crate::morph::CLOSE_MS + 10, None);
         }
     }
     hook(false);
 }
 
-fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
+fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
     if WIN.with(|w| w.borrow().is_none()) {
         let Some(c) = create(engine) else { return };
         PANEL.store(c.hwnd.0 as isize, Ordering::Relaxed);
@@ -367,6 +375,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
     }
     let hwnd = with(|c| {
         c.zone = zone;
+        c.from = from;
         c.dock_top = dock_top;
         c.monitor = unsafe { MonitorFromRect(&zone, MONITOR_DEFAULTTONEAREST) }.0 as isize;
         c.hover = None;
@@ -381,7 +390,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
             let _ = KillTimer(c.hwnd, TIMER_HIDE);
             SetTimer(c.hwnd, TIMER_POLL, 1000, None);
         }
-        c.animate(true);
+        c.stage.grow(c.hwnd, &c.gfx.compositor, &c.glass(), true);
         refresh_async(c.monitor);
         c.hwnd
     });
@@ -447,17 +456,18 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
         let _ = sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0));
         panel.Children().ok()?.InsertAtTop(&sprite).ok()?;
         gfx.root.Children().ok()?.InsertAtTop(&panel).ok()?;
-        let ease_out = c.CreateCubicBezierEasingFunction(v2(0.1, 0.9), v2(0.2, 1.0)).ok()?;
-        let ease_in = c.CreateCubicBezierEasingFunction(v2(0.7, 0.0), v2(1.0, 0.5)).ok()?;
+        let stage = crate::morph::Stage::new(&c).ok()?;
         let dwrite = gfx.dwrite();
         Some(Quick {
             hwnd,
             gfx,
             round: crate::gfx::Rounded::new(&panel),
             panel,
+            content: sprite,
+            brush,
             surface,
-            ease_in,
-            ease_out,
+            stage,
+            from: RECT::default(),
             dwrite,
             hover: None,
             sliding: None,
@@ -471,6 +481,7 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
             tiles: Vec::new(),
             editing: false,
             open: false,
+            menu_up: false,
         })
     }
 }
@@ -506,8 +517,15 @@ impl Quick {
         self.sliders_y() + SLIDER_H * self.sliders.len() as f32 + 8.0
     }
 
-    /// Centred above the icons it belongs to, bottom just above the dock.
-    fn layout(&mut self) {
+    /// The layers that move as it opens and closes.
+    fn glass(&self) -> crate::morph::Glass<'_> {
+        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush }
+    }
+
+    /// Centred above the icons it belongs to, bottom just above the dock, in a window that also
+    /// holds the island it grows from (and room for the brightness slider, which can turn up
+    /// just after it opens). Returns true if the window moved.
+    fn layout(&mut self) -> bool {
         let l = live();
         self.sliders = if l.brightness.is_some() { vec![Slider::Brightness, Slider::Volume] } else { vec![Slider::Volume] };
         unsafe {
@@ -521,45 +539,33 @@ impl Quick {
             let centre = (self.zone.left + self.zone.right) / 2;
             let x = crate::gfx::fit(centre - w / 2, screen.left + (8.0 * s) as i32, screen.right - w - (8.0 * s) as i32);
             let y = self.dock_top - (10.0 * s) as i32 - h;
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            let spare = if self.sliders.len() < 2 { (SLIDER_H * s).round() as i32 } else { 0 };
+            let room = RECT { top: panel.top - spare, ..panel };
+            let moved = self.stage.place(self.hwnd, self.from, panel, room, s);
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
-            self.dress(w as f32, h as f32);
+            let (dark, _) = crate::settings::theme();
+            let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
+            let _ = self.round.fit(&self.gfx, &self.panel, RADIUS * s, s.max(1.0).round(), edge);
+            moved
         }
     }
 
-    /// The panel changed size (editing tiles): grow or shrink upward, keeping its bottom.
+    /// The panel changed size (a slider came or went, or tiles are being chosen): still
+    /// growing, it grows on to the new size from where it is; otherwise it's put there,
+    /// keeping its bottom.
+    fn reshape(&mut self) {
+        let moved = self.layout();
+        if self.stage.moving() && !moved {
+            self.stage.grow(self.hwnd, &self.gfx.compositor, &self.glass(), true);
+        } else {
+            self.stage.rest(&self.glass());
+        }
+    }
+
     fn relayout(&mut self) {
-        self.layout();
-        let _ = self.panel.SetOffset(v3(0.0, 0.0, 0.0));
+        self.reshape();
         self.draw();
-    }
-
-    fn dress(&mut self, w: f32, h: f32) {
-        let r = RADIUS * self.s;
-        let _ = self.panel.SetSize(v2(w, h));
-        let (dark, _) = crate::settings::theme();
-        let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-        let _ = self.round.fit(&self.gfx, &self.panel, r, self.s.max(1.0).round(), edge);
-    }
-
-    fn animate(&self, up: bool) {
-        let c = &self.gfx.compositor;
-        let h = self.height() * self.s;
-        let run = || -> Result<()> {
-            let (from, to, ease, dur) = if up { (h, 0.0, &self.ease_out, RISE_MS) } else { (0.0, h, &self.ease_in, SINK_MS) };
-            let a = c.CreateVector3KeyFrameAnimation()?;
-            a.InsertKeyFrame(0.0, v3(0.0, from, 0.0))?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, to, 0.0), ease)?;
-            a.SetDuration(ms(dur))?;
-            self.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
-            let f = c.CreateScalarKeyFrameAnimation()?;
-            f.InsertKeyFrame(0.0, if up { 0.0 } else { 1.0 })?;
-            f.InsertKeyFrameWithEasingFunction(1.0, if up { 1.0 } else { 0.0 }, ease)?;
-            f.SetDuration(ms(if up { dur * 2 / 3 } else { dur }))?;
-            self.panel.StartAnimation(&HSTRING::from("Opacity"), &f)?;
-            Ok(())
-        };
-        let _ = run();
     }
 
     // ---- geometry (window pixels)
@@ -577,11 +583,12 @@ impl Quick {
         match hit {
             Hit::Tile(i) => cell(i, TILE_Y),
             Hit::Spare(i) => cell(i, self.spares_y() + ADD_H),
-            Hit::Edit => r(W - SIDE - 76.0, self.foot_y() + 6.0, 36.0, 36.0),
+            Hit::Edit => r(W - SIDE - 116.0, self.foot_y() + 6.0, 36.0, 36.0),
             Hit::Icon(sl) => r(SIDE - 4.0, row(sl) + 6.0, 36.0, 36.0),
             Hit::Track(sl) => r(SIDE + 40.0, row(sl) + 6.0, W - SIDE * 2.0 - 40.0 - 44.0, 36.0),
             Hit::Battery => r(SIDE - 4.0, self.foot_y() + 6.0, 120.0, 36.0),
-            Hit::Settings => r(W - SIDE - 36.0, self.foot_y() + 6.0, 36.0, 36.0),
+            Hit::Settings => r(W - SIDE - 76.0, self.foot_y() + 6.0, 36.0, 36.0),
+            Hit::Power => r(W - SIDE - 36.0, self.foot_y() + 6.0, 36.0, 36.0),
         }
     }
 
@@ -593,6 +600,7 @@ impl Quick {
         }
         all.push(Hit::Edit);
         all.push(Hit::Settings);
+        all.push(Hit::Power);
         if crate::status::battery_now().is_some() {
             all.push(Hit::Battery);
         }
@@ -780,7 +788,7 @@ impl Quick {
                     text(&format!("{}", (v * 100.0).round()), pr, 12.0, DWRITE_TEXT_ALIGNMENT_TRAILING, &brush(0.8)?.cast()?, ui)?;
                 }
 
-                // Footer: battery, and all settings.
+                // Footer: battery, editing the tiles, all settings, and power.
                 let fy = self.foot_y() * s;
                 let footer = D2D_RECT_F { left: 0.0, top: fy, right: W * s, bottom: self.height() * s };
                 ctx.FillRectangle(&footer, &brush(if dark { 0.04 } else { 0.03 })?);
@@ -809,6 +817,11 @@ impl Quick {
                     ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: gr, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
                 }
                 text("\u{E713}", gr, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
+                let pr = self.rect(Hit::Power);
+                if self.hover == Some(Hit::Power) {
+                    ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
+                }
+                text("\u{E7E8}", pr, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
                 Ok(())
             })();
             drawing.end()?;
@@ -913,6 +926,7 @@ impl Quick {
             Hit::Icon(Slider::Brightness) => return Some("ms-settings:display"),
             Hit::Battery => return Some("ms-settings:batterysaver"),
             Hit::Settings => return Some("ms-settings:"),
+            Hit::Power => return Some(POWER),
             Hit::Track(_) => {}
         }
         self.draw();
@@ -929,16 +943,66 @@ impl Quick {
     }
 }
 
-fn xy(lp: LPARAM) -> (f32, f32) {
-    ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
+/// What a click on the power button hands back (not a Windows page).
+const POWER: &str = "harbor:power";
+
+/// The power button was clicked: its menu grows out of it, and Sign out, Restart and Shut down
+/// ask once more. Quick Settings stays open behind the menu, and goes once something is chosen
+/// (or you click away from both).
+fn power_menu() {
+    use crate::menu::Entry;
+    use crate::power::Action;
+    let Some((engine, hwnd, button, panel, s)) = with(|c| {
+        c.menu_up = true;
+        c.hover = None;
+        c.draw();
+        let r = c.rect(Hit::Power);
+        let p = c.stage.panel();
+        let button = RECT { left: p.left + r.left as i32, top: p.top + r.top as i32, right: p.left + r.right as i32, bottom: p.top + r.bottom as i32 };
+        (c.gfx.engine(), c.hwnd, button, p, c.s)
+    }) else {
+        return;
+    };
+    let ask = |entries: Vec<Entry>| {
+        crate::menu::grow_from(button);
+        // Centred on the button, its bottom just above it (`run` leaves 10 px above `dock_top`).
+        crate::menu::run(&engine, hwnd, entries, (button.left + button.right) / 2, button.top + (4.0 * s) as i32)
+    };
+    // The question comes up where the choice was just clicked: only a fresh click, once it's
+    // fully open, answers it (not the second half of a double-click).
+    let ask_carefully = |entries: Vec<Entry>| {
+        crate::menu::careful();
+        ask(entries)
+    };
+    let picked = ask(Action::ALL.iter().map(|a| Entry::item(a.id(), a.label(), Some(a.glyph()))).collect()).and_then(Action::from_id);
+    let go = picked.filter(|a| match a.question() {
+        None => true,
+        Some(q) => ask_carefully(vec![Entry::Header(q.to_string()), Entry::item(1, a.label(), Some(a.glyph())), Entry::item(2, "Cancel", Some('\u{E711}'))]) == Some(1),
+    });
+    with(|c| c.menu_up = false);
+    if let Some(a) = go {
+        close();
+        a.run();
+        return;
+    }
+    // Dismissed: by a click away from Quick Settings too, it goes; otherwise it's back in front.
+    let inside = |p: POINT| p.x >= panel.left && p.x < panel.right && p.y >= panel.top && p.y < panel.bottom;
+    match crate::menu::last_press_outside() {
+        Some(p) if !inside(p) => close(),
+        _ => unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        },
+    }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_MOUSEMOVE => {
-                let (x, y) = xy(lp);
-                with(|c| c.on_move(x, y));
+                with(|c| {
+                    let (x, y) = c.stage.xy(lp);
+                    c.on_move(x, y)
+                });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
@@ -952,21 +1016,27 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                let (x, y) = xy(lp);
-                with(|c| c.on_down(x, y));
+                with(|c| {
+                    let (x, y) = c.stage.xy(lp);
+                    c.on_down(x, y)
+                });
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
-                let (x, y) = xy(lp);
+                let (x, y) = with(|c| c.stage.xy(lp)).unwrap_or_default();
                 let was_sliding = with(|c| c.sliding.take().is_some()).unwrap_or(false);
                 if was_sliding {
                     let _ = ReleaseCapture();
                     with(|c| c.draw());
                     return LRESULT(0);
                 }
-                if let Some(Some(uri)) = with(|c| c.on_click(x, y, msg == WM_RBUTTONUP)) {
-                    close();
-                    crate::tiles::open_page(uri);
+                match with(|c| c.on_click(x, y, msg == WM_RBUTTONUP)) {
+                    Some(Some(POWER)) => power_menu(),
+                    Some(Some(uri)) => {
+                        close();
+                        crate::tiles::open_page(uri);
+                    }
+                    _ => {}
                 }
                 LRESULT(0)
             }
@@ -974,7 +1044,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
                 let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
-                with(|c| c.on_wheel(p.x as f32, p.y as f32, delta > 0));
+                with(|c| {
+                    let (bx, by) = c.stage.base();
+                    c.on_wheel(p.x as f32 - bx, p.y as f32 - by, delta > 0)
+                });
                 LRESULT(0)
             }
             WM_APP_LIVE => {
@@ -985,7 +1058,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                     let want = if live().brightness.is_some() { 2 } else { 1 };
                     if want != c.sliders.len() {
-                        c.layout();
+                        c.reshape();
                     }
                     c.draw();
                 });
@@ -1002,6 +1075,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == crate::morph::TIMER_SETTLE => {
+                with(|c| c.stage.settle(hwnd));
+                LRESULT(0)
+            }
+            WM_NCHITTEST => match with(|c| c.stage.hit_test(lp)) {
+                Some(Some(r)) => r,
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
+            },
             WM_TIMER if wp.0 == TIMER_HIDE => {
                 let _ = KillTimer(hwnd, TIMER_HIDE);
                 if !is_open() {
@@ -1014,7 +1095,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_ACTIVATE => {
-                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                // Another window came to the front (not its own power menu): it goes.
+                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !with(|c| c.menu_up).unwrap_or(false) {
                     close();
                 }
                 LRESULT(0)
@@ -1053,12 +1135,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     unsafe {
         if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
             let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
-            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|c| (c.hwnd, c.zone))));
-            if let Some((h, zone)) = mine {
+            // (Not while its power menu is up: that menu decides.)
+            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().filter(|c| !c.menu_up).map(|c| (c.zone, c.stage.on_panel(pt)))));
+            if let Some((zone, in_panel)) = mine {
                 let in_zone = pt.x >= zone.left && pt.x < zone.right && pt.y >= zone.top && pt.y < zone.bottom;
-                let mut r = RECT::default();
-                let _ = GetWindowRect(h, &mut r);
-                let in_panel = pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
                 if !in_zone && !in_panel {
                     SetTimer(None, 0, 1, Some(close_soon));
                 }

@@ -358,9 +358,12 @@ unsafe extern "system" fn show_glass(_: HWND, _: u32, id: usize, _: u32) {
     unsafe {
         let _ = KillTimer(None, id);
         let Some((entries, ids)) = READY.with(|r| r.borrow_mut().take()) else { return };
-        let Some((engine, owner, centre_x, dock_top)) = PENDING.with(|p| p.borrow().as_ref().map(|p| (p.engine.clone(), p.owner, p.centre_x, p.dock_top))) else {
+        let Some((engine, owner, centre_x, dock_top, at)) = PENDING.with(|p| p.borrow().as_ref().map(|p| (p.engine.clone(), p.owner, p.centre_x, p.dock_top, p.at))) else {
             return;
         };
+        // It grows out of the icon right-clicked.
+        let half = (20.0 * windows::Win32::UI::HiDpi::GetDpiForWindow(owner).max(96) as f32 / 96.0) as i32;
+        crate::menu::grow_from(RECT { left: at.x - half, top: at.y - half, right: at.x + half, bottom: at.y + half });
         let picked = crate::menu::run(&engine, owner, entries, centre_x, dock_top);
         let Some((path, texts)) = picked.and_then(|i| ids.get(i).cloned()) else {
             PENDING.with(|p| p.borrow_mut().take());

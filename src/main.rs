@@ -32,6 +32,8 @@ mod notes;
 mod ghost;
 mod overflow;
 mod quick;
+mod morph;
+mod power;
 mod trayicon;
 mod settings;
 mod setup;
@@ -463,6 +465,12 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                 }
             });
+            LRESULT(0)
+        }
+        WM_ENDSESSION if wp.0 != 0 => {
+            // Signing out or shutting down (the power button can do it): Windows ends the dock
+            // without its usual way out, so give the taskbar back now.
+            taskbar::apply(false);
             LRESULT(0)
         }
         WM_APP_OPEN_SETUP => {

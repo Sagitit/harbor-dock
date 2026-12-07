@@ -4,7 +4,7 @@
 //! `run` shows the menu and waits (like Windows' TrackPopupMenu) until you pick something or
 //! dismiss it, then returns the id of what you picked.
 
-use crate::gfx::{Engine, Gfx, ms, v2, v3};
+use crate::gfx::{Engine, Gfx, v2};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -39,9 +39,6 @@ const RADIUS: f32 = 8.0;
 const MIN_W: f32 = 220.0;
 const MAX_W: f32 = 420.0;
 
-const RISE_MS: u32 = 200;
-const SINK_MS: u32 = 120;
-const RISE_BY: f32 = 14.0;
 const TIMER_HIDE: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Posted once per screen frame while something in the menu moves (see `crate::frames`).
@@ -219,8 +216,13 @@ struct Menu {
     surface: CompositionDrawingSurface,
     /// Its smooth rounded corners and outline.
     round: crate::gfx::Rounded,
-    ease_in: CubicBezierEasingFunction,
-    ease_out: CubicBezierEasingFunction,
+    /// The panel's contents, and their picture.
+    content: SpriteVisual,
+    brush: CompositionSurfaceBrush,
+    /// Where the window and panel are, and the panel growing out of what was clicked.
+    stage: crate::morph::Stage,
+    /// What was clicked, on screen: the menu grows out of it.
+    from: RECT,
     dwrite: IDWriteFactory,
     entries: Vec<Entry>,
     /// The group unfolded, if any (top-level index).
@@ -229,6 +231,9 @@ struct Menu {
     hover: Option<usize>,
     /// The row held down.
     pressed: Option<usize>,
+    /// Until then a press on a row is ignored: a question asked just after a click mustn't be
+    /// answered by that click's second half (a double-click).
+    deaf_until: Option<std::time::Instant>,
     tracking: bool,
     /// Where it sits.
     place: Place,
@@ -243,11 +248,12 @@ struct Menu {
     /// The content's height once the groups have finished moving.
     content_h: f32,
     scroll: f32,
-    /// The window's place and size as last set (screen pixels).
+    /// The room the panel has (its tallest, with any group open) as last set (screen pixels:
+    /// left, top, width, height). The window also holds what was clicked, so it is bigger.
     win: (i32, i32, i32, i32),
-    /// The panel's top and height as last set (pixels in the window).
+    /// The panel's top and height as last set (pixels in the room).
     shown_px: (i32, i32),
-    /// The part of the window that takes the mouse (width, top, bottom in pixels): the panel.
+    /// The part of the room that takes the mouse once open (width, top, bottom in pixels): the panel.
     region: (i32, i32, i32),
     drops_down: bool,
     open: bool,
@@ -274,6 +280,35 @@ thread_local! {
     static TOGGLED: Cell<Option<usize>> = const { Cell::new(None) };
     /// `run_with` is waiting (a menu is up).
     static RUNNING: Cell<bool> = const { Cell::new(false) };
+    /// What the next menu grows out of (screen pixels), if its caller knows better than `run`.
+    static ORIGIN: Cell<Option<RECT>> = const { Cell::new(None) };
+    /// The next menu asks something that matters: see [`careful`].
+    static CAREFUL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The next menu grows out of `r` (screen pixels): the icon or button clicked. Without it, a
+/// menu above the dock grows out of an icon-sized spot on the dock below it, and one dropping
+/// down from a box out of the box.
+pub fn grow_from(r: RECT) {
+    ORIGIN.with(|o| o.set(Some(r)));
+}
+
+/// The next menu asks something that matters (shut down?): it only takes a press made once it's
+/// fully open and a double-click's time has passed, so a quick second click can't answer it.
+pub fn careful() {
+    CAREFUL.with(|c| c.set(true));
+}
+
+/// An icon-sized spot on the dock below a menu above it, or the box a menu drops down from.
+fn default_origin(place: Place, s: f32) -> RECT {
+    match place {
+        Place::Above { centre_x, bottom } => {
+            let half = (22.0 * s) as i32;
+            let top = bottom + (18.0 * s) as i32;
+            RECT { left: centre_x - half, top, right: centre_x + half, bottom: top + 2 * half }
+        }
+        Place::Dropdown { anchor, .. } => anchor,
+    }
 }
 
 /// Where and when a press outside last closed the menu.
@@ -302,6 +337,12 @@ pub fn run(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, centre_x: i32,
 /// Shows a menu beside a box, leaving the box available to dismiss it.
 pub fn drop_down(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, anchor: RECT, min_w: f32) -> Option<usize> {
     run_with(engine, owner, entries, Place::Dropdown { anchor, min_w }, &mut |_| Reply::Pass)
+}
+
+/// Where the press that just closed the menu was (screen pixels), if one did.
+pub fn last_press_outside() -> Option<POINT> {
+    let last = LAST_OUTSIDE.lock().ok()?;
+    last.filter(|(_, _, at)| at.elapsed().as_millis() < 500).map(|(x, y, _)| POINT { x, y })
 }
 
 /// The menu was just closed by a press inside `r` (screen pixels): the press that closed it
@@ -335,12 +376,19 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
     DONE.with(|d| d.set(None));
     TOGGLED.with(|t| t.set(None));
     let s = unsafe { GetDpiForWindow(owner) }.max(96) as f32 / 96.0;
+    let from = ORIGIN.with(|o| o.take()).unwrap_or_else(|| default_origin(place, s));
+    let careful = CAREFUL.with(|c| c.replace(false));
     let hwnd = with(|m| {
         m.s = s;
+        m.from = from;
         m.entries = entries;
         m.unfolded = None;
         m.hover = None;
         m.pressed = None;
+        m.deaf_until = careful.then(|| {
+            let wait = (unsafe { GetDoubleClickTime() }).max(crate::morph::OPEN_MS);
+            std::time::Instant::now() + std::time::Duration::from_millis(wait as u64)
+        });
         m.scroll = 0.0;
         m.place = place;
         m.glows.clear();
@@ -358,7 +406,7 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         unsafe {
             let _ = KillTimer(m.hwnd, TIMER_HIDE);
         }
-        m.animate(true);
+        m.stage.grow(m.hwnd, &m.gfx.compositor, &m.glass(), true);
         Some(m.hwnd)
     }).flatten()?;
     unsafe {
@@ -419,13 +467,13 @@ fn finish(picked: Option<usize>) {
             return None;
         }
         m.open = false;
-        m.animate(false);
+        m.stage.grow(m.hwnd, &m.gfx.compositor, &m.glass(), false);
         Some(m.hwnd)
     })
     .flatten();
     if let Some(h) = h {
         unsafe {
-            SetTimer(h, TIMER_HIDE, SINK_MS + 10, None);
+            SetTimer(h, TIMER_HIDE, crate::morph::CLOSE_MS + 10, None);
         }
     }
     hook(false);
@@ -488,8 +536,7 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
         let _ = sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0));
         panel.Children().ok()?.InsertAtTop(&sprite).ok()?;
         gfx.root.Children().ok()?.InsertAtTop(&panel).ok()?;
-        let ease_out = c.CreateCubicBezierEasingFunction(v2(0.1, 0.9), v2(0.2, 1.0)).ok()?;
-        let ease_in = c.CreateCubicBezierEasingFunction(v2(0.7, 0.0), v2(1.0, 0.5)).ok()?;
+        let stage = crate::morph::Stage::new(&c).ok()?;
         let dwrite = gfx.dwrite();
         Some(Menu {
             hwnd,
@@ -497,14 +544,17 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             round: crate::gfx::Rounded::new(&panel),
             panel,
             surface,
-            ease_in,
-            ease_out,
+            content: sprite,
+            brush,
+            stage,
+            from: RECT::default(),
             dwrite,
             entries: Vec::new(),
             unfolded: None,
             rows: Vec::new(),
             hover: None,
             pressed: None,
+            deaf_until: None,
             tracking: false,
             place: Place::Above { centre_x: 0, bottom: 0 },
             s: 1.0,
@@ -654,14 +704,17 @@ impl Menu {
             self.drops_down = drops_down;
             self.w = pw as f32 / s;
             self.room = ph as f32 / s;
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE);
+            let room = RECT { left: x, top: y, right: x + pw, bottom: y + ph };
+            let moved = self.stage.place(self.hwnd, self.from, room, room, s);
             if (self.win.2, self.win.3) != (pw, ph) {
                 let _ = self.surface.Resize(SizeInt32 { Width: pw, Height: ph });
             }
-            if self.win != (x, y, pw, ph) {
+            if self.win != (x, y, pw, ph) || moved {
                 self.win = (x, y, pw, ph);
                 self.shown_px = (-1, -1);
             }
+            // Placing the window may have reset what takes the mouse: set it again.
+            self.region = (-1, -1, -1);
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
             let _ = self.round.fit(&self.gfx, &self.panel, RADIUS * s, self.s.max(1.0).round(), edge);
@@ -756,10 +809,12 @@ impl Menu {
         let top = if self.drops_down { 0 } else { ph - h };
         if self.shown_px != (top, h) {
             self.shown_px = (top, h);
-            // Moving it ends the rise it may still be in (only a group clicked straight away).
-            let _ = self.panel.StopAnimation(&HSTRING::from("Offset"));
-            let _ = self.panel.SetOffset(v3(0.0, top as f32, 0.0));
-            let _ = self.panel.SetSize(v2(pw as f32, h as f32));
+            let (x, y) = (self.win.0, self.win.1);
+            self.stage.set_panel(RECT { left: x, top: y + top, right: x + pw, bottom: y + top + h });
+            // Moving it ends the grow it may still be in (only a group clicked straight away).
+            if self.open {
+                self.stage.rest(&self.glass());
+            }
         }
         // While a group moves the region only grows (a frame early is fine: that part is
         // see-through), so the panel is never cut short.
@@ -771,33 +826,32 @@ impl Menu {
         };
         if want != self.region {
             self.region = want;
-            unsafe {
-                let _ = SetWindowRgn(self.hwnd, CreateRectRgn(0, want.1, want.0, want.2), true);
+            // While it grows the whole window shows (the glass is on its way).
+            if self.stage.settled() {
+                self.clip_to_region();
             }
         }
     }
 
-    fn animate(&self, up: bool) {
-        let c = &self.gfx.compositor;
-        // Out of the dock it rises; out of a box it drops down.
-        let by = RISE_BY * self.s * if self.drops_down { -0.7 } else { 1.0 };
-        // From where the panel sits in its window.
-        let base = self.shown_px.0.max(0) as f32;
-        let run = || -> Result<()> {
-            let (from, to, ease, dur) = if up { (base + by, base, &self.ease_out, RISE_MS) } else { (base, base + by, &self.ease_in, SINK_MS) };
-            let a = c.CreateVector3KeyFrameAnimation()?;
-            a.InsertKeyFrame(0.0, v3(0.0, from, 0.0))?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, to, 0.0), ease)?;
-            a.SetDuration(ms(dur))?;
-            self.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
-            let f = c.CreateScalarKeyFrameAnimation()?;
-            f.InsertKeyFrame(0.0, if up { 0.0 } else { 1.0 })?;
-            f.InsertKeyFrameWithEasingFunction(1.0, if up { 1.0 } else { 0.0 }, ease)?;
-            f.SetDuration(ms(dur))?;
-            self.panel.StartAnimation(&HSTRING::from("Opacity"), &f)?;
-            Ok(())
-        };
-        let _ = run();
+    /// Only the panel (`region`) is left in the window.
+    fn clip_to_region(&self) {
+        let (x, y) = (self.win.0, self.win.1);
+        let r = self.region;
+        if r.1 >= 0 {
+            self.stage.clip_to(self.hwnd, RECT { left: x, top: y + r.1, right: x + r.0, bottom: y + r.2 });
+        }
+    }
+
+    /// The layers that move as it opens and closes.
+    fn glass(&self) -> crate::morph::Glass<'_> {
+        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush }
+    }
+
+    /// A mouse message's position, in the room's pixels.
+    fn xy(&self, lp: LPARAM) -> (f32, f32) {
+        let f = self.stage.frame();
+        let (ox, oy) = ((self.win.0 - f.left) as f32, (self.win.1 - f.top) as f32);
+        ((lp.0 & 0xFFFF) as i16 as f32 - ox, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 - oy)
     }
 
     /// Can this row be hovered and clicked?
@@ -1245,24 +1299,24 @@ fn picked_row(p: Option<(usize, bool)>) {
     }
 }
 
-fn xy(lp: LPARAM) -> (f32, f32) {
-    ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
-}
-
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_MOUSEMOVE => {
-                let (x, y) = xy(lp);
-                with(|m| m.on_move(x, y));
+                with(|m| {
+                    let (x, y) = m.xy(lp);
+                    m.on_move(x, y)
+                });
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
-                let (x, y) = xy(lp);
-                let mut pt = POINT { x: x as i32, y: y as i32 };
+                let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
-                with(|m| m.scroll_wheel(delta, pt.x as f32, pt.y as f32));
+                with(|m| {
+                    let (x, y) = m.xy(LPARAM((((pt.y as u16 as u32) << 16) | pt.x as u16 as u32) as isize));
+                    m.scroll_wheel(delta, x, y)
+                });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
@@ -1275,16 +1329,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-                let (x, y) = xy(lp);
                 with(|m| {
-                    m.pressed = m.hit(x, y);
+                    let (x, y) = m.xy(lp);
+                    m.pressed = if m.deaf_until.is_some_and(|t| std::time::Instant::now() < t) { None } else { m.hit(x, y) };
                     m.draw();
                 });
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
-                let (x, y) = xy(lp);
                 let picked = with(|m| {
+                    let (x, y) = m.xy(lp);
                     // Only a row pressed and let go on (rows move while a group unfolds).
                     let down = m.pressed.take();
                     let p = m.hit(x, y).filter(|&r| Some(r) == down).and_then(|r| m.press(r));
@@ -1302,6 +1356,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == crate::morph::TIMER_SETTLE => {
+                let _ = KillTimer(hwnd, crate::morph::TIMER_SETTLE);
+                with(|m| m.clip_to_region());
+                LRESULT(0)
+            }
+            WM_NCHITTEST => match with(|m| m.stage.hit_test(lp)) {
+                Some(Some(r)) => r,
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
+            },
             WM_TIMER if wp.0 == TIMER_HIDE => {
                 let _ = KillTimer(hwnd, TIMER_HIDE);
                 if !with(|m| m.open).unwrap_or(false) {
@@ -1324,6 +1387,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     VK_DOWN => {
                         with(|m| m.step(1));
                     }
+                    // A careful menu is only answered by a fresh Enter or Space, once it's fully
+                    // open: not a key held down from before (repeating), and not the arrows.
+                    VK_RIGHT | VK_LEFT if with(|m| m.deaf_until.is_some()).unwrap_or(false) => {}
+                    VK_RETURN | VK_SPACE
+                        if with(|m| m.deaf_until.is_some_and(|t| lp.0 & (1 << 30) != 0 || std::time::Instant::now() < t)).unwrap_or(false) => {}
                     VK_RETURN | VK_SPACE | VK_RIGHT | VK_LEFT => {
                         picked_row(with(|m| m.hover.filter(|&r| m.visible(r, &m.placed(false).0)).and_then(|r| m.press(r))).flatten());
                     }
@@ -1361,10 +1429,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     unsafe {
         if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
             let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
-            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|m| (m.hwnd, m.region))));
-            if let Some((h, region)) = mine {
-                let mut r = RECT::default();
-                let _ = GetWindowRect(h, &mut r);
+            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|m| (m.win, m.region))));
+            if let Some((win, region)) = mine {
+                let mut r = RECT { left: win.0, top: win.1, right: win.0 + win.2, bottom: win.1 + win.3 };
                 // Only the panel is the menu: the rest of its window is see-through.
                 if region.1 >= 0 {
                     (r.top, r.bottom) = (r.top + region.1, r.top + region.2);
@@ -1428,11 +1495,9 @@ mod tests {
         menu.place = Place::Dropdown { anchor, min_w: 240.0 };
         menu.entries = (1..=9).map(|id| Entry::tick(id, "Option", false)).collect();
         let layout = menu.layout();
-        let mut actual = RECT::default();
-        let measured = unsafe { GetWindowRect(menu.hwnd, &mut actual) };
+        let actual = RECT { left: menu.win.0, top: menu.win.1, right: menu.win.0 + menu.win.2, bottom: menu.win.1 + menu.win.3 };
         let _ = unsafe { DestroyWindow(menu.hwnd) };
         assert!(layout);
-        measured.unwrap();
         assert!(actual.bottom <= anchor.top);
         assert!(actual.top >= mi.rcWork.top);
     }

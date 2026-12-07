@@ -1,7 +1,7 @@
 //! The tray overflow: the small acrylic panel above the dock's "^" button with the tray icons
 //! Windows doesn't show next to the clock, like the taskbar's "Show hidden icons".
 
-use crate::gfx::{Engine, Gfx, ms, v2, v3};
+use crate::gfx::{Engine, Gfx, v2};
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -29,8 +29,6 @@ const TIP_H: f32 = 30.0;
 const MAX_COLS: usize = 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const RISE_MS: u32 = 240;
-const SINK_MS: u32 = 150;
 const TIMER_HIDE: usize = 1;
 /// Watches an app's right-click menu, so the panel stays while the menu is up.
 const TIMER_MENU: usize = 2;
@@ -43,12 +41,16 @@ struct Overflow {
     panel: ContainerVisual,
     /// Its smooth rounded corners and outline.
     round: crate::gfx::Rounded,
-    ease_in: CubicBezierEasingFunction,
-    ease_out: CubicBezierEasingFunction,
+    /// Where the window and panel are, and the panel growing out of the "^" button.
+    stage: crate::morph::Stage,
+    /// The "^" button on screen: the panel grows out of it.
+    from: RECT,
     /// Shown, and not on its way out.
     open: bool,
     surface: CompositionDrawingSurface,
-    _sprite: SpriteVisual,
+    /// The contents, and their picture.
+    content: SpriteVisual,
+    brush: CompositionSurfaceBrush,
     dwrite: IDWriteFactory,
     icons: Vec<crate::tray::Shown>,
     hover: Option<usize>,
@@ -88,12 +90,12 @@ pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|o| o.open)))
 }
 
-/// The "^" button was clicked.
-pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
+/// The "^" button was clicked. The panel grows out of `from`, the button on screen.
+pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
     if is_open() {
         close();
     } else {
-        open(engine, zone, dock_top);
+        open(engine, zone, dock_top, from);
     }
 }
 
@@ -108,7 +110,7 @@ pub fn refresh() {
                 }
                 return;
             }
-            o.layout();
+            o.reshape();
             o.draw();
         });
     }
@@ -129,13 +131,13 @@ pub fn close() {
         unsafe {
             let _ = KillTimer(o.hwnd, TIMER_MENU);
         }
-        o.animate(false);
+        o.stage.grow(o.hwnd, &o.gfx.compositor, &o.glass(), false);
         Some(o.hwnd)
     })
     .flatten();
     if let Some(h) = h {
         unsafe {
-            SetTimer(h, TIMER_HIDE, SINK_MS + 10, None);
+            SetTimer(h, TIMER_HIDE, crate::morph::CLOSE_MS + 10, None);
         }
     }
     hook(false);
@@ -143,7 +145,7 @@ pub fn close() {
     crate::tray::changed();
 }
 
-fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
+fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT) {
     let icons = hidden_icons();
     if icons.is_empty() {
         return;
@@ -155,6 +157,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
     let hwnd = with(|o| {
         o.icons = icons;
         o.zone = zone;
+        o.from = from;
         o.dock_top = dock_top;
         o.hover = None;
         o.pressed = None;
@@ -164,7 +167,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32) {
         unsafe {
             let _ = KillTimer(o.hwnd, TIMER_HIDE);
         }
-        o.animate(true);
+        o.stage.grow(o.hwnd, &o.gfx.compositor, &o.glass(), true);
         o.hwnd
     });
     let Some(hwnd) = hwnd else { return };
@@ -233,19 +236,19 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
         let _ = sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0));
         panel.Children().ok()?.InsertAtTop(&sprite).ok()?;
         gfx.root.Children().ok()?.InsertAtTop(&panel).ok()?;
-        let ease_out = c.CreateCubicBezierEasingFunction(v2(0.1, 0.9), v2(0.2, 1.0)).ok()?;
-        let ease_in = c.CreateCubicBezierEasingFunction(v2(0.7, 0.0), v2(1.0, 0.5)).ok()?;
+        let stage = crate::morph::Stage::new(&c).ok()?;
         let dwrite = gfx.dwrite();
         Some(Overflow {
             hwnd,
             gfx,
             round: crate::gfx::Rounded::new(&panel),
             panel,
-            ease_in,
-            ease_out,
+            stage,
+            from: RECT::default(),
             open: false,
             surface,
-            _sprite: sprite,
+            content: sprite,
+            brush,
             dwrite,
             icons: Vec::new(),
             hover: None,
@@ -265,8 +268,14 @@ fn create(engine: &Rc<Engine>) -> Option<Overflow> {
 }
 
 impl Overflow {
-    /// Sizes the panel for its icons and puts it centred above the "^" button.
-    fn layout(&mut self) {
+    /// The layers that move as it opens and closes.
+    fn glass(&self) -> crate::morph::Glass<'_> {
+        crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush }
+    }
+
+    /// Sizes the panel for its icons and puts it centred above the "^" button, in a window that
+    /// also holds the button it grows from. Returns true if the window moved.
+    fn layout(&mut self) -> bool {
         unsafe {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(MonitorFromRect(&self.zone, MONITOR_DEFAULTTONEAREST), &mut mi);
@@ -283,40 +292,25 @@ impl Overflow {
             let centre = (self.zone.left + self.zone.right) / 2;
             let x = crate::gfx::fit(centre - w / 2, screen.left + 4, screen.right - w - 4);
             let y = self.dock_top - (10.0 * s) as i32 - h;
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            let moved = self.stage.place(self.hwnd, self.from, panel, panel, s);
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
-            self.dress(w as f32, h as f32);
+            let (dark, _) = crate::settings::theme();
+            let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
+            let _ = self.round.fit(&self.gfx, &self.panel, RADIUS * s, s.max(1.0).round(), edge);
+            moved
         }
     }
 
-    /// Fits the glass's rounded corners and outline to the panel's size.
-    fn dress(&mut self, w: f32, h: f32) {
-        let r = RADIUS * self.s;
-        let _ = self.panel.SetSize(v2(w, h));
-        let (dark, _) = crate::settings::theme();
-        let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-        let _ = self.round.fit(&self.gfx, &self.panel, r, self.s.max(1.0).round(), edge);
-    }
-
-    /// Rises out of the dock (`true`) or sinks back into it.
-    fn animate(&self, up: bool) {
-        let c = &self.gfx.compositor;
-        let (_, h) = self.size();
-        let run = || -> Result<()> {
-            let (from, to, ease, dur) = if up { (h, 0.0, &self.ease_out, RISE_MS) } else { (0.0, h, &self.ease_in, SINK_MS) };
-            let a = c.CreateVector3KeyFrameAnimation()?;
-            a.InsertKeyFrame(0.0, v3(0.0, from, 0.0))?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, to, 0.0), ease)?;
-            a.SetDuration(ms(dur))?;
-            self.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
-            let f = c.CreateScalarKeyFrameAnimation()?;
-            f.InsertKeyFrame(0.0, if up { 0.0 } else { 1.0 })?;
-            f.InsertKeyFrameWithEasingFunction(1.0, if up { 1.0 } else { 0.0 }, ease)?;
-            f.SetDuration(ms(if up { dur * 2 / 3 } else { dur }))?;
-            self.panel.StartAnimation(&HSTRING::from("Opacity"), &f)?;
-            Ok(())
-        };
-        let _ = run();
+    /// The icons changed while open: still growing, it grows on to the new size from where it
+    /// is; otherwise it's put there.
+    fn reshape(&mut self) {
+        let moved = self.layout();
+        if self.stage.moving() && !moved {
+            self.stage.grow(self.hwnd, &self.gfx.compositor, &self.glass(), true);
+        } else {
+            self.stage.rest(&self.glass());
+        }
     }
 
     fn grid_left(&self, w: f32) -> f32 {
@@ -331,12 +325,10 @@ impl Overflow {
         D2D_RECT_F { left: l, top: t, right: l + CELL * s, bottom: t + CELL * s }
     }
 
+    /// The panel size, open (pixels).
     fn size(&self) -> (f32, f32) {
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rc);
-        }
-        ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32)
+        let r = self.stage.panel();
+        ((r.right - r.left) as f32, (r.bottom - r.top) as f32)
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
@@ -457,23 +449,16 @@ impl Overflow {
     fn cell_screen(&self, i: usize) -> POINT {
         let (w, _) = self.size();
         let r = self.cell_rect(i, w);
-        let mut p = POINT { x: ((r.left + r.right) / 2.0) as i32, y: ((r.top + r.bottom) / 2.0) as i32 };
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut p);
-        }
-        p
+        let panel = self.stage.panel();
+        POINT { x: panel.left + ((r.left + r.right) / 2.0) as i32, y: panel.top + ((r.top + r.bottom) / 2.0) as i32 }
     }
-}
-
-fn xy(lp: LPARAM) -> (f32, f32) {
-    ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_MOUSEMOVE => {
-                let (x, y) = xy(lp);
+                let (x, y) = with(|o| o.stage.xy(lp)).unwrap_or_default();
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 with(|o| {
@@ -511,7 +496,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-                let (x, y) = xy(lp);
+                let (x, y) = with(|o| o.stage.xy(lp)).unwrap_or_default();
                 with(|o| {
                     o.pressed = o.hit(x, y);
                     if msg == WM_LBUTTONDOWN && o.pressed.is_some() {
@@ -532,9 +517,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 .flatten();
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                let mut r = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut r);
-                let outside = pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom;
+                let outside = !with(|o| o.stage.on_panel(pt)).unwrap_or(false);
                 crate::ghost::drop(outside);
                 if let (Some(key), true) = (key, outside) {
                     crate::tray::set_promoted(&key, true);
@@ -550,7 +533,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let _ = ReleaseCapture();
                     with(|o| o.down = None);
                 }
-                let (x, y) = xy(lp);
+                let (x, y) = with(|o| o.stage.xy(lp)).unwrap_or_default();
                 // Close first, so the app's window or menu that opens next gets the front.
                 let target = with(|o| {
                     let hit = o.hit(x, y).filter(|&i| o.pressed == Some(i));
@@ -564,9 +547,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         // which stays until the menu is done.
                         let found = with(|o| {
                             o.menu_pid = crate::tray::owner_pid(&key);
-                            let mut r = RECT::default();
-                            let _ = GetWindowRect(o.hwnd, &mut r);
-                            (o.gfx.engine(), o.hwnd, r.top)
+                            (o.gfx.engine(), o.hwnd, o.stage.panel().top)
                         });
                         if let Some((engine, owner, top)) = found {
                             crate::traymenu::right_click(&engine, owner, &key, at, at.x, top);
@@ -600,6 +581,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == crate::morph::TIMER_SETTLE => {
+                with(|o| o.stage.settle(hwnd));
+                LRESULT(0)
+            }
+            WM_NCHITTEST => match with(|o| o.stage.hit_test(lp)) {
+                Some(Some(r)) => r,
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
+            },
             WM_TIMER if wp.0 == TIMER_HIDE => {
                 let _ = KillTimer(hwnd, TIMER_HIDE);
                 if !is_open() {
@@ -655,12 +644,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     unsafe {
         if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
             let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
-            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|o| (o.hwnd, o.zone))));
-            if let Some((h, zone)) = mine {
+            let mine = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|o| (o.zone, o.stage.on_panel(pt)))));
+            if let Some((zone, in_panel)) = mine {
                 let in_zone = pt.x >= zone.left && pt.x < zone.right && pt.y >= zone.top && pt.y < zone.bottom;
-                let mut r = RECT::default();
-                let _ = GetWindowRect(h, &mut r);
-                let in_panel = pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
                 if !in_zone && !in_panel {
                     SetTimer(None, 0, 1, Some(close_soon));
                 }
