@@ -28,16 +28,22 @@ use windows::core::*;
 const STRIP_PX: f32 = 3.0;
 const MAX_STRIPS: usize = 360;
 /// Length of the whole effect.
-const DURATION_MS: u32 = 480;
+fn duration_ms() -> u32 {
+    crate::motion::ms(480, crate::motion::Kind::Lamp)
+}
 /// Share of the effect spent bending before the slide starts.
 const BEND: f32 = 0.35;
 /// Share of the way down (window top to icon) before the sides start curving in.
 const NECK_FROM: f32 = 0.3;
 /// After a restore: how long the effect's last frame takes to fade into the real window.
-const HANDOFF_MS: u32 = 110;
+fn handoff_ms() -> u32 {
+    crate::motion::ms(110, crate::motion::Kind::Lamp)
+}
 /// How long the effect's last frame stays fully over a restored window before it fades: some
 /// apps (Steam and other web-based ones) show black for a moment while they redraw.
-const HOLD_MS: u32 = 140;
+fn hold_ms() -> u32 {
+    crate::motion::ms(140, crate::motion::Kind::Lamp)
+}
 const TIMER_DONE: usize = 1;
 const TIMER_HIDE: usize = 2;
 /// A restore under the backdrop: bring the window back now (the cover is on the screen).
@@ -921,13 +927,13 @@ pub fn on_timer(hwnd: HWND, id: usize) {
                 if let Ok(fade) = lamp.gfx.compositor.CreateScalarKeyFrameAnimation() {
                     let _ = fade.InsertKeyFrame(0.0, 1.0);
                     let _ = fade.InsertKeyFrame(1.0, 0.0);
-                    let _ = fade.SetDuration(ms(HANDOFF_MS));
+                    let _ = fade.SetDuration(ms(handoff_ms()));
                     let _ = lamp.gfx.root.StartAnimation(&HSTRING::from("Opacity"), &fade);
                 }
             });
             unsafe {
                 let _ = KillTimer(hwnd, TIMER_FRESH);
-                SetTimer(hwnd, TIMER_HIDE, HANDOFF_MS + 40, None);
+                SetTimer(hwnd, TIMER_HIDE, handoff_ms() + 40, None);
             }
             return;
         }
@@ -953,9 +959,9 @@ pub fn on_timer(hwnd: HWND, id: usize) {
                         let c = &lamp.gfx.compositor;
                         if let Ok(fade) = c.CreateScalarKeyFrameAnimation() {
                             let _ = fade.InsertKeyFrame(0.0, 1.0);
-                            let _ = fade.InsertKeyFrame(HOLD_MS as f32 / (HOLD_MS + HANDOFF_MS) as f32, 1.0);
+                            let _ = fade.InsertKeyFrame(hold_ms() as f32 / (hold_ms() + handoff_ms()) as f32, 1.0);
                             let _ = fade.InsertKeyFrame(1.0, 0.0);
-                            let _ = fade.SetDuration(ms(HOLD_MS + HANDOFF_MS));
+                            let _ = fade.SetDuration(ms(hold_ms() + handoff_ms()));
                             let _ = lamp.gfx.root.StartAnimation(&HSTRING::from("Opacity"), &fade);
                         }
                     }
@@ -963,7 +969,7 @@ pub fn on_timer(hwnd: HWND, id: usize) {
             });
         }
         unsafe {
-            SetTimer(hwnd, TIMER_HIDE, if restored { HOLD_MS + HANDOFF_MS + 40 } else { 20 }, None);
+            SetTimer(hwnd, TIMER_HIDE, if restored { hold_ms() + handoff_ms() + 40 } else { 20 }, None);
         }
         return;
     }
@@ -1473,7 +1479,7 @@ impl Lamp {
             strip.SetSize(e)?;
             strip.SetScale(z)?;
             for (prop, anim) in [("Offset", offset.cast::<CompositionAnimation>()?), ("Scale", size.cast::<CompositionAnimation>()?), ("Size", extent.cast::<CompositionAnimation>()?)] {
-                anim.cast::<KeyFrameAnimation>()?.SetDuration(ms(DURATION_MS))?;
+                anim.cast::<KeyFrameAnimation>()?.SetDuration(ms(duration_ms()))?;
                 strip.StartAnimation(&HSTRING::from(prop), &anim)?;
             }
             kids.InsertAtTop(&strip)?;
@@ -1573,7 +1579,7 @@ impl Lamp {
             show.InsertKeyFrame(0.0, 0.0)?;
             show.InsertKeyFrameWithEasingFunction(0.985, 0.0, &linear)?;
             show.InsertKeyFrameWithEasingFunction(1.0, 1.0, &linear)?;
-            show.SetDuration(ms(DURATION_MS))?;
+            show.SetDuration(ms(duration_ms()))?;
             sharp.StartAnimation(&HSTRING::from("Opacity"), &show)?;
             kids.InsertAtTop(&sharp)?;
             *self.sharp.borrow_mut() = Some(sharp);
@@ -1601,10 +1607,10 @@ impl Lamp {
             fade.InsertKeyFrame(0.08, 1.0)?;
             fade.InsertKeyFrame(1.0, 1.0)?;
         }
-        fade.SetDuration(ms(DURATION_MS))?;
+        fade.SetDuration(ms(duration_ms()))?;
         self.gfx.root.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
         unsafe {
-            SetTimer(self.hwnd, TIMER_DONE, DURATION_MS + 30, None);
+            SetTimer(self.hwnd, TIMER_DONE, duration_ms() + 30, None);
         }
         Ok(picture)
     }

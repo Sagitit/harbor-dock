@@ -139,7 +139,7 @@ pub fn close() {
     .flatten();
     if let Some(h) = h {
         unsafe {
-            SetTimer(h, TIMER_HIDE, crate::morph::CLOSE_MS + 10, None);
+            SetTimer(h, TIMER_HIDE, crate::morph::close_ms() + 10, None);
         }
     }
     hook(false);

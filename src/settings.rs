@@ -36,12 +36,13 @@ const NAV_W: f32 = 280.0;
 const ENTER_MS: f32 = 340.0;
 const ENTER_STAGGER_MS: f32 = 24.0;
 
-const PAGES: [(&str, &str); 6] = [
+const PAGES: [(&str, &str); 7] = [
     ("\u{E771}", "Appearance"),
     ("\u{E713}", "Behaviour"),
     ("\u{E823}", "Clock & tray"),
     ("\u{E945}", "Animations"),
     ("\u{E7F4}", "Displays"),
+    ("\u{E9E9}", "Quick Settings"),
     ("\u{E946}", "About"),
 ];
 
@@ -75,6 +76,9 @@ const MARK_COLORS: [(&str, &str, &str); 7] = [
     ("purple", "Purple", "#BF5AF2FF"),
     ("yellow", "Yellow", "#FFD60AFF"),
 ];
+
+/// The dock's outline: (choice, label, setting).
+const OUTLINES: [(&str, &str, &str); 3] = [("none", "None", "#FFFFFF00"), ("subtle", "Subtle", "#FFFFFF2E"), ("bright", "Bright", "#FFFFFF73")];
 
 /// Which of `presets` the setting `value` is ("custom" when none).
 fn preset(presets: &[(&str, &str, &str)], value: &str) -> String {
@@ -226,12 +230,34 @@ pub(crate) fn palette(dark: bool, accent: D2D1_COLOR_F) -> Pal {
 pub fn theme() -> (bool, D2D1_COLOR_F) {
     let ui = UISettings::new().ok();
     let dark = ui.as_ref().and_then(|u| u.GetColorValue(UIColorType::Background).ok()).is_none_or(|c| c.R < 128);
+    (dark, accent_for(ui.as_ref(), dark))
+}
+
+fn accent_for(ui: Option<&UISettings>, dark: bool) -> D2D1_COLOR_F {
     let kind = if dark { UIColorType::AccentLight2 } else { UIColorType::AccentDark1 };
-    let accent = ui
-        .and_then(|u| u.GetColorValue(kind).ok())
+    ui.and_then(|u| u.GetColorValue(kind).ok())
         .map(|c| rgba(c.R as f32 / 255.0, c.G as f32 / 255.0, c.B as f32 / 255.0, 1.0))
-        .unwrap_or(if dark { rgba(0.6, 0.85, 1.0, 1.0) } else { rgba(0.0, 0.37, 0.72, 1.0) });
-    (dark, accent)
+        .unwrap_or(if dark { rgba(0.6, 0.85, 1.0, 1.0) } else { rgba(0.0, 0.37, 0.72, 1.0) })
+}
+
+/// The "icon_theme" setting: 0 = follow Windows, 1 = light, 2 = dark.
+static ICON_THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_icon_theme(v: &str) {
+    let n = match v.trim().to_ascii_lowercase().as_str() {
+        "light" => 1,
+        "dark" => 2,
+        _ => 0,
+    };
+    ICON_THEME.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Like [`theme`], for drawing the dock's icons: light or dark as the "icon_theme" setting says.
+pub fn icon_theme() -> (bool, D2D1_COLOR_F) {
+    match ICON_THEME.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => theme(),
+        n => (n == 2, accent_for(UISettings::new().ok().as_ref(), n == 2)),
+    }
 }
 
 pub(crate) fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
@@ -481,6 +507,13 @@ impl Settings {
             "auto_update" => c.auto_update,
             "bounce_on_launch" => c.bounce_on_launch,
             "only_this_display_apps" => c.only_this_display_apps,
+            "qs_brightness" => c.qs_brightness,
+            "qs_brightness_all" => c.qs_brightness_all,
+            "qs_volume" => c.qs_volume,
+            "qs_mic" => c.qs_mic,
+            "qs_devices" => c.qs_devices,
+            "qs_battery" => c.qs_battery,
+            "reduce_motion" => c.reduce_motion,
             _ => false,
         }
     }
@@ -503,6 +536,13 @@ impl Settings {
             "auto_update" => c.auto_update = v,
             "bounce_on_launch" => c.bounce_on_launch = v,
             "only_this_display_apps" => c.only_this_display_apps = v,
+            "reduce_motion" => c.reduce_motion = v,
+            "qs_brightness" => c.qs_brightness = v,
+            "qs_brightness_all" => c.qs_brightness_all = v,
+            "qs_volume" => c.qs_volume = v,
+            "qs_mic" => c.qs_mic = v,
+            "qs_devices" => c.qs_devices = v,
+            "qs_battery" => c.qs_battery = v,
             "startup" => {
                 crate::dock::set_startup(v);
                 self.startup = v;
@@ -530,6 +570,13 @@ impl Settings {
             "bottom_margin" => c.bottom_margin,
             "animation_ms" => c.animation_ms as f32,
             "auto_hide_delay_ms" => c.auto_hide_delay_ms as f32,
+            "tip_delay_ms" => c.tip_delay_ms as f32,
+            "anim_speed" => c.anim_speed,
+            "popup_speed" => c.popup_speed,
+            "lamp_speed" => c.lamp_speed,
+            "preview_speed" => c.preview_speed,
+            "padding" => c.padding,
+            "background_opacity" => (crate::config::parse_color(&c.background_color, (0, 0, 0, 0x66)).3 as f32 * 100.0 / 255.0).round(),
             _ => 0.0,
         }
     }
@@ -551,6 +598,19 @@ impl Settings {
             "bottom_margin" => c.bottom_margin = v,
             "animation_ms" => c.animation_ms = v as u32,
             "auto_hide_delay_ms" => c.auto_hide_delay_ms = v as u32,
+            "tip_delay_ms" => c.tip_delay_ms = v as u32,
+            "anim_speed" => c.anim_speed = v,
+            "popup_speed" => c.popup_speed = v,
+            "lamp_speed" => c.lamp_speed = v,
+            "preview_speed" => c.preview_speed = v,
+            "padding" => c.padding = v,
+            "background_opacity" => {
+                // Only for a colour background (the system and liquid ones have their own).
+                let (r, g, b, _) = crate::config::parse_color(&c.background_color, (0x1C, 0x1C, 0x1E, 0x66));
+                if c.background_color.trim().starts_with('#') {
+                    c.background_color = format!("#{r:02X}{g:02X}{b:02X}{:02X}", (v.clamp(0.0, 100.0) * 2.55).round() as u8);
+                }
+            }
             _ => {}
         }
     }
@@ -570,10 +630,22 @@ impl Settings {
                 "none" | "off" | "hidden" => "none".into(),
                 _ => "dot".into(),
             },
-            "background" => BACKGROUNDS
-                .iter()
-                .find(|b| b.2.eq_ignore_ascii_case(c.background_color.trim()))
-                .map_or("custom".into(), |b| b.0.to_string()),
+            // A colour preset is still that preset at another opacity.
+            "background" => {
+                let rgb = |v: &str| {
+                    let v = v.trim();
+                    if v.starts_with('#') { v.get(..7).unwrap_or(v).to_ascii_uppercase() } else { v.to_ascii_lowercase() }
+                };
+                BACKGROUNDS.iter().find(|b| rgb(b.2) == rgb(&c.background_color)).map_or("custom".into(), |b| b.0.to_string())
+            }
+            "border" => {
+                if crate::config::parse_color(&c.border_color, (255, 255, 255, 0x2E)).3 == 0 { "none".into() } else { preset(&OUTLINES, &c.border_color) }
+            }
+            "icon_theme" => match c.icon_theme.trim().to_ascii_lowercase().as_str() {
+                "light" => "light".into(),
+                "dark" => "dark".into(),
+                _ => "auto".into(),
+            },
             "display" => {
                 let d = c.display.trim().to_lowercase();
                 if d == "all" || d.parse::<usize>().is_ok_and(|n| n >= 1 && n <= self.displays.len()) { d } else { "main".into() }
@@ -600,7 +672,12 @@ impl Settings {
                 self.cfg.background_color = b.2.into();
                 self.cfg.background_blur = b.3;
             }
+            "border" => {
+                let Some(t) = OUTLINES.iter().find(|t| t.0 == v) else { return };
+                self.cfg.border_color = t.2.into();
+            }
             "display" => self.cfg.display = v.into(),
+            "icon_theme" => self.cfg.icon_theme = v.into(),
             _ => return,
         }
         self.save(false);
@@ -653,6 +730,97 @@ impl Settings {
     // ------------------------------------------------------------------ pages
 
     fn sections(&self) -> Vec<Section> {
+        let mut sections = self.page_sections();
+        // Every page of settings ends with a way back to how they started.
+        if self.page < PAGES.len() - 1 {
+            sections.push(Section {
+                header: None,
+                rows: vec![row("reset", "\u{E777}", "Reset this page", "Put the settings on this page back to how they started", Kind::Button("Reset"))],
+            });
+        }
+        sections
+    }
+
+    /// Puts the settings on the open page back to how they started (asking first).
+    fn reset_page(&mut self) {
+        let name = PAGES[self.page].1;
+        let ask = HSTRING::from(format!("Put the {name} settings back to how they started?"));
+        if unsafe { MessageBoxW(self.hwnd, &ask, w!("Harbor Dock"), MB_YESNO | MB_ICONQUESTION) } != IDYES {
+            return;
+        }
+        let d = Config::default();
+        let c = &mut self.cfg;
+        match self.page {
+            0 => {
+                c.icon_size = d.icon_size;
+                c.magnification = d.magnification;
+                c.magnify_range = d.magnify_range;
+                c.icon_style = d.icon_style;
+                c.icon_theme = d.icon_theme;
+                c.icon_shape = d.icon_shape;
+                c.icon_background = d.icon_background;
+                c.indicator_style = d.indicator_style;
+                c.indicator_color = d.indicator_color;
+                c.background_color = d.background_color;
+                c.background_blur = d.background_blur;
+                c.border_color = d.border_color;
+                c.corner_radius = d.corner_radius;
+                c.spacing = d.spacing;
+                c.padding = d.padding;
+                c.bottom_margin = d.bottom_margin;
+                c.show_labels = d.show_labels;
+                c.liquid_blur = d.liquid_blur;
+                c.liquid_vivid = d.liquid_vivid;
+                c.liquid_bend = d.liquid_bend;
+                c.liquid_rim = d.liquid_rim;
+                c.liquid_dark = d.liquid_dark;
+            }
+            1 => {
+                c.auto_hide = d.auto_hide;
+                c.smart_hide = d.smart_hide;
+                c.auto_hide_delay_ms = d.auto_hide_delay_ms;
+                c.hide_in_fullscreen = d.hide_in_fullscreen;
+                c.show_running_apps = d.show_running_apps;
+                c.window_previews = d.window_previews;
+                c.preview_title_size = d.preview_title_size;
+                c.preview_title_bold = d.preview_title_bold;
+                c.oled_care = d.oled_care;
+            }
+            2 => {
+                c.status_area = d.status_area;
+                c.clock_seconds = d.clock_seconds;
+                c.tip_delay_ms = d.tip_delay_ms;
+                c.hide_taskbar = d.hide_taskbar;
+            }
+            3 => {
+                c.magic_lamp = d.magic_lamp;
+                c.bounce_on_launch = d.bounce_on_launch;
+                c.reduce_motion = d.reduce_motion;
+                c.animation_ms = d.animation_ms;
+                c.anim_speed = d.anim_speed;
+                c.popup_speed = d.popup_speed;
+                c.lamp_speed = d.lamp_speed;
+                c.preview_speed = d.preview_speed;
+            }
+            4 => {
+                c.display = d.display;
+                c.only_this_display_apps = d.only_this_display_apps;
+            }
+            5 => {
+                c.qs_brightness = d.qs_brightness;
+                c.qs_brightness_all = d.qs_brightness_all;
+                c.qs_volume = d.qs_volume;
+                c.qs_mic = d.qs_mic;
+                c.qs_devices = d.qs_devices;
+                c.qs_battery = d.qs_battery;
+            }
+            _ => return,
+        }
+        self.save(false);
+        self.enter_page();
+    }
+
+    fn page_sections(&self) -> Vec<Section> {
         use Kind::*;
         let px = |min: f32, max: f32| Slider { min, max, step: 1.0, unit: " px", decimals: 0 };
         match self.page {
@@ -678,8 +846,15 @@ impl Settings {
                                 "icon_style",
                                 "\u{E7F7}",
                                 "Icon style",
-                                "How the tiles are drawn. They follow Windows' light or dark mode",
+                                "How the tiles are drawn",
                                 Choice(crate::gfx::IconStyle::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
+                            ),
+                            row(
+                                "icon_theme",
+                                "\u{E793}",
+                                "Icon theme",
+                                "Draw the icons for light or dark mode, or follow Windows",
+                                Choice(vec![("auto".into(), "Follow Windows".into()), ("light".into(), "Light".into()), ("dark".into(), "Dark".into())]),
                             ),
                             Row {
                                 enabled: !freeform,
@@ -704,7 +879,19 @@ impl Settings {
                                 ..row("indicator_color", "\u{E790}", "Mark colour", "", Choice(choices(&MARK_COLORS, &self.get_choice("indicator_color"))))
                             },
                             row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock. Liquid glass bends it, and doesn't show in screenshots", Choice(backgrounds)),
+                            Row {
+                                enabled: self.cfg.background_color.trim().starts_with('#'),
+                                ..row(
+                                    "background_opacity",
+                                    "\u{E706}",
+                                    "Background opacity",
+                                    "Lower lets more of what's behind the dock show through",
+                                    Slider { min: 0.0, max: 100.0, step: 1.0, unit: " %", decimals: 0 },
+                                )
+                            },
+                            row("border", "\u{E81E}", "Outline", "The thin line around the dock", Choice(choices(&OUTLINES, &self.get_choice("border")))),
                             row("corner_radius", "\u{E81E}", "Corner roundness", "", px(0.0, 40.0)),
+                            row("padding", "\u{E740}", "Dock thickness", "Space between the icons and the dock's edge", px(0.0, 30.0)),
                             row("spacing", "\u{E7C4}", "Space between icons", "", px(0.0, 30.0)),
                             row("bottom_margin", "\u{E740}", "Gap below the dock", "Distance from the bottom of the screen", px(0.0, 60.0)),
                             row("show_labels", "\u{E8EC}", "Show app names", "Show the name above the icon under the mouse", Toggle),
@@ -770,6 +957,7 @@ impl Settings {
                     rows: vec![
                         row("status_area", "\u{E823}", "Show clock and tray icons", "Time, date, tray icons, network, sound and battery at the right end of the dock", Toggle),
                         row("clock_seconds", "\u{E916}", "Show seconds", "The clock shows seconds too", Toggle),
+                        row("tip_delay_ms", "\u{E823}", "Label delay", "How long to rest the mouse on the clock or a tray icon before its label shows", Slider { min: 0.0, max: 2000.0, step: 50.0, unit: " ms", decimals: 0 }),
                         row("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "It comes back when you quit Harbor Dock", Toggle),
                     ],
                 },
@@ -784,14 +972,33 @@ impl Settings {
                     )],
                 },
             ],
-            3 => vec![Section {
-                header: None,
-                rows: vec![
-                    row("magic_lamp", "\u{E945}", "Magic-lamp minimize", "Windows pour into their dock icon when minimized, and back out when restored", Toggle),
-                    row("bounce_on_launch", "\u{E768}", "Bounce when opening an app", "", Toggle),
-                    row("animation_ms", "\u{E916}", "Animation length", "Lower is snappier, 0 turns animations off", Slider { min: 0.0, max: 400.0, step: 10.0, unit: " ms", decimals: 0 }),
-                ],
-            }],
+            3 => {
+                let reduce = self.cfg.reduce_motion;
+                let speed = Slider { min: 50.0, max: 200.0, step: 5.0, unit: " %", decimals: 0 };
+                vec![
+                    Section {
+                        header: None,
+                        rows: vec![
+                            Row {
+                                enabled: !reduce,
+                                ..row("magic_lamp", "\u{E945}", "Magic-lamp minimize", "Windows pour into their dock icon when minimized, and back out when restored", Toggle)
+                            },
+                            Row { enabled: !reduce, ..row("bounce_on_launch", "\u{E768}", "Bounce when opening an app", "", Toggle) },
+                            row("reduce_motion", "\u{E7B3}", "Reduce motion", "Short fades instead of big moves: pop-ups fade in place, no magic lamp, no bouncing", Toggle),
+                        ],
+                    },
+                    Section {
+                        header: Some("Speed"),
+                        rows: vec![
+                            row("anim_speed", "\u{EC4A}", "Overall speed", "Every animation at once. Higher is faster: 200 % takes half the time", speed.clone()),
+                            row("animation_ms", "\u{E916}", "Dock icons", "How long icons take to grow, slide and settle. Lower is snappier, 0 turns it off", Slider { min: 0.0, max: 400.0, step: 10.0, unit: " ms", decimals: 0 }),
+                            row("popup_speed", "\u{E8A7}", "Pop-ups", "Quick Settings, the calendar and menus opening and closing", speed.clone()),
+                            Row { enabled: !reduce && self.cfg.magic_lamp, ..row("lamp_speed", "\u{E945}", "Magic lamp", "Windows minimizing into the dock and coming back", speed.clone()) },
+                            row("preview_speed", "\u{E890}", "Window previews", "Previews opening, closing and gliding between apps", speed),
+                        ],
+                    },
+                ]
+            }
             4 => {
                 let mut options = vec![("main".to_string(), "Main display".to_string()), ("all".to_string(), "All displays".to_string())];
                 for (i, name) in self.displays.iter().enumerate() {
@@ -805,6 +1012,36 @@ impl Settings {
                         Row { enabled: all, ..row("only_this_display_apps", "\u{E7F4}", "Each dock shows only apps on its display", "With the dock on all displays", Toggle) },
                     ],
                 }]
+            }
+            5 => {
+                let bright = self.cfg.qs_brightness;
+                let sound = self.cfg.qs_volume || self.cfg.qs_mic;
+                vec![
+                    Section {
+                        header: Some("Sliders"),
+                        rows: vec![
+                            row("qs_brightness", "\u{E706}", "Brightness", "For screens whose brightness can be set from Windows", Toggle),
+                            Row { enabled: bright, ..row("qs_brightness_all", "\u{E7F4}", "A slider for every display", "Off: only the display Quick Settings opens on", Toggle) },
+                            row("qs_volume", "\u{E995}", "Volume", "", Toggle),
+                            row("qs_mic", "\u{E720}", "Microphone", "Its level; click its icon to mute it", Toggle),
+                            Row { enabled: sound, ..row("qs_devices", "\u{E76C}", "Choose the sound device", "An arrow by the volume and microphone sliders to pick the speakers or microphone", Toggle) },
+                        ],
+                    },
+                    Section {
+                        header: Some("Bottom bar"),
+                        rows: vec![row("qs_battery", "\u{EBA7}", "Battery", "On PCs with a battery", Toggle)],
+                    },
+                    Section {
+                        header: Some("Tips"),
+                        rows: vec![row(
+                            "qs_tips",
+                            "\u{E946}",
+                            "Choosing the tiles",
+                            "Click the pencil at the bottom of Quick Settings to add or take away tiles. Drag a tile to move it.",
+                            Note,
+                        )],
+                    },
+                ]
             }
             _ => vec![
                 Section {
@@ -1417,6 +1654,12 @@ fn run(hwnd: HWND, action: Action) {
         Action::Button("setup") => crate::open_setup(),
         Action::Button("check_update") => crate::update::check_now(),
         Action::Button("quit") => unsafe { PostQuitMessage(0) },
+        Action::Button("reset") => {
+            with(|s| {
+                s.reset_page();
+                s.draw();
+            });
+        }
         Action::Button(_) => {}
     }
 }

@@ -44,8 +44,12 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Posted once per screen frame while something in the menu moves (see `crate::frames`).
 const WM_APP_FRAME: u32 = WM_APP + 1;
 /// A group's items coming in as it unfolds: how long each takes, and how much later each starts.
-const UNFOLD_MS: f32 = 220.0;
-const UNFOLD_STAGGER_MS: f32 = 22.0;
+fn unfold_ms() -> f32 {
+    crate::motion::msf(220.0, crate::motion::Kind::Popup)
+}
+fn unfold_stagger_ms() -> f32 {
+    crate::motion::msf(22.0, crate::motion::Kind::Popup)
+}
 
 /// Something the menu tells its caller while it's open.
 pub enum Event {
@@ -155,7 +159,7 @@ fn ease_out(t: f32) -> f32 {
 fn started_at(e: f32) -> std::time::Instant {
     let t = 1.0 - (1.0 - e.clamp(0.0, 1.0)).cbrt();
     let now = std::time::Instant::now();
-    now.checked_sub(std::time::Duration::from_secs_f32(t * UNFOLD_MS / 1000.0)).unwrap_or(now)
+    now.checked_sub(std::time::Duration::from_secs_f32(t * unfold_ms() / 1000.0)).unwrap_or(now)
 }
 
 /// Where each row is drawn, and how tall the content is: rows of a group that is unfolding or
@@ -386,7 +390,7 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.hover = None;
         m.pressed = None;
         m.deaf_until = careful.then(|| {
-            let wait = (unsafe { GetDoubleClickTime() }).max(crate::morph::OPEN_MS);
+            let wait = (unsafe { GetDoubleClickTime() }).max(crate::morph::open_ms());
             std::time::Instant::now() + std::time::Duration::from_millis(wait as u64)
         });
         m.scroll = 0.0;
@@ -473,7 +477,7 @@ fn finish(picked: Option<usize>) {
     .flatten();
     if let Some(h) = h {
         unsafe {
-            SetTimer(h, TIMER_HIDE, crate::morph::CLOSE_MS + 10, None);
+            SetTimer(h, TIMER_HIDE, crate::morph::close_ms() + 10, None);
         }
     }
     hook(false);
@@ -725,7 +729,7 @@ impl Menu {
 
     /// How open group `g` is: 0 folded .. 1 open, eased.
     fn reveal(&self, g: usize) -> f32 {
-        let t = |t0: std::time::Instant| t0.elapsed().as_secs_f32() * 1000.0 / UNFOLD_MS;
+        let t = |t0: std::time::Instant| t0.elapsed().as_secs_f32() * 1000.0 / unfold_ms();
         if self.unfolded == Some(g) {
             self.unfolding.map_or(1.0, |t0| ease_out(t(t0)))
         } else {
@@ -736,7 +740,7 @@ impl Menu {
     /// How visible a group's item `j` is when the group has been unfolding for `ms` (each comes
     /// in a little after the one above).
     fn stagger(ms: f32, j: usize) -> f32 {
-        ease_out((ms - j as f32 * UNFOLD_STAGGER_MS) / UNFOLD_MS)
+        ease_out((ms - j as f32 * unfold_stagger_ms()) / unfold_ms())
     }
 
     /// How visible a row of a group folding away is: it fades as the group closes, from however
@@ -1225,7 +1229,7 @@ impl Menu {
                 Some(Entry::Group { entries, .. }) => Some(entries.len()),
                 _ => None,
             });
-            let total = UNFOLD_MS + UNFOLD_STAGGER_MS * n.unwrap_or(0) as f32;
+            let total = unfold_ms() + unfold_stagger_ms() * n.unwrap_or(0) as f32;
             if n.is_some() && now.saturating_duration_since(t0).as_secs_f32() * 1000.0 < total {
                 busy = true;
             } else {
@@ -1234,7 +1238,7 @@ impl Menu {
         }
         if !self.folding.is_empty() {
             let before = self.folding.len();
-            self.folding.retain(|&(_, t0, _)| now.saturating_duration_since(t0).as_secs_f32() * 1000.0 < UNFOLD_MS);
+            self.folding.retain(|&(_, t0, _)| now.saturating_duration_since(t0).as_secs_f32() * 1000.0 < unfold_ms());
             busy |= !self.folding.is_empty();
             if self.folding.len() != before {
                 // Folded away: its items go.

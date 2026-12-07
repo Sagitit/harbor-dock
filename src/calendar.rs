@@ -53,11 +53,17 @@ const WM_APP_NOTES: u32 = WM_APP + 41;
 const TIMER_HIDE: usize = 1;
 /// Posted once per frame of the display while cards move (see [`crate::frames`]).
 const WM_APP_FRAME: u32 = WM_APP + 42;
-/// A dismissed card slides off and fades for OUT_MS (with "Clear all" each card starts
-/// STAGGER_MS after the one above it), then the rest close up over CLOSE_MS.
-const OUT_MS: f32 = 220.0;
-const STAGGER_MS: f32 = 50.0;
-const CLOSE_MS: f32 = 240.0;
+/// A dismissed card slides off and fades for out_ms() (with "Clear all" each card starts
+/// stagger_ms() after the one above it), then the rest close up over close_ms().
+fn out_ms() -> f32 {
+    crate::motion::msf(220.0, crate::motion::Kind::Popup)
+}
+fn stagger_ms() -> f32 {
+    crate::motion::msf(50.0, crate::motion::Kind::Popup)
+}
+fn close_ms() -> f32 {
+    crate::motion::msf(240.0, crate::motion::Kind::Popup)
+}
 
 /// Notification cards on their way out.
 struct Fx {
@@ -90,7 +96,9 @@ struct Back {
     start: std::time::Instant,
 }
 
-const BACK_MS: f32 = 220.0;
+fn back_ms() -> f32 {
+    crate::motion::msf(220.0, crate::motion::Kind::Popup)
+}
 
 /// A card fades as it's swiped further: its opacity at `dx` px.
 fn swipe_fade(dx: f32, card_w: f32) -> f32 {
@@ -285,7 +293,7 @@ pub fn close() {
     .flatten();
     if let Some(h) = hwnd {
         unsafe {
-            SetTimer(h, TIMER_HIDE, crate::morph::CLOSE_MS + 10, None);
+            SetTimer(h, TIMER_HIDE, crate::morph::close_ms() + 10, None);
         }
     }
     hook(false);
@@ -543,7 +551,7 @@ impl Calendar {
     fn fx_times(&self, fx: &Fx) -> (f32, f32) {
         let t = fx.start.elapsed().as_secs_f32() * 1000.0;
         let shown = self.notes.iter().take(MAX_CARDS).filter(|n| fx.ids.contains(&n.id)).count().max(1);
-        let out_end = OUT_MS + STAGGER_MS * (shown - 1) as f32;
+        let out_end = out_ms() + stagger_ms() * (shown - 1) as f32;
         (t, out_end)
     }
 
@@ -565,14 +573,14 @@ impl Calendar {
                 .collect();
         };
         let (t, out_end) = self.fx_times(fx);
-        let q = ease_in_out((t - out_end) / CLOSE_MS);
+        let q = ease_in_out((t - out_end) / close_ms());
         let mut v = Vec::new();
         let (mut gone, mut kept) = (0usize, 0usize);
         for (i, note) in self.notes.iter().enumerate() {
             if fx.ids.contains(&note.id) {
                 if i < MAX_CARDS {
                     // Slides off to the right and fades (carrying on from where a swipe let go).
-                    let p = ((t - gone as f32 * STAGGER_MS) / OUT_MS).clamp(0.0, 1.0);
+                    let p = ((t - gone as f32 * stagger_ms()) / out_ms()).clamp(0.0, 1.0);
                     let dx = lerp(fx.from_dx, card_w + 24.0 * s, ease_out(p));
                     v.push((i, shift(self.card_rect(i as f32), dx), swipe_fade(fx.from_dx, card_w) * (1.0 - p)));
                     gone += 1;
@@ -596,7 +604,7 @@ impl Calendar {
             return d.dx;
         }
         if let Some(b) = self.back.as_ref().filter(|b| b.id == id) {
-            let p = b.start.elapsed().as_secs_f32() * 1000.0 / BACK_MS;
+            let p = b.start.elapsed().as_secs_f32() * 1000.0 / back_ms();
             return lerp(b.from_dx, 0.0, ease_out(p));
         }
         0.0
@@ -621,15 +629,15 @@ impl Calendar {
 
     /// One frame of whatever is moving: cards leaving, the glass closing up, a card springing back.
     fn tick(&mut self) {
-        if self.back.as_ref().is_some_and(|b| b.start.elapsed().as_secs_f32() * 1000.0 >= BACK_MS) {
+        if self.back.as_ref().is_some_and(|b| b.start.elapsed().as_secs_f32() * 1000.0 >= back_ms()) {
             self.back = None;
         }
         if let Some(fx) = &self.fx {
             let (t, out_end) = self.fx_times(fx);
-            if t >= out_end + CLOSE_MS {
+            if t >= out_end + close_ms() {
                 self.finish_fx();
             } else {
-                let nh = lerp(fx.from_nh, fx.to_nh, ease_in_out((t - out_end) / CLOSE_MS));
+                let nh = lerp(fx.from_nh, fx.to_nh, ease_in_out((t - out_end) / close_ms()));
                 if (nh - self.nh).abs() > 0.001 {
                     self.nh = nh;
                     if self.open {
@@ -852,7 +860,7 @@ impl Calendar {
                 let (q, left) = match &self.fx {
                     Some(fx) => {
                         let (t, out_end) = self.fx_times(fx);
-                        (ease_in_out((t - out_end) / CLOSE_MS), self.notes.iter().filter(|n| !fx.ids.contains(&n.id)).count())
+                        (ease_in_out((t - out_end) / close_ms()), self.notes.iter().filter(|n| !fx.ids.contains(&n.id)).count())
                     }
                     None => (1.0, self.notes.len()),
                 };

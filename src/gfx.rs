@@ -414,7 +414,7 @@ impl Gfx {
         // lets it overhang the icon's spot by as much).
         let spill = (px * if matches!(style, IconStyle::Soft | IconStyle::Clay) { 0.12 } else { 0.0 }).round();
         let surface = self.new_surface(px + spill * 2.0, px + spill * 2.0)?;
-        let (dark, accent) = crate::settings::theme();
+        let (dark, accent) = crate::settings::icon_theme();
         let accent = [accent.r, accent.g, accent.b];
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;

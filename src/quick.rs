@@ -10,7 +10,7 @@ use crate::gfx::{Engine, Gfx, v2};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Graphics::SizeInt32;
 use windows::UI::Color;
@@ -48,16 +48,25 @@ const TIMER_POLL: usize = 2;
 /// Each step of the change into (or out of) choosing tiles.
 const TIMER_EDIT: usize = 3;
 /// How long that change takes (ms).
-const EDIT_MS: f32 = 320.0;
+fn edit_ms() -> f32 {
+    crate::motion::msf(320.0, crate::motion::Kind::Popup)
+}
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The helper thread finished something: redraw.
 const WM_APP_LIVE: u32 = WM_APP + 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Slider {
-    Brightness,
+    /// The brightness of a display (which one: its handle, so a drag stays on that display
+    /// even if the list of displays changes meanwhile).
+    Brightness(isize),
     Volume,
+    Mic,
 }
+
+/// What on_click asks the window to do: choose the speakers, or the microphone.
+const SPEAKERS: &str = "#speakers";
+const MICS: &str = "#mics";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
@@ -69,6 +78,8 @@ enum Hit {
     Edit,
     Icon(Slider),
     Track(Slider),
+    /// The arrow by the volume (or microphone) slider: choose the speakers (or microphone).
+    Devices(Slider),
     Battery,
     Settings,
     /// The power button: Lock, Sleep, Sign out, Restart, Shut down.
@@ -85,17 +96,19 @@ struct Live {
     network: String,
     /// The Bluetooth devices connected now (their names).
     paired: Vec<String>,
-    /// Monitor brightness 0..1, if the monitor lets us set it.
-    brightness: Option<f32>,
+    /// The displays whose brightness can be set (left to right): which, and how bright 0..1.
+    brightness: Vec<(isize, f32)>,
     /// HDR on/off; None when no screen can do it.
     hdr: Option<bool>,
 }
 
-static LIVE: Mutex<Live> = Mutex::new(Live { wifi: None, bluetooth: None, network: String::new(), paired: Vec::new(), brightness: None, hdr: None });
+static LIVE: Mutex<Live> = Mutex::new(Live { wifi: None, bluetooth: None, network: String::new(), paired: Vec::new(), brightness: Vec::new(), hdr: None });
 static PANEL: AtomicIsize = AtomicIsize::new(0);
-/// Brightness waiting to be sent to the monitor, and which monitor.
-static BRIGHT_WANT: Mutex<Option<(isize, f32)>> = Mutex::new(None);
+/// Brightness waiting to be sent to the displays: which display, how bright.
+static BRIGHT_WANT: Mutex<Vec<(isize, f32)>> = Mutex::new(Vec::new());
 static BRIGHT_BUSY: AtomicBool = AtomicBool::new(false);
+/// Counts the openings of Quick Settings: a slow reading from an earlier one is thrown away.
+static OPENING: AtomicUsize = AtomicUsize::new(0);
 
 fn live() -> Live {
     LIVE.lock().map(|l| l.clone()).unwrap_or_default()
@@ -198,8 +211,26 @@ fn read_brightness(hmon: isize) -> Option<f32> {
     })
 }
 
-/// Reads everything again on the helper thread, then redraws the panel.
-fn refresh_async(hmon: isize) {
+/// The displays, left to right.
+fn all_displays() -> Vec<isize> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC};
+    unsafe extern "system" fn each(h: HMONITOR, _: HDC, r: *mut RECT, list: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(list.0 as *mut Vec<(i32, isize)>) };
+        list.push((unsafe { (*r).left }, h.0 as isize));
+        TRUE
+    }
+    let mut list: Vec<(i32, isize)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut list as *mut _ as isize));
+    }
+    list.sort_by_key(|d| d.0);
+    list.into_iter().map(|d| d.1).collect()
+}
+
+/// Reads everything again on the helper thread, then redraws the panel. `displays`: the
+/// ones whose brightness to read.
+fn refresh_async(displays: Vec<isize>) {
+    let opening = OPENING.load(Ordering::Relaxed);
     std::thread::spawn(move || {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
@@ -216,17 +247,20 @@ fn refresh_async(hmon: isize) {
             l.hdr = hdr;
         }
         tell_panel();
-        // The monitor is slowest to answer.
-        let brightness = read_brightness(hmon);
+        // The monitors are slowest to answer (and only some can).
+        let brightness: Vec<(isize, f32)> = displays.into_iter().filter_map(|h| Some((h, read_brightness(h)?))).collect();
         if let Ok(mut l) = LIVE.lock() {
-            l.brightness = brightness;
+            // Only for the opening that asked (the settings, or the screens, may differ now).
+            if OPENING.load(Ordering::Relaxed) == opening {
+                l.brightness = brightness;
+            }
         }
         tell_panel();
     });
 }
 
 /// Turns Wi-Fi (`wifi`) or Bluetooth on or off.
-fn switch_radio(wifi: bool, on: bool, hmon: isize) {
+fn switch_radio(wifi: bool, on: bool) {
     if let Ok(mut l) = LIVE.lock() {
         // Show it switched straight away; the real state follows.
         if wifi { l.wifi = Some(on) } else { l.bluetooth = Some(on) }
@@ -256,17 +290,19 @@ fn switch_radio(wifi: bool, on: bool, hmon: isize) {
             l.paired = paired;
         }
         tell_panel();
-        let _ = hmon;
     });
 }
 
-/// Asks the monitor for a brightness; while it's busy, only the latest wish is kept.
+/// Asks a monitor for a brightness; while they're busy, only the latest wish for each is kept.
 fn set_brightness(hmon: isize, level: f32) {
     if let Ok(mut l) = LIVE.lock() {
-        l.brightness = Some(level);
+        if let Some(b) = l.brightness.iter_mut().find(|b| b.0 == hmon) {
+            b.1 = level;
+        }
     }
     if let Ok(mut w) = BRIGHT_WANT.lock() {
-        *w = Some((hmon, level));
+        w.retain(|b| b.0 != hmon);
+        w.push((hmon, level));
     }
     if BRIGHT_BUSY.swap(true, Ordering::AcqRel) {
         return;
@@ -274,7 +310,7 @@ fn set_brightness(hmon: isize, level: f32) {
     std::thread::spawn(|| {
         use windows::Win32::Devices::Display::*;
         loop {
-            let next = BRIGHT_WANT.lock().ok().and_then(|mut w| w.take());
+            let next = BRIGHT_WANT.lock().ok().and_then(|mut w| (!w.is_empty()).then(|| w.remove(0)));
             let Some((hmon, level)) = next else { break };
             with_monitor(hmon, |h| unsafe {
                 let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
@@ -284,8 +320,15 @@ fn set_brightness(hmon: isize, level: f32) {
                 }
                 Some(())
             });
+            // Nothing left: stop, but look once more after saying so (a wish that came just
+            // then saw this worker busy and left it to us).
+            if BRIGHT_WANT.lock().map_or(true, |w| w.is_empty()) {
+                BRIGHT_BUSY.store(false, Ordering::Release);
+                if BRIGHT_WANT.lock().map_or(true, |w| w.is_empty()) || BRIGHT_BUSY.swap(true, Ordering::AcqRel) {
+                    break;
+                }
+            }
         }
-        BRIGHT_BUSY.store(false, Ordering::Release);
     });
 }
 
@@ -335,7 +378,67 @@ struct Quick {
     open: bool,
     /// The power menu is up over it (it stays open meanwhile).
     menu_up: bool,
+    /// Redraws once per frame of the screen while something moves.
+    frames: crate::frames::FrameClock,
+    /// Tiles gliding to new places (added, taken away or moved): where each started (window
+    /// pixels, in the new layout), and since when.
+    moves: Vec<(crate::tiles::Tile, D2D_RECT_F)>,
+    move_anim: Option<std::time::Instant>,
+    /// The panel is changing height with them (its picture is held by the bottom meanwhile).
+    move_grows: bool,
+    /// Where the "Add" heading started from as they glide (window pixels, new layout).
+    add_from: Option<f32>,
+    /// A tile held down while choosing tiles: dragged, it moves to where it's dropped.
+    drag: Option<Drag>,
+    /// What it shows (from Settings, read as it opens).
+    opts: Opts,
+    /// The microphone's level and whether it's muted (None: no microphone).
+    mic: Option<(f32, bool)>,
 }
+
+/// What Quick Settings shows (from Settings).
+#[derive(Clone, Copy, PartialEq)]
+struct Opts {
+    brightness: bool,
+    brightness_all: bool,
+    volume: bool,
+    mic: bool,
+    devices: bool,
+    battery: bool,
+}
+
+impl Opts {
+    fn load() -> Opts {
+        let c = crate::config::Config::load().0;
+        Opts { brightness: c.qs_brightness, brightness_all: c.qs_brightness_all, volume: c.qs_volume, mic: c.qs_mic, devices: c.qs_devices, battery: c.qs_battery }
+    }
+}
+
+/// A tile being dragged to a new place.
+#[derive(Clone, Copy)]
+struct Drag {
+    tile: crate::tiles::Tile,
+    /// Where the mouse went down, and where on the tile.
+    down: (f32, f32),
+    grab: (f32, f32),
+    /// Where the mouse is now.
+    at: (f32, f32),
+    /// It has moved far enough to be a drag (not a click).
+    started: bool,
+}
+
+/// A tile gliding to its new place takes this long (ms).
+fn tile_ms() -> f32 {
+    crate::motion::msf(260.0, crate::motion::Kind::Popup)
+}
+
+fn lerp_rect(a: D2D_RECT_F, b: D2D_RECT_F, t: f32) -> D2D_RECT_F {
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    D2D_RECT_F { left: l(a.left, b.left), top: l(a.top, b.top), right: l(a.right, b.right), bottom: l(a.bottom, b.bottom) }
+}
+
+/// Posted once per frame of the screen while something moves.
+const WM_APP_FRAME: u32 = WM_APP + 2;
 
 thread_local! {
     static WIN: RefCell<Option<Quick>> = const { RefCell::new(None) };
@@ -377,14 +480,24 @@ pub fn close() {
                 let _ = KillTimer(c.hwnd, TIMER_EDIT);
             }
         }
+        // Tiles on the move stop where they're going; one being dragged is dropped in place.
+        if c.drag.take().is_some_and(|d| d.started) {
+            crate::tiles::save(&c.tiles);
+        }
+        c.finish_moves();
+        c.frames.stop();
         c.stage.grow(c.hwnd, &c.gfx.compositor, &c.glass(), false);
         Some(c.hwnd)
     })
     .flatten();
     if let Some(h) = hwnd {
         unsafe {
+            // A slider or tile held when it closed (say, by Esc) lets go of the mouse.
+            if GetCapture() == h {
+                let _ = ReleaseCapture();
+            }
             let _ = KillTimer(h, TIMER_POLL);
-            SetTimer(h, TIMER_HIDE, crate::morph::CLOSE_MS + 10, None);
+            SetTimer(h, TIMER_HIDE, crate::morph::close_ms() + 10, None);
         }
     }
     hook(false);
@@ -406,8 +519,18 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32)
         c.sliding = None;
         c.open = true;
         c.volume = crate::status::volume();
+        OPENING.fetch_add(1, Ordering::Relaxed);
+        c.opts = Opts::load();
+        c.mic = crate::audio::mic();
+        // Only the displays it shows now (the setting, or the screens, may have changed).
+        let shown = c.displays();
+        if let Ok(mut l) = LIVE.lock() {
+            l.brightness.retain(|b| shown.contains(&b.0));
+        }
         c.tiles = crate::tiles::chosen();
         c.editing = false;
+        c.drag = None;
+        c.finish_moves();
         c.finish_edit();
         c.edit_t = 0.0;
         c.add_open = 0.0;
@@ -418,7 +541,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32)
             SetTimer(c.hwnd, TIMER_POLL, 1000, None);
         }
         c.stage.grow(c.hwnd, &c.gfx.compositor, &c.glass(), true);
-        refresh_async(c.monitor);
+        refresh_async(c.displays());
         c.hwnd
     });
     let Some(hwnd) = hwnd else { return };
@@ -537,6 +660,14 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
             add_open: 0.0,
             open: false,
             menu_up: false,
+            frames: crate::frames::FrameClock::new(),
+            moves: Vec::new(),
+            move_anim: None,
+            move_grows: false,
+            add_from: None,
+            drag: None,
+            opts: Opts { brightness: true, brightness_all: true, volume: true, mic: true, devices: true, battery: true },
+            mic: None,
         })
     }
 }
@@ -578,12 +709,36 @@ impl Quick {
         crate::morph::Glass { panel: &self.panel, content: &self.content, brush: &self.brush, round: &self.round }
     }
 
+    /// The displays whose brightness it shows: every one, or the one it opens on (none if
+    /// brightness is turned off in Settings).
+    fn displays(&self) -> Vec<isize> {
+        match (self.opts.brightness, self.opts.brightness_all) {
+            (false, _) => Vec::new(),
+            (true, true) => all_displays(),
+            (true, false) => vec![self.monitor],
+        }
+    }
+
+    /// The sliders it shows: brightness for each display that allows it, volume, microphone.
+    fn wanted_sliders(&self) -> Vec<Slider> {
+        let shown = self.displays();
+        let mut v: Vec<Slider> = live().brightness.iter().filter(|b| shown.contains(&b.0)).map(|b| Slider::Brightness(b.0)).collect();
+        if self.opts.volume {
+            v.push(Slider::Volume);
+        }
+        if self.opts.mic && self.mic.is_some() {
+            v.push(Slider::Mic);
+        }
+        v
+    }
+
     /// Centred above the icons it belongs to, bottom just above the dock, in a window that also
-    /// holds the island it grows from (and room for the brightness slider, which can turn up
-    /// just after it opens). Returns true if the window moved.
+    /// holds the island it grows from (and room for brightness sliders, which can turn up just
+    /// after it opens). Returns true if the window moved.
     fn layout(&mut self) -> bool {
-        let l = live();
-        self.sliders = if l.brightness.is_some() { vec![Slider::Brightness, Slider::Volume] } else { vec![Slider::Volume] };
+        self.sliders = self.wanted_sliders();
+        let have = self.sliders.iter().filter(|s| matches!(s, Slider::Brightness(_))).count();
+        let may_come = self.displays().len().saturating_sub(have);
         unsafe {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(MonitorFromRect(&self.zone, MONITOR_DEFAULTTONEAREST), &mut mi);
@@ -596,7 +751,7 @@ impl Quick {
             let x = crate::gfx::fit(centre - w / 2, screen.left + (8.0 * s) as i32, screen.right - w - (8.0 * s) as i32);
             let y = self.dock_top - (10.0 * s) as i32 - h;
             let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let spare = if self.sliders.len() < 2 { (SLIDER_H * s).round() as i32 } else { 0 };
+            let spare = (SLIDER_H * may_come as f32 * s).round() as i32;
             // And room for the "Add" section to open in without moving the window.
             let adding = (self.add_h() * (1.0 - self.add_open) * s).round() as i32;
             let room = RECT { top: panel.top - spare - adding, ..panel };
@@ -614,6 +769,7 @@ impl Quick {
     /// keeping its bottom. (A change into or out of choosing tiles is finished first.)
     fn reshape(&mut self) {
         self.finish_edit();
+        self.finish_moves();
         let moved = self.layout();
         if self.stage.moving() && !moved {
             self.stage.grow(self.hwnd, &self.gfx.compositor, &self.glass(), true);
@@ -634,6 +790,10 @@ impl Quick {
     /// turns into a tick.
     fn toggle_editing(&mut self) {
         self.finish_edit();
+        if self.drag.take().is_some_and(|d| d.started) {
+            crate::tiles::save(&self.tiles);
+        }
+        self.finish_moves();
         let old = self.stage.panel();
         self.editing = !self.editing;
         self.hover = None;
@@ -652,18 +812,171 @@ impl Quick {
         let _ = self.cut.SetBottomInset(lower);
         self.stage.set_panel(to);
         self.stage.clip_to(self.hwnd, tall);
-        self.stage.slide(&self.gfx.compositor, &self.glass(), old, EDIT_MS as u32);
-        unsafe {
-            SetTimer(self.hwnd, TIMER_EDIT, 15, None);
-        }
+        self.stage.slide(&self.gfx.compositor, &self.glass(), old, edit_ms() as u32);
+        // Its small touches are redrawn every frame the screen shows.
+        self.frames.start(self.hwnd, WM_APP_FRAME);
         self.draw();
+    }
+
+    /// A frame of the screen while something moves.
+    fn on_frame(&mut self) {
+        if self.edit_anim.is_some() {
+            self.edit_step();
+        }
+        if let Some(since) = self.move_anim {
+            if since.elapsed().as_secs_f32() * 1000.0 >= tile_ms() {
+                self.finish_moves();
+                if self.open {
+                    self.stage.rest(&self.glass());
+                }
+            }
+            self.draw();
+        }
+        if self.edit_anim.is_none() && self.move_anim.is_none() {
+            self.frames.stop();
+        }
+    }
+
+    /// Where each tile is drawn now (window pixels), gliding or not, with whether it's one you
+    /// could add.
+    /// How far tiles have glided to their new places (0 to 1, eased: quick to start, a soft landing).
+    fn moved(&self) -> f32 {
+        let t = self.move_anim.map_or(1.0, |since| (since.elapsed().as_secs_f32() * 1000.0 / tile_ms()).min(1.0));
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    /// Where the "Add" heading is drawn now (window pixels), gliding with the tiles.
+    fn add_y(&self) -> f32 {
+        let to = self.spares_y() * self.s;
+        self.add_from.map_or(to, |from| from + (to - from) * self.moved())
+    }
+
+    fn tile_rects(&self) -> Vec<(crate::tiles::Tile, D2D_RECT_F, bool)> {
+        let eased = self.moved();
+        let mut all: Vec<(crate::tiles::Tile, D2D_RECT_F, bool)> = self.tiles.iter().enumerate().map(|(i, &tile)| (tile, self.rect(Hit::Tile(i)), false)).collect();
+        if self.editing {
+            all.extend(self.spares().into_iter().enumerate().map(|(i, tile)| (tile, self.rect(Hit::Spare(i)), true)));
+        }
+        for (tile, r, _) in all.iter_mut() {
+            if let Some((_, from)) = self.moves.iter().find(|(m, _)| m == tile) {
+                *r = lerp_rect(*from, *r, eased);
+            }
+        }
+        all
+    }
+
+    /// Changes the tiles (`change`), and has every tile glide from where it is to its new
+    /// place. If the panel changes height with them, it grows or shrinks at its top on the
+    /// compositor, its picture held by the bottom so the sliders stay put.
+    fn move_tiles(&mut self, change: impl FnOnce(&mut Quick)) {
+        let before = self.tile_rects();
+        let add_before = self.add_y();
+        let (old_h, old_panel) = (self.height(), self.stage.panel());
+        self.finish_moves();
+        change(self);
+        self.layout();
+        let s = self.s;
+        // The new picture is held by its bottom: the old places, moved by the change in height.
+        let dy = ((self.height() - old_h) * s).round();
+        let now = self.tile_rects();
+        self.moves = now
+            .iter()
+            .filter_map(|(tile, to, _)| {
+                let (_, from, _) = before.iter().find(|(b, _, _)| b == tile)?;
+                let from = D2D_RECT_F { top: from.top + dy, bottom: from.bottom + dy, ..*from };
+                (from != *to).then_some((*tile, from))
+            })
+            .collect();
+        self.add_from = Some(add_before + dy);
+        self.move_grows = dy != 0.0;
+        if self.move_grows {
+            let _ = self.brush.SetVerticalAlignmentRatio(1.0);
+            self.stage.slide(&self.gfx.compositor, &self.glass(), old_panel, tile_ms() as u32);
+        }
+        self.move_anim = Some(std::time::Instant::now());
+        self.frames.start(self.hwnd, WM_APP_FRAME);
+        self.draw();
+    }
+
+    /// Tiles on the move are put where they're going (the caller draws).
+    fn finish_moves(&mut self) {
+        self.moves.clear();
+        self.move_anim = None;
+        self.add_from = None;
+        if std::mem::take(&mut self.move_grows) {
+            let _ = self.brush.SetVerticalAlignmentRatio(0.0);
+        }
+    }
+
+    /// Where among your tiles a tile dragged to `r` would go: the nearest place.
+    fn drop_index(&self, r: D2D_RECT_F) -> usize {
+        let c = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        (0..self.tiles.len())
+            .min_by(|&a, &b| {
+                let d = |i: usize| {
+                    let q = self.rect(Hit::Tile(i));
+                    let (x, y) = ((q.left + q.right) / 2.0 - c.0, (q.top + q.bottom) / 2.0 - c.1);
+                    x * x + y * y
+                };
+                d(a).total_cmp(&d(b))
+            })
+            .unwrap_or(0)
+    }
+
+    /// The dragged tile's rectangle, where the mouse has it.
+    fn drag_rect(&self, d: &Drag) -> D2D_RECT_F {
+        let (w, h) = (self.tile_w() * self.s, TILE_H * self.s);
+        let (l, t) = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
+        D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h }
+    }
+
+    /// The mouse moved while a tile is held: past a few pixels it's a drag, and the tiles
+    /// make room where it would land.
+    fn drag_to(&mut self, x: f32, y: f32) {
+        let Some(mut d) = self.drag else { return };
+        d.at = (x, y);
+        if !d.started && ((x - d.down.0).powi(2) + (y - d.down.1).powi(2)).sqrt() > 6.0 * self.s {
+            d.started = true;
+            self.hover = None;
+        }
+        self.drag = Some(d);
+        if !d.started {
+            return;
+        }
+        let Some(from) = self.tiles.iter().position(|&t| t == d.tile) else { return };
+        let to = self.drop_index(self.drag_rect(&d));
+        if to != from {
+            self.move_tiles(|q| {
+                let t = q.tiles.remove(from);
+                q.tiles.insert(to, t);
+            });
+        } else {
+            self.draw();
+        }
+    }
+
+    /// The held tile is let go. Returns true if it was dragged (so it's not a click): it glides
+    /// from where it was dropped into its place, and the new order is kept.
+    fn drop_tile(&mut self) -> bool {
+        let Some(d) = self.drag.take() else { return false };
+        if !d.started {
+            return false;
+        }
+        let dropped = self.drag_rect(&d);
+        crate::tiles::save(&self.tiles);
+        self.move_tiles(|_| {});
+        // (Nothing moved, so the change above glides nothing: this one tile glides home.)
+        self.moves.retain(|(t, _)| *t != d.tile);
+        self.moves.push((d.tile, dropped));
+        self.draw();
+        true
     }
 
     /// A step of [`Quick::toggle_editing`]'s change: its small touches, redrawn.
     fn edit_step(&mut self) {
         let Some((since, from)) = self.edit_anim else { return };
         let to = if self.editing { 1.0 } else { 0.0 };
-        let t = (since.elapsed().as_secs_f32() * 1000.0 / EDIT_MS).min(1.0);
+        let t = (since.elapsed().as_secs_f32() * 1000.0 / edit_ms()).min(1.0);
         // Quick to start, gentle to land (like the glass's curve).
         let eased = 1.0 - (1.0 - t).powi(3);
         self.edit_t = from + (to - from) * eased;
@@ -705,17 +1018,29 @@ impl Quick {
             Hit::Spare(i) => cell(i, self.spares_y() + ADD_H),
             Hit::Edit => r(W - SIDE - 116.0, self.foot_y() + 6.0, 36.0, 36.0),
             Hit::Icon(sl) => r(SIDE - 4.0, row(sl) + 6.0, 36.0, 36.0),
-            Hit::Track(sl) => r(SIDE + 40.0, row(sl) + 6.0, W - SIDE * 2.0 - 40.0 - 44.0, 36.0),
+            Hit::Track(sl) => r(SIDE + 40.0, row(sl) + 6.0, W - SIDE * 2.0 - 40.0 - 44.0 - self.arrow_room(), 36.0),
+            Hit::Devices(sl) => r(W - SIDE - 28.0, row(sl) + 6.0, 28.0, 36.0),
             Hit::Battery => r(SIDE - 4.0, self.foot_y() + 6.0, 120.0, 36.0),
             Hit::Settings => r(W - SIDE - 76.0, self.foot_y() + 6.0, 36.0, 36.0),
             Hit::Power => r(W - SIDE - 36.0, self.foot_y() + 6.0, 36.0, 36.0),
         }
     }
 
+    /// Whether a slider has the arrow for choosing the device (speakers or microphone).
+    fn devices_for(&self, sl: Slider) -> bool {
+        self.opts.devices && matches!(sl, Slider::Volume | Slider::Mic)
+    }
+
+    /// Room kept at the right of every slider for the arrows, so the sliders all line up.
+    fn arrow_room(&self) -> f32 {
+        if self.sliders.iter().any(|&sl| self.devices_for(sl)) { 30.0 } else { 0.0 }
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         // Nothing is where it's laid out while the panel changes size for choosing tiles (a
-        // third of a second) or while it closes: no clicking what's hidden or moving.
-        if self.edit_anim.is_some() || !self.open {
+        // third of a second), while tiles glide to new places, or while it closes: no clicking what's
+        // hidden or moving (a click on a gliding tile could take away the one under it).
+        if self.edit_anim.is_some() || self.move_anim.is_some() || !self.open {
             return None;
         }
         let inside = |r: D2D_RECT_F| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
@@ -726,12 +1051,15 @@ impl Quick {
         all.push(Hit::Edit);
         all.push(Hit::Settings);
         all.push(Hit::Power);
-        if crate::status::battery_now().is_some() {
+        if self.opts.battery && crate::status::battery_now().is_some() {
             all.push(Hit::Battery);
         }
         for &sl in &self.sliders {
             all.push(Hit::Icon(sl));
             all.push(Hit::Track(sl));
+            if self.devices_for(sl) {
+                all.push(Hit::Devices(sl));
+            }
         }
         all.into_iter().find(|&h| inside(self.rect(h)))
     }
@@ -739,7 +1067,8 @@ impl Quick {
     fn value(&self, sl: Slider) -> f32 {
         match sl {
             Slider::Volume => self.volume.map_or(0.0, |(v, _)| v),
-            Slider::Brightness => live().brightness.unwrap_or(0.0),
+            Slider::Brightness(h) => live().brightness.iter().find(|b| b.0 == h).map_or(0.0, |b| b.1),
+            Slider::Mic => self.mic.map_or(0.0, |(v, _)| v),
         }
     }
 
@@ -756,7 +1085,15 @@ impl Quick {
                 crate::status::set_volume(level);
                 self.volume = crate::status::volume();
             }
-            Slider::Brightness => set_brightness(self.monitor, level),
+            Slider::Brightness(h) => {
+                if live().brightness.iter().any(|b| b.0 == h) {
+                    set_brightness(h, level);
+                }
+            }
+            Slider::Mic => {
+                crate::audio::set_mic(level);
+                self.mic = crate::audio::mic();
+            }
         }
         self.draw();
     }
@@ -824,7 +1161,12 @@ impl Quick {
                 let pop = et * (1.0 + 0.6 * (std::f32::consts::PI * et).sin());
                 // The "Add" section shows only as far as it has opened (not over the sliders).
                 let opened = D2D_RECT_F { left: 0.0, top: self.spares_y() * s, right: W * s, bottom: (self.spares_y() + self.add_h() * self.add_open) * s };
+                // (Only while it opens or closes: once open, tiles glide in and out of it.)
+                let clipped = self.edit_anim.is_some();
                 let in_add = |draw: &mut dyn FnMut() -> Result<()>| -> Result<()> {
+                    if !clipped {
+                        return faded(et, draw);
+                    }
                     ctx.PushAxisAlignedClip(&opened, D2D1_ANTIALIAS_MODE_ALIASED);
                     let done = faded(et, draw);
                     ctx.PopAxisAlignedClip();
@@ -836,15 +1178,36 @@ impl Quick {
                 if et > 0.0 {
                     let spares = self.spares();
                     cells.extend(spares.iter().enumerate().map(|(i, &t)| (Hit::Spare(i), t)));
-                    let ay = self.spares_y() * s;
+                    let ay = self.add_y();
                     in_add(&mut || {
                         ctx.FillRectangle(&D2D_RECT_F { left: SIDE * s, top: ay + 4.0 * s, right: (W - SIDE) * s, bottom: ay + 4.0 * s + 1.0 }, &brush(0.1)?);
                         let title = if spares.is_empty() { "All tiles are shown" } else { "Add" };
-                        text(title, D2D_RECT_F { left: SIDE * s, top: ay + 6.0 * s, right: (W - SIDE) * s, bottom: (self.spares_y() + ADD_H) * s }, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?, ui)
+                        text(title, D2D_RECT_F { left: SIDE * s, top: ay + 6.0 * s, right: (W - SIDE) * s, bottom: ay + ADD_H * s }, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?, ui)
                     })?;
                 }
+                // Where each tile is now (gliding to a new place, or held by the mouse: that one
+                // is drawn last, over the others, lifted a little with a shadow).
+                let rects = self.tile_rects();
+                let dragged = self.drag.filter(|d| d.started);
+                cells.sort_by_key(|(_, t)| dragged.is_some_and(|d| d.tile == *t));
                 for (hit, tile) in cells {
                     let spare = matches!(hit, Hit::Spare(_));
+                    let lifted = dragged.filter(|d| d.tile == tile);
+                    let r = match lifted {
+                        Some(d) => {
+                            let r = self.drag_rect(&d);
+                            let (gx, gy) = ((r.right - r.left) * 0.03, (r.bottom - r.top) * 0.03);
+                            D2D_RECT_F { left: r.left - gx, top: r.top - gy, right: r.right + gx, bottom: r.bottom + gy }
+                        }
+                        None => rects.iter().find(|x| x.0 == tile).map_or_else(|| self.rect(hit), |x| x.1),
+                    };
+                    if lifted.is_some() {
+                        let sh = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.left, top: r.top + 4.0 * s, right: r.right, bottom: r.bottom + 4.0 * s }, radiusX: 5.0 * s, radiusY: 5.0 * s };
+                        ctx.FillRoundedRectangle(&sh, &ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.28 }, None)?);
+                        // Solid underneath, so the tiles it passes over don't show through.
+                        let base = if dark { D2D1_COLOR_F { r: 0.17, g: 0.17, b: 0.18, a: 0.97 } } else { D2D1_COLOR_F { r: 0.95, g: 0.95, b: 0.96, a: 0.97 } };
+                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s }, &ctx.CreateSolidColorBrush(&base, None)?);
+                    }
                     let shown = |draw: &mut dyn FnMut() -> Result<()>| -> Result<()> { if spare { in_add(draw) } else { draw() } };
                     shown(&mut || {
                     use crate::tiles::Tile;
@@ -866,7 +1229,6 @@ impl Quick {
                         Tile::DarkMode => (tile.glyph(), tile.label().into(), Some(crate::tiles::dark_mode())),
                         _ => (tile.glyph(), tile.label().into(), Some(false)),
                     };
-                    let r = self.rect(hit);
                     let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s };
                     // A tile that's on loses its colour while you choose tiles.
                     let lit = if state == Some(true) { 1.0 - et } else { 0.0 };
@@ -920,13 +1282,24 @@ impl Quick {
                     }
                     let v = self.value(sl);
                     let glyph = match sl {
-                        Slider::Brightness => "\u{E706}",
+                        Slider::Brightness(_) => "\u{E706}",
+                        Slider::Mic if self.mic.is_some_and(|(_, m)| m) => "\u{EC54}",
+                        Slider::Mic => "\u{E720}",
                         Slider::Volume if muted || v <= 0.001 => "\u{E74F}",
                         Slider::Volume if v < 0.34 => "\u{E993}",
                         Slider::Volume if v < 0.67 => "\u{E994}",
                         Slider::Volume => "\u{E995}",
                     };
                     text(glyph, icon_r, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
+                    // With more than one display, a small number says which one (left to right).
+                    if let Slider::Brightness(_) = sl {
+                        let screens: Vec<Slider> = self.sliders.iter().copied().filter(|x| matches!(x, Slider::Brightness(_))).collect();
+                        let i = screens.iter().position(|&x| x == sl).unwrap_or(0);
+                        if screens.len() > 1 {
+                            let br = D2D_RECT_F { left: icon_r.right - 13.0 * s, top: icon_r.bottom - 15.0 * s, right: icon_r.right + 1.0 * s, bottom: icon_r.bottom - 3.0 * s };
+                            text(&format!("{}", i + 1), br, 9.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, ui)?;
+                        }
+                    }
                     let tr = self.rect(Hit::Track(sl));
                     let pad = 10.0 * s;
                     let (x0, x1) = (tr.left + pad, tr.right - pad);
@@ -936,7 +1309,7 @@ impl Quick {
                         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: a, top: cy - 2.0 * s, right: b, bottom: cy + 2.0 * s }, radiusX: 2.0 * s, radiusY: 2.0 * s }, br);
                     };
                     line(x0, x1, &brush(if dark { 0.35 } else { 0.3 })?.cast()?);
-                    let dim = sl == Slider::Volume && muted;
+                    let dim = (sl == Slider::Volume && muted) || (sl == Slider::Mic && self.mic.is_some_and(|(_, m)| m));
                     if dim {
                         line(x0, xv, &brush(0.55)?.cast()?);
                     } else {
@@ -954,8 +1327,16 @@ impl Quick {
                     } else {
                         ctx.FillEllipse(&dot, &accent_b);
                     }
-                    let pr = D2D_RECT_F { left: tr.right, top: tr.top, right: (W - SIDE) * s, bottom: tr.bottom };
+                    let end = W - SIDE - self.arrow_room();
+                    let pr = D2D_RECT_F { left: tr.right, top: tr.top, right: end * s, bottom: tr.bottom };
                     text(&format!("{}", (v * 100.0).round()), pr, 12.0, DWRITE_TEXT_ALIGNMENT_TRAILING, &brush(0.8)?.cast()?, ui)?;
+                    if self.devices_for(sl) {
+                        let dr = self.rect(Hit::Devices(sl));
+                        if self.hover == Some(Hit::Devices(sl)) {
+                            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dr, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
+                        }
+                        text("\u{E76C}", dr, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.9)?.cast()?, icons)?;
+                    }
                 }
 
                 // Footer: battery, editing the tiles, all settings, and power.
@@ -963,7 +1344,7 @@ impl Quick {
                 let footer = D2D_RECT_F { left: 0.0, top: fy, right: W * s, bottom: self.height() * s };
                 ctx.FillRectangle(&footer, &brush(if dark { 0.04 } else { 0.03 })?);
                 ctx.FillRectangle(&D2D_RECT_F { left: 0.0, top: fy, right: W * s, bottom: fy + 1.0 }, &brush(0.08)?);
-                if let Some((pct, plugged)) = crate::status::battery_now() {
+                if let Some((pct, plugged)) = crate::status::battery_now().filter(|_| self.opts.battery) {
                     let br = self.rect(Hit::Battery);
                     if self.hover == Some(Hit::Battery) {
                         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
@@ -1018,6 +1399,10 @@ impl Quick {
             self.set(sl, v);
             return;
         }
+        if self.drag.is_some() {
+            self.drag_to(x, y);
+            return;
+        }
         if !self.tracking {
             self.tracking = true;
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -1033,13 +1418,25 @@ impl Quick {
     }
 
     fn on_down(&mut self, x: f32, y: f32) {
-        if let Some(Hit::Track(sl)) = self.hit(x, y) {
-            self.sliding = Some(sl);
-            unsafe {
-                let _ = SetCapture(self.hwnd);
+        match self.hit(x, y) {
+            Some(Hit::Track(sl)) => {
+                self.sliding = Some(sl);
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+                let v = self.level_at(sl, x);
+                self.set(sl, v);
             }
-            let v = self.level_at(sl, x);
-            self.set(sl, v);
+            // Choosing tiles: a tile held down can be dragged to another place.
+            Some(Hit::Tile(i)) if self.editing => {
+                let Some(&tile) = self.tiles.get(i) else { return };
+                let r = self.rect(Hit::Tile(i));
+                self.drag = Some(Drag { tile, down: (x, y), grab: (x - r.left, y - r.top), at: (x, y), started: false });
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1053,31 +1450,34 @@ impl Quick {
                 return None;
             }
             // Editing: a click takes a tile away, or adds one.
+            // (The tiles glide to their new places.)
             Hit::Tile(i) if self.editing => {
-                self.tiles.remove(i);
-                crate::tiles::save(&self.tiles);
                 self.hover = None;
-                self.relayout();
+                self.move_tiles(|q| {
+                    q.tiles.remove(i);
+                    crate::tiles::save(&q.tiles);
+                });
                 return None;
             }
             Hit::Spare(i) => {
-                if let Some(t) = self.spares().get(i).copied() {
-                    self.tiles.push(t);
-                    crate::tiles::save(&self.tiles);
-                }
                 self.hover = None;
-                self.relayout();
+                self.move_tiles(|q| {
+                    if let Some(t) = q.spares().get(i).copied() {
+                        q.tiles.push(t);
+                        crate::tiles::save(&q.tiles);
+                    }
+                });
                 return None;
             }
             // Right-click a tile for its settings page.
             Hit::Tile(i) if right => return self.tiles.get(i).map(|t| t.page()),
             Hit::Tile(i) => match self.tiles.get(i).copied()? {
                 Tile::Wifi => match l.wifi {
-                    Some(on) => switch_radio(true, !on, self.monitor),
+                    Some(on) => switch_radio(true, !on),
                     None => return Some(Tile::Wifi.page()),
                 },
                 Tile::Bluetooth => match l.bluetooth {
-                    Some(on) => switch_radio(false, !on, self.monitor),
+                    Some(on) => switch_radio(false, !on),
                     None => return Some(Tile::Bluetooth.page()),
                 },
                 Tile::Mute => {
@@ -1092,7 +1492,7 @@ impl Quick {
                         }
                         crate::tiles::set_hdr(!on);
                         // The screen blinks while it switches; read back what really happened.
-                        refresh_async(self.monitor);
+                        refresh_async(self.displays());
                     }
                     None => return Some(Tile::Hdr.page()),
                 },
@@ -1104,7 +1504,14 @@ impl Quick {
                 crate::status::set_mute(!muted);
                 self.volume = crate::status::volume();
             }
-            Hit::Icon(Slider::Brightness) => return Some("ms-settings:display"),
+            Hit::Icon(Slider::Mic) => {
+                let muted = self.mic.is_some_and(|(_, m)| m);
+                crate::audio::set_mic_mute(!muted);
+                self.mic = crate::audio::mic();
+            }
+            Hit::Icon(Slider::Brightness(_)) => return Some("ms-settings:display"),
+            Hit::Devices(Slider::Mic) => return Some(MICS),
+            Hit::Devices(_) => return Some(SPEAKERS),
             Hit::Battery => return Some("ms-settings:batterysaver"),
             Hit::Settings => return Some("ms-settings:"),
             Hit::Power => return Some(POWER),
@@ -1122,7 +1529,8 @@ impl Quick {
         }
         let sl = match self.hit(x, y) {
             Some(Hit::Track(sl) | Hit::Icon(sl)) => sl,
-            _ => Slider::Volume,
+            _ if self.sliders.contains(&Slider::Volume) => Slider::Volume,
+            _ => return,
         };
         let v = (self.value(sl) + if up { 0.02 } else { -0.02 }).clamp(0.0, 1.0);
         self.set(sl, v);
@@ -1181,6 +1589,65 @@ fn power_menu() {
     }
 }
 
+/// The speakers (or microphones, `mic`) to choose from, the one in use ticked, like Windows'
+/// own sound menu; and a way to the sound settings.
+fn device_menu(mic: bool) {
+    use crate::menu::Entry;
+    let sl = if mic { Slider::Mic } else { Slider::Volume };
+    let Some((engine, hwnd, button, panel, s)) = with(|c| {
+        c.menu_up = true;
+        c.hover = None;
+        c.draw();
+        let r = c.rect(Hit::Devices(sl));
+        let p = c.stage.panel();
+        let button = RECT { left: p.left + r.left as i32, top: p.top + r.top as i32, right: p.left + r.right as i32, bottom: p.top + r.bottom as i32 };
+        (c.gfx.engine(), c.hwnd, button, p, c.s)
+    }) else {
+        return;
+    };
+    let list = crate::audio::devices(mic);
+    let now = crate::audio::current(mic);
+    const SETTINGS: usize = 9999;
+    let mut entries = vec![Entry::Label(if mic { "Microphone" } else { "Sound output" }.to_string())];
+    if list.is_empty() {
+        entries.push(Entry::item(0, if mic { "No microphone found" } else { "No speakers found" }, None).enabled(false));
+    }
+    for (i, d) in list.iter().enumerate() {
+        entries.push(Entry::tick(i + 1, &d.name, now.as_deref() == Some(d.id.as_str())));
+    }
+    entries.push(Entry::Separator);
+    entries.push(Entry::item(SETTINGS, "Sound settings", Some('\u{E713}')));
+    crate::menu::grow_from(button);
+    let picked = crate::menu::run(&engine, hwnd, entries, (button.left + button.right) / 2, button.top + (4.0 * s) as i32);
+    with(|c| c.menu_up = false);
+    match picked {
+        Some(SETTINGS) => {
+            close();
+            crate::tiles::open_page("ms-settings:sound");
+            return;
+        }
+        Some(i) if i >= 1 => {
+            if let Some(d) = list.get(i - 1) {
+                crate::audio::choose(&d.id);
+            }
+            with(|c| {
+                c.volume = crate::status::volume();
+                c.mic = crate::audio::mic();
+                c.draw();
+            });
+        }
+        _ => {}
+    }
+    // Dismissed by a click away from Quick Settings: it goes too; otherwise it's back in front.
+    let inside = |p: POINT| p.x >= panel.left && p.x < panel.right && p.y >= panel.top && p.y < panel.bottom;
+    match crate::menu::last_press_outside() {
+        Some(p) if picked.is_none() && !inside(p) => close(),
+        _ => unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        },
+    }
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -1216,8 +1683,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     with(|c| c.draw());
                     return LRESULT(0);
                 }
+                // A tile held down: dropped where it was dragged, or (not moved) a click.
+                if with(|c| c.drag.is_some()).unwrap_or(false) {
+                    let dragged = with(|c| c.drop_tile()).unwrap_or(false);
+                    let _ = ReleaseCapture();
+                    if dragged {
+                        return LRESULT(0);
+                    }
+                }
                 match with(|c| c.on_click(x, y, msg == WM_RBUTTONUP)) {
                     Some(Some(POWER)) => power_menu(),
+                    Some(Some(SPEAKERS)) => device_menu(false),
+                    Some(Some(MICS)) => device_menu(true),
                     Some(Some(uri)) => {
                         close();
                         crate::tiles::open_page(uri);
@@ -1242,8 +1719,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if !c.open {
                         return;
                     }
-                    let want = if live().brightness.is_some() { 2 } else { 1 };
-                    if want != c.sliders.len() {
+                    if c.wanted_sliders() != c.sliders {
+                        // A slider held whose display went away: let go of it.
+                        if c.sliding.is_some_and(|sl| !c.wanted_sliders().contains(&sl)) {
+                            c.sliding = None;
+                            let _ = ReleaseCapture();
+                        }
                         c.reshape();
                     }
                     c.draw();
@@ -1257,6 +1738,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if v != c.volume && c.sliding.is_none() {
                         c.volume = v;
                         c.draw();
+                    }
+                    // And the microphone (it can be plugged in or out: then its slider comes or goes).
+                    if c.opts.mic {
+                        let m = crate::audio::mic();
+                        if m != c.mic && c.sliding.is_none() {
+                            let reshape = m.is_some() != c.mic.is_some();
+                            c.mic = m;
+                            if reshape {
+                                c.reshape();
+                            }
+                            c.draw();
+                        }
                     }
                 });
                 LRESULT(0)
@@ -1281,7 +1774,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                with(|c| c.sliding = None);
+                with(|c| {
+                    c.sliding = None;
+                    // Something else took the mouse mid-drag: the tile is dropped where it is.
+                    c.drop_tile();
+                });
+                LRESULT(0)
+            }
+            WM_APP_FRAME => {
+                with(|c| {
+                    if c.frames.arrived(hwnd, WM_APP_FRAME, wp.0) {
+                        c.on_frame();
+                    }
+                });
                 LRESULT(0)
             }
             WM_ACTIVATE => {

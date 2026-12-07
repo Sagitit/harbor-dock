@@ -34,8 +34,18 @@ pub struct Config {
     pub indicator_style: String,
     /// Show the app name above the icon under the mouse.
     pub show_labels: bool,
-    /// Animation speed in milliseconds (lower = snappier).
+    /// How long the dock's own icon animations take, in milliseconds (lower = snappier).
     pub animation_ms: u32,
+    /// Speed of every animation, in % (200 = twice as fast). Scales the ones below too.
+    pub anim_speed: f32,
+    /// Speed of pop-ups (Quick Settings, calendar, menus) opening and closing, in %.
+    pub popup_speed: f32,
+    /// Speed of the magic-lamp minimize, in %.
+    pub lamp_speed: f32,
+    /// Speed of window previews, in %.
+    pub preview_speed: f32,
+    /// Short fades instead of big moves: pop-ups fade in place, no magic lamp, no bouncing.
+    pub reduce_motion: bool,
     /// Bounce the icon when an app is launching.
     pub bounce_on_launch: bool,
     /// Also show open apps that are not pinned (after a divider).
@@ -73,6 +83,19 @@ pub struct Config {
     pub status_area: bool,
     /// Show seconds in the clock.
     pub clock_seconds: bool,
+    /// How long the mouse rests on the clock or a tray icon before its label shows, in ms.
+    pub tip_delay_ms: u32,
+    /// Icons drawn for "light" or "dark", or "auto" (whatever Windows uses).
+    pub icon_theme: String,
+    /// What Quick Settings shows: brightness sliders (for every display, or only the one it
+    /// opens on), the volume and microphone sliders, the buttons for choosing the speakers and
+    /// microphone, and the battery.
+    pub qs_brightness: bool,
+    pub qs_brightness_all: bool,
+    pub qs_volume: bool,
+    pub qs_mic: bool,
+    pub qs_devices: bool,
+    pub qs_battery: bool,
     /// Window titles over the previews: size in points, and bold.
     pub preview_title_size: f32,
     pub preview_title_bold: bool,
@@ -118,6 +141,11 @@ impl Default for Config {
             indicator_style: "dot".into(),
             show_labels: true,
             animation_ms: 140,
+            anim_speed: 100.0,
+            popup_speed: 100.0,
+            lamp_speed: 100.0,
+            preview_speed: 100.0,
+            reduce_motion: false,
             bounce_on_launch: true,
             show_running_apps: true,
             hide_in_fullscreen: true,
@@ -134,6 +162,14 @@ impl Default for Config {
             auto_update: true,
             status_area: true,
             clock_seconds: false,
+            tip_delay_ms: 500,
+            icon_theme: "auto".into(),
+            qs_brightness: true,
+            qs_brightness_all: true,
+            qs_volume: true,
+            qs_mic: true,
+            qs_devices: true,
+            qs_battery: true,
             preview_title_size: 14.0,
             preview_title_bold: true,
             liquid_blur: 1.6,
@@ -267,11 +303,11 @@ impl Config {
                 // Damaged (say, by a power cut): the copy from the save before, else defaults.
                 Err(_) => match backup() {
                     Some(cfg) => (cfg.sanitized(), text),
-                    None => (Config { pinned: default_pins(), ..Config::default() }, text),
+                    None => (Config { pinned: default_pins(), ..Config::default() }.sanitized(), text),
                 },
             },
             Err(error) => {
-                let cfg = backup().map(Config::sanitized).unwrap_or_else(|| Config { pinned: default_pins(), ..Config::default() });
+                let cfg = backup().map(Config::sanitized).unwrap_or_else(|| Config { pinned: default_pins(), ..Config::default() }.sanitized());
                 let text = if error.kind() == io::ErrorKind::NotFound {
                     cfg.save().ok().inspect(|_| write_help_file()).unwrap_or_default()
                 } else {
@@ -332,7 +368,28 @@ impl Config {
         self.bottom_margin = self.bottom_margin.clamp(0.0, 500.0);
         self.animation_ms = self.animation_ms.clamp(0, 2000);
         self.auto_hide_delay_ms = self.auto_hide_delay_ms.clamp(0, 10_000);
+        for speed in [&mut self.anim_speed, &mut self.popup_speed, &mut self.lamp_speed, &mut self.preview_speed] {
+            *speed = if speed.is_finite() { speed.clamp(25.0, 400.0) } else { 100.0 };
+        }
+        self.tip_delay_ms = self.tip_delay_ms.min(3000);
+        crate::motion::apply(&self);
+        crate::settings::set_icon_theme(&self.icon_theme);
         self
+    }
+
+    /// How long the dock's icon animations take, with the overall speed (0 = none).
+    pub fn dock_ms(&self) -> u32 {
+        crate::motion::scaled(self.animation_ms as f32, self.anim_speed, 100.0).round() as u32
+    }
+
+    /// Bounce icons of apps that are starting.
+    pub fn bounces(&self) -> bool {
+        self.bounce_on_launch && !self.reduce_motion
+    }
+
+    /// The magic-lamp minimize (off with Reduce motion: windows just shrink into their icon).
+    pub fn lamp(&self) -> bool {
+        self.magic_lamp && !self.reduce_motion
     }
 }
 
@@ -490,7 +547,13 @@ SETTINGS
   indicator_style    How running apps are marked: "dot" (default), "line" (a short bar)
                      or "none".
   show_labels        true/false: show app names when hovering.
-  animation_ms       Animation length. 80 = snappy, 140 = default, 250 = floaty. 0 = no animation.
+  animation_ms       Dock icon animation length. 80 = snappy, 140 = default, 250 = floaty. 0 = none.
+  anim_speed         Speed of every animation in %. 100 = default, 200 = twice as fast, 50 = half.
+  popup_speed        Speed of Quick Settings, the calendar and menus opening and closing, in %.
+  lamp_speed         Speed of the magic-lamp minimize, in %.
+  preview_speed      Speed of window previews, in %.
+  reduce_motion      true/false: short fades instead of big moves (no growing pop-ups, no magic
+                     lamp, no bouncing icons).
   bounce_on_launch   true/false: bounce icons when starting an app.
   show_running_apps  true/false: show open apps that are not pinned.
   hide_in_fullscreen true/false: hide the dock while a game or video is full screen.
@@ -523,6 +586,8 @@ SETTINGS
                        "material"  Material You: tiles and glyphs in the Windows accent colour
                        "freeform"  each app's own shape, no tile
                      (Also in the right-click menu: "Icon style".)
+  icon_theme         "auto" (default): icons drawn for whatever Windows uses, light or dark.
+                     "light" or "dark": always that way.
   icon_background    Tile colour behind icons: "auto" picks a colour from each icon,
                      or set one colour for all, e.g. "#2C2C2EFF" (dark), "#F2F2F7FF" (light),
                      "#000000FF" (black) or "#FFFFFF33" (see-through frost).
@@ -548,6 +613,16 @@ SETTINGS
                      Settings, and tray icons as on the taskbar. Scroll on them to change volume.
                      (Also in the right-click menu: "Show clock and tray".)
   clock_seconds      true/false (default false): show seconds in the clock.
+  tip_delay_ms       How long to rest the mouse on the clock or a tray icon before its label
+                     shows, in ms. 500 = default, 0 = straight away.
+  qs_brightness      true/false: brightness sliders in Quick Settings (for screens that allow it).
+  qs_brightness_all  true/false: one brightness slider for every display (false: only the
+                     display Quick Settings opens on).
+  qs_volume          true/false: the volume slider in Quick Settings.
+  qs_mic             true/false: the microphone slider in Quick Settings.
+  qs_devices         true/false: buttons by the volume and microphone sliders to choose the
+                     speakers or headphones and the microphone.
+  qs_battery         true/false: the battery in Quick Settings' bottom bar.
   preview_title_size Size of the window titles over the previews (9 to 20, default 14).
   preview_title_bold true/false (default true): bold window titles over the previews.
   display            Which screen(s) get a dock: "main", "all", or a display number such as "2"

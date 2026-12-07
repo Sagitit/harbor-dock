@@ -26,10 +26,18 @@ const TIMER_HIDE: usize = 2;
 const TIMER_REGION: usize = 3;
 
 /// Motion (ms), close to WinUI's: flyouts open in ~250 ms with a strong ease-out.
-const OPEN_MS: u32 = 240;
-const CLOSE_MS: u32 = 120;
-const GLIDE_MS: u32 = 260;
-const FADE_MS: u32 = 140;
+fn open_ms() -> u32 {
+    crate::motion::ms(240, crate::motion::Kind::Preview)
+}
+fn close_ms() -> u32 {
+    crate::motion::ms(120, crate::motion::Kind::Preview)
+}
+fn glide_ms() -> u32 {
+    crate::motion::ms(260, crate::motion::Kind::Preview)
+}
+fn fade_ms() -> u32 {
+    crate::motion::ms(140, crate::motion::Kind::Preview)
+}
 
 struct Tile {
     hwnd: HWND,
@@ -111,12 +119,12 @@ impl Preview {
                 let fin = HSTRING::from("this.FinalValue");
                 let off = c.CreateVector3KeyFrameAnimation()?;
                 off.InsertExpressionKeyFrameWithEasingFunction(1.0, &fin, &ease)?;
-                off.SetDuration(ms(GLIDE_MS))?;
+                off.SetDuration(ms(glide_ms()))?;
                 off.SetTarget(&HSTRING::from("Offset"))?;
                 glide.Insert(&HSTRING::from("Offset"), &off)?;
                 let size = c.CreateVector2KeyFrameAnimation()?;
                 size.InsertExpressionKeyFrameWithEasingFunction(1.0, &fin, &ease)?;
-                size.SetDuration(ms(GLIDE_MS))?;
+                size.SetDuration(ms(glide_ms()))?;
                 size.SetTarget(&HSTRING::from("Size"))?;
                 glide.Insert(&HSTRING::from("Size"), &size)?;
 
@@ -308,20 +316,26 @@ impl Preview {
         self.win_w = win_w;
 
         if was_open {
-            // Glide from the old spot to the new one; the contents cross-fade.
+            // Glide from the old spot to the new one; the contents cross-fade. (At today's
+            // speed: it may have been changed in Settings since the glide was made.)
+            for key in ["Offset", "Size"] {
+                if let Ok(a) = self.glide.Lookup(&HSTRING::from(key)).and_then(|a| a.cast::<KeyFrameAnimation>()) {
+                    let _ = a.SetDuration(ms(glide_ms()));
+                }
+            }
             let _ = self.panel.SetImplicitAnimations(&self.glide);
             let _ = self.panel.SetOffset(v3(x, 0.0, 0.0));
             let _ = self.panel.SetSize(v2(w, h));
-            self.fade(&self.layers[old].root.clone(), 1.0, 0.0, FADE_MS / 2, 0);
-            self.fade(&self.layers[new].root.clone(), 0.0, 1.0, FADE_MS, GLIDE_MS / 3);
+            self.fade(&self.layers[old].root.clone(), 1.0, 0.0, fade_ms() / 2, 0);
+            self.fade(&self.layers[new].root.clone(), 0.0, 1.0, fade_ms(), glide_ms() / 3);
             // Mouse area: both spots while moving, then just the new one.
             let l = old_x.min(x);
             let r = (old_x + old_w).max(x + w);
             self.set_region(l, r);
             unsafe {
-                SetTimer(self.hwnd, TIMER_REGION, GLIDE_MS + 20, None);
+                SetTimer(self.hwnd, TIMER_REGION, glide_ms() + 20, None);
             }
-            self.start_pictures(GLIDE_MS * 2 / 3);
+            self.start_pictures(glide_ms() * 2 / 3);
         } else {
             // Open: appear in place, growing from just below the icon and fading in.
             let _ = self.panel.SetImplicitAnimations(None::<&ImplicitAnimationCollection>);
@@ -330,10 +344,10 @@ impl Preview {
             let _ = self.panel.SetCenterPoint(v3(w / 2.0, h, 0.0));
             let _ = self.layers[1 - new].root.SetOpacity(0.0);
             let _ = self.layers[new].root.SetOpacity(1.0);
-            self.fade(&self.panel.clone(), 0.0, 1.0, OPEN_MS * 2 / 3, 0);
-            self.scale_anim(0.92, 1.0, OPEN_MS);
+            self.fade(&self.panel.clone(), 0.0, 1.0, open_ms() * 2 / 3, 0);
+            self.scale_anim(0.92, 1.0, open_ms());
             self.set_region(x, x + w);
-            self.start_pictures(OPEN_MS / 3);
+            self.start_pictures(open_ms() / 3);
         }
     }
 
@@ -345,11 +359,11 @@ impl Preview {
         self.clear_thumbs();
         self.windows.clear();
         self.hover = None;
-        self.fade(&self.panel.clone(), 1.0, 0.0, CLOSE_MS, 0);
-        self.scale_anim(1.0, 0.96, CLOSE_MS);
+        self.fade(&self.panel.clone(), 1.0, 0.0, close_ms(), 0);
+        self.scale_anim(1.0, 0.96, close_ms());
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_REGION);
-            SetTimer(self.hwnd, TIMER_HIDE, CLOSE_MS + 10, None);
+            SetTimer(self.hwnd, TIMER_HIDE, close_ms() + 10, None);
         }
     }
 
@@ -408,7 +422,7 @@ impl Preview {
             return;
         };
         let t = t0.elapsed().as_millis() as f32 - self.fade_delay_ms as f32;
-        let k = (t / FADE_MS as f32).clamp(0.0, 1.0);
+        let k = (t / fade_ms() as f32).clamp(0.0, 1.0);
         // Ease out.
         let k = 1.0 - (1.0 - k).powi(3);
         self.place_pictures((k * 255.0).round() as u8);

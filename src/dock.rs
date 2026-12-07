@@ -40,6 +40,8 @@ pub const TIMER_SYNC: usize = 13;
 pub const TIMER_REVEAL: usize = 14;
 /// Dock timer: the slide away has finished (the glass can stop copying the screen).
 pub const TIMER_STOW: usize = 15;
+/// Dock timer: the mouse has rested on the clock or a tray icon long enough for its label.
+pub const TIMER_TIP: usize = 16;
 /// The longest a return waits for the glass's first new picture.
 const REVEAL_WAIT_MS: u32 = 80;
 
@@ -188,6 +190,8 @@ pub struct Dock {
     label: Option<SpriteVisual>,
     label_surface: Option<CompositionDrawingSurface>,
     label_for: Option<String>,
+    /// The status-area label the mouse is resting on, and since when (it shows after a wait).
+    tip_wait: Option<(String, std::time::Instant)>,
     items: Vec<Item>,
     icon_cache: HashMap<String, CompositionDrawingSurface>,
     icon_cache_px: f32,
@@ -270,6 +274,7 @@ impl Dock {
             label: None,
             label_surface: None,
             label_for: None,
+            tip_wait: None,
             items: Vec::new(),
             icon_cache: HashMap::new(),
             icon_cache_px: 0.0,
@@ -392,7 +397,7 @@ impl Dock {
         self.hovering = false;
         let icon_px = (m.base * m.mag).ceil();
         // Icons are drawn again when their look changes (the styles follow light or dark mode too).
-        let (dark, accent) = crate::settings::theme();
+        let (dark, accent) = crate::settings::icon_theme();
         let accent_key = if self.cfg.effective_icon_style() == IconStyle::Material {
             [accent.r.to_bits(), accent.g.to_bits(), accent.b.to_bits()]
         } else {
@@ -404,8 +409,8 @@ impl Dock {
             self.icon_cache_px = icon_px;
             self.icon_cache_style = icon_style;
         }
-        let anims = self.gfx.implicit_animations(self.cfg.animation_ms)?;
-        let label_anims = self.gfx.implicit_animations(self.cfg.animation_ms)?;
+        let anims = self.gfx.implicit_animations(self.cfg.dock_ms())?;
+        let label_anims = self.gfx.implicit_animations(self.cfg.dock_ms())?;
         for k in ["Offset", "Scale", "Size"] {
             let _ = label_anims.Remove(&HSTRING::from(k));
         }
@@ -1001,7 +1006,7 @@ impl Dock {
         let (icon_y, _, _) = self.rows();
         let Some(g) = self.g.clone() else { return };
         let c = self.gfx.compositor.clone();
-        let dur = self.cfg.animation_ms;
+        let dur = self.cfg.dock_ms();
         let anims = self.anims.clone();
         let drag = self.drag.filter(|d| d.active);
 
@@ -1119,9 +1124,40 @@ impl Dock {
             None
         };
         let Some((key, text, cx, top)) = target else {
+            self.tip_wait = None;
             let _ = label.SetOpacity(0.0);
             return;
         };
+        // The clock's and tray icons' labels wait until the mouse rests there (once one is
+        // showing, moving to the next one shows its label straight away, like the taskbar's).
+        if key.starts_with("status:") {
+            let showing = self.label_for.as_ref().is_some_and(|k| k.starts_with("status:")) && label.Opacity().unwrap_or(0.0) > 0.01;
+            let delay = self.cfg.tip_delay_ms;
+            if !showing && delay > 0 {
+                // Waiting on the icon, not its text (a volume change mustn't restart the wait).
+                let zone = key.splitn(3, ':').take(2).collect::<Vec<_>>().join(":");
+                let waited = self.tip_wait.as_ref().filter(|(k, _)| *k == zone).map(|(_, t)| t.elapsed().as_millis() as u32);
+                match waited {
+                    Some(ms) if ms + 10 >= delay => {}
+                    Some(ms) => {
+                        unsafe {
+                            SetTimer(self.hwnd, TIMER_TIP, delay - ms, None);
+                        }
+                        return;
+                    }
+                    None => {
+                        self.tip_wait = Some((zone, std::time::Instant::now()));
+                        let _ = label.SetOpacity(0.0);
+                        unsafe {
+                            SetTimer(self.hwnd, TIMER_TIP, delay, None);
+                        }
+                        return;
+                    }
+                }
+            }
+        } else {
+            self.tip_wait = None;
+        }
         if self.label_for.as_ref() != Some(&key) {
             let first_show = self.label_for.is_none() || label.Opacity().unwrap_or(0.0) < 0.01;
             if let Some(surface) = &self.label_surface {
@@ -1143,6 +1179,11 @@ impl Dock {
         }
         self.position_label(cx, top);
         let _ = label.SetOpacity(1.0);
+    }
+
+    /// The wait for a status-area label is over.
+    pub fn on_tip_timer(&mut self) {
+        self.update_label();
     }
 
     /// Puts the label centred above `cx`, ending a little above `top`.
@@ -1212,10 +1253,10 @@ impl Dock {
         let _ = self.gfx.root.SetOffset(v3(rest.X, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
         unsafe {
             // Shrink the input area to the edge strip once the slide has finished.
-            SetTimer(self.hwnd, TIMER_REGION, (self.cfg.animation_ms as f32 * 1.6).clamp(140.0, 700.0) as u32 + 80, None);
+            SetTimer(self.hwnd, TIMER_REGION, (self.cfg.dock_ms() as f32 * 1.6).clamp(140.0, 700.0) as u32 + 80, None);
             // The glass keeps following the screen while it slides away, however slow the
             // animation is set; it stops once out of sight (see `on_stow_timer`).
-            SetTimer(self.hwnd, TIMER_STOW, (self.cfg.animation_ms as f32 * 1.6) as u32 + 120, None);
+            SetTimer(self.hwnd, TIMER_STOW, (self.cfg.dock_ms() as f32 * 1.6) as u32 + 120, None);
         }
     }
 
@@ -1497,7 +1538,7 @@ impl Dock {
         }
         self.schedule_preview_hide();
         unsafe {
-            SetTimer(self.hwnd, TIMER_REGION, (self.cfg.animation_ms as f32 * 1.6).clamp(140.0, 700.0) as u32 + 80, None);
+            SetTimer(self.hwnd, TIMER_REGION, (self.cfg.dock_ms() as f32 * 1.6).clamp(140.0, 700.0) as u32 + 80, None);
         }
         self.schedule_tuck();
     }
@@ -1933,7 +1974,7 @@ impl Dock {
     }
 
     fn bounce(&self, i: usize) {
-        if !self.cfg.bounce_on_launch {
+        if !self.cfg.bounces() {
             return;
         }
         let m = self.metrics();
@@ -2149,7 +2190,7 @@ impl Dock {
                 }
                 LAMP => {
                     if d.edit_config(|cfg| cfg.magic_lamp = !cfg.magic_lamp) {
-                        crate::minanim::set_enabled(d.cfg.magic_lamp);
+                        crate::minanim::set_enabled(d.cfg.lamp());
                     }
                 }
                 ONLY_HERE => {
@@ -2298,7 +2339,7 @@ impl Dock {
         // If only the pinned list changed (e.g. another dock pinned an app), update in place
         // so icons glide instead of the whole dock being rebuilt.
         let looks_same = Config { pinned: Vec::new(), ..cfg.clone() } == Config { pinned: Vec::new(), ..self.cfg.clone() };
-        crate::minanim::set_enabled(cfg.magic_lamp);
+        crate::minanim::set_enabled(cfg.lamp());
         self.cfg = cfg;
         self.cfg_text = text;
         if looks_same {
@@ -2834,7 +2875,7 @@ impl Dock {
         st.zones = zones;
         st.dot = look_dot;
         // The glass and the clock end slide to their new places with the icons.
-        let dur = self.cfg.animation_ms;
+        let dur = self.cfg.dock_ms();
         if let Some(g) = self.g.as_ref() {
             for (name, last, v) in [("TW", &mut st.tw, w), ("TX", &mut st.tx, tail_left)] {
                 if last.is_nan() {
@@ -2864,7 +2905,7 @@ impl Dock {
     /// others make room for it where it would land (`tray_gap`) and it stays hidden; a new
     /// icon, or one let go, fades in where it belongs.
     fn place_tray_icons(&mut self) {
-        let dur = self.cfg.animation_ms;
+        let dur = self.cfg.dock_ms();
         let c = self.gfx.compositor.clone();
         let Some(st) = self.status.as_mut() else { return };
         let first = st.overflow as usize;

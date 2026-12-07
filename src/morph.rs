@@ -19,8 +19,14 @@ use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetMonitorInfoW, HRGN, MONITO
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-pub const OPEN_MS: u32 = 350;
-pub const CLOSE_MS: u32 = 300;
+/// How long opening takes, at the speed set in Animations (a short fade with Reduce motion).
+pub fn open_ms() -> u32 {
+    if crate::motion::reduced() { 160 } else { crate::motion::ms(350, crate::motion::Kind::Popup) }
+}
+
+pub fn close_ms() -> u32 {
+    if crate::motion::reduced() { 130 } else { crate::motion::ms(300, crate::motion::Kind::Popup) }
+}
 /// The timer a pop-up gets when its panel has finished opening: it hands it to [`Stage::settle`].
 pub const TIMER_SETTLE: usize = 0x4D50;
 
@@ -175,7 +181,7 @@ impl Stage {
 
     /// Still growing.
     pub fn moving(&self) -> bool {
-        self.opened.get().is_some_and(|t| t.elapsed().as_millis() < OPEN_MS as u128)
+        self.opened.get().is_some_and(|t| t.elapsed().as_millis() < open_ms() as u128)
     }
 
     /// A mouse message's position, in the panel's pixels.
@@ -263,14 +269,16 @@ impl Stage {
     /// round, from where it is.
     pub fn grow(&self, hwnd: HWND, c: &Compositor, g: &Glass, open: bool) {
         let to = self.local(self.panel);
-        let from = self.local(self.from);
-        let pos = |r: RECT| v3(r.left as f32, r.top as f32, 0.0);
+        // With Reduce motion it doesn't grow at all: it fades in and out where it is.
+        let still = crate::motion::reduced();
+        let from = if still { to } else { self.local(self.from) };
+        let pos =|r: RECT| v3(r.left as f32, r.top as f32, 0.0);
         let size = |r: RECT| v2((r.right - r.left) as f32, (r.bottom - r.top) as f32);
         // The contents' shift that keeps them where they'll be when open.
         let shift = v2((to.left - from.left) as f32, (to.top - from.top) as f32);
         // The corners as round as the shape's (or the panel's own, if that's all that fits).
         let (fw, fh) = ((from.right - from.left) as f32, (from.bottom - from.top) as f32);
-        let corner_from = g.round.corner_scale(self.from_r, fw, fh);
+        let corner_from = if still { 1.0 } else { g.round.corner_scale(self.from_r, fw, fh) };
         let jumped = self.jumped.replace(false);
         if jumped || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             self.rest(g);
@@ -287,12 +295,12 @@ impl Stage {
         self.clip(hwnd, None);
         unsafe {
             if open {
-                SetTimer(hwnd, TIMER_SETTLE, OPEN_MS + 20, None);
+                SetTimer(hwnd, TIMER_SETTLE, open_ms() + 20, None);
             } else {
                 let _ = KillTimer(hwnd, TIMER_SETTLE);
             }
         }
-        let (target, ease, dur) = if open { (to, &self.open_ease, OPEN_MS) } else { (from, &self.close_ease, CLOSE_MS) };
+        let (target, ease, dur) = if open { (to, &self.open_ease, open_ms()) } else { (from, &self.close_ease, close_ms()) };
         let start = HSTRING::from("this.StartingValue");
         let run = || -> Result<()> {
             let a = c.CreateVector3KeyFrameAnimation()?;
@@ -323,10 +331,13 @@ impl Stage {
             // blink to come in) and lands back in it (only a blink to go).
             let a = c.CreateScalarKeyFrameAnimation()?;
             a.InsertExpressionKeyFrame(0.0, &start)?;
+            // (Not moving, it fades the whole time instead.)
             if open {
-                a.InsertKeyFrame(0.06, 1.0)?;
+                a.InsertKeyFrame(if still { 1.0 } else { 0.06 }, 1.0)?;
             } else {
-                a.InsertExpressionKeyFrame(0.94, &start)?;
+                if !still {
+                    a.InsertExpressionKeyFrame(0.94, &start)?;
+                }
                 a.InsertKeyFrame(1.0, 0.0)?;
             }
             a.SetDuration(ms(dur))?;

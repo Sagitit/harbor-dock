@@ -97,6 +97,12 @@ fn forget() {
     LAST.with(|l| *l.borrow_mut() = None);
 }
 
+/// Other speakers were chosen: look them up again (their volume, not the old ones').
+pub fn devices_changed() {
+    forget();
+    SPEAKERS.with(|s| *s.borrow_mut() = None);
+}
+
 /// Reads everything now (a reading from the last half second is shared: several docks ask).
 pub fn read() -> State {
     if let Some(s) = LAST.with(|l| l.borrow().as_ref().filter(|(_, t)| t.elapsed() < Duration::from_millis(500)).map(|(s, _)| s.clone())) {

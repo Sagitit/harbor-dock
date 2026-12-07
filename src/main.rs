@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+mod audio;
 mod config;
 mod dock;
 mod gfx;
@@ -33,6 +34,7 @@ mod ghost;
 mod overflow;
 mod quick;
 mod morph;
+mod motion;
 mod power;
 mod trayicon;
 mod settings;
@@ -220,6 +222,7 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 TIMER_PREVIEW => with_dock(hwnd, |d| d.on_preview_timer()),
                 TIMER_PREVIEW_HIDE => with_dock(hwnd, |d| d.on_preview_hide_timer()),
                 TIMER_STATUS => with_dock(hwnd, |d| d.on_status_timer()),
+                TIMER_TIP => with_dock(hwnd, |d| d.on_tip_timer()),
                 // While the dock is busy (its menu open), these must not be lost: try again shortly.
                 TIMER_REVEAL | TIMER_STOW => {
                     let done = with_dock(hwnd, |d| if id == TIMER_REVEAL { d.finish_reveal() } else { d.on_stow_timer() });
@@ -881,7 +884,7 @@ fn main() {
 
         let engine = gfx::Engine::new().unwrap_or_else(|e| fatal(&format!("Graphics setup failed.\n\n{e}")));
         minanim::prepare(&engine);
-        minanim::set_enabled(config::Config::load().0.magic_lamp);
+        minanim::set_enabled(config::Config::load().0.lamp());
         ENGINE.with(|e| *e.borrow_mut() = Some(engine));
         let (cfg, _) = config::Config::load(); // creates the settings file on first run
         if cfg.hide_taskbar {
