@@ -181,34 +181,15 @@ fn cached(hwnd: HWND, pid: u32) -> Option<Arc<Snap>> {
     SNAPS.with(|s| s.borrow().get(hwnd.0 as isize, pid))
 }
 
-thread_local! {
-    /// When a window was last seen unchanged since its picture was taken (see [`vouch`]).
-    static VOUCHED: RefCell<HashMap<isize, Instant>> = RefCell::new(HashMap::new());
-}
-
-/// How old the picture in memory of `hwnd` really is (not counting [`vouch`]).
-pub fn age(hwnd: HWND) -> Option<Duration> {
-    cached(hwnd, owner_pid(hwnd)).map(|s| s.taken.elapsed())
-}
-
-/// Nobody has used the mouse or keyboard since `hwnd`'s picture was taken, and it is still in
-/// front: its picture still shows it, so count it as fresh without taking it again.
-pub fn vouch(hwnd: HWND) {
-    if cached(hwnd, owner_pid(hwnd)).is_some() {
-        VOUCHED.with(|v| v.borrow_mut().insert(hwnd.0 as isize, Instant::now()));
-    }
-}
-
-/// How long ago `snap` (a picture of `hwnd`) was known to match the window.
-pub fn freshness(hwnd: HWND, snap: &Snap) -> Duration {
-    let age = snap.taken.elapsed();
-    VOUCHED.with(|v| v.borrow().get(&(hwnd.0 as isize)).filter(|t| **t >= snap.taken).map_or(age, |t| t.elapsed().min(age)))
+/// How long ago `snap` (a picture of `hwnd`) was taken. Only a picture really taken counts as
+/// fresh: a window can change with nobody touching it (a video, a progress bar).
+pub fn freshness(_hwnd: HWND, snap: &Snap) -> Duration {
+    snap.taken.elapsed()
 }
 
 /// Drop snapshots of windows that no longer exist.
 pub fn keep_only(alive: &[HWND]) {
     SNAPS.with(|s| s.borrow_mut().frames.retain(|k, _| alive.iter().any(|h| h.0 as isize == *k)));
-    VOUCHED.with(|v| v.borrow_mut().retain(|k, _| alive.iter().any(|h| h.0 as isize == *k)));
     // Every dock asks on each refresh; the folder is looked through at most every 10 seconds,
     // away from the UI.
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -257,8 +238,17 @@ fn prune_disk(folder: &Path) {
         }
         let Some(key) = name.strip_suffix(".bin").and_then(|k| isize::from_str_radix(k, 16).ok()) else { continue };
         let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        let old = modified.elapsed().is_ok_and(|age| age > DISK_MAX_AGE);
-        if old || !unsafe { IsWindow(HWND(key as *mut _)) }.as_bool() {
+        let hwnd = HWND(key as *mut _);
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            let _ = std::fs::remove_file(f.path());
+            continue;
+        }
+        // A window that is still minimized keeps its picture however old, and however full
+        // the folder: it is what its restore animation needs after the dock restarts.
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            continue;
+        }
+        if modified.elapsed().is_ok_and(|age| age > DISK_MAX_AGE) {
             let _ = std::fs::remove_file(f.path());
             continue;
         }
@@ -593,8 +583,10 @@ fn keep_ready(hwnd: HWND, pid: u32, snap: Option<Snap>, seed: bool) -> bool {
 /// No preview seed is queued: the minimize right after saves this picture at full size.
 pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duration) -> bool {
     let now = Instant::now();
-    // Asked for already when the mouse went down on its icon (see `capture_on_press`)?
-    let asked = PRESSED.take().filter(|(h, t)| *h == hwnd.0 as isize && now.duration_since(*t) < Duration::from_secs(2)).map_or(now, |(_, t)| t);
+    // Asked for already when the mouse went down on its icon (see `capture_on_press`)? A quick
+    // click's press is as good as its release; after a longer hold the window may have changed
+    // meanwhile, so the picture must come from now.
+    let asked = PRESSED.take().filter(|(h, t)| *h == hwnd.0 as isize && now.duration_since(*t) < Duration::from_millis(250)).map_or(now, |(_, t)| t);
     // That picture is already in.
     if cached(hwnd, owner_pid(hwnd)).is_some_and(|s| s.taken >= asked) {
         return true;

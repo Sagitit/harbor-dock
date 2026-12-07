@@ -197,6 +197,8 @@ pub struct Dock {
     drag: Option<Drag>,
     /// Auto-hide: the dock has slid off-screen and only a thin strip at the edge listens for the mouse.
     tucked: bool,
+    /// Tucked and the slide away has finished: nobody sees the glass any more.
+    stowed: bool,
     /// OLED care: how far along its slow drift the dock is (one step every couple of minutes),
     /// when it last moved, and whether it's dimmed because you're away.
     oled_step: usize,
@@ -269,6 +271,7 @@ impl Dock {
             hidden: false,
             drag: None,
             tucked: false,
+            stowed: false,
             oled_step: 0,
             oled_moved: std::time::Instant::now(),
             oled_dim: false,
@@ -409,6 +412,10 @@ impl Dock {
         let border_col = self.cfg.glass().border;
         // The whole dock slides down/up as one piece for auto-hide.
         self.tucked = false;
+        if self.stowed {
+            self.stowed = false;
+            self.sync_liquid();
+        }
         root.SetOffset(v3(0.0, 0.0, 0.0))?;
         root.SetImplicitAnimations(&anims)?;
         root.Children()?.InsertAtTop(&plate)?;
@@ -1146,7 +1153,8 @@ impl Dock {
         }
         let m = self.metrics();
         self.tucked = true;
-        self.sync_liquid();
+        // The glass keeps following the screen while it slides away; it stops once out of
+        // sight (see `on_region_timer`).
         let rest = self.rest_offset();
         let _ = self.gfx.root.SetOffset(v3(rest.X, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
         // Shrink the input area to the edge strip once the slide has finished.
@@ -1163,6 +1171,7 @@ impl Dock {
             return;
         }
         self.tucked = false;
+        self.stowed = false;
         self.sync_liquid();
         let _ = self.gfx.root.SetOffset(self.rest_offset());
         self.set_rest_region();
@@ -1410,6 +1419,10 @@ impl Dock {
         }
         if !self.hovering {
             self.set_rest_region();
+        }
+        if self.tucked && !self.stowed {
+            self.stowed = true;
+            self.sync_liquid();
         }
     }
 
@@ -2812,7 +2825,7 @@ impl Dock {
     /// The screen behind the dock changed (liquid glass), or a pop-up asked for its copy:
     /// refresh the dock's copy, unless the dock is tucked away or hidden.
     pub fn on_liquid_frame(&mut self) {
-        let away = self.tucked || self.hidden;
+        let away = self.stowed || self.hidden;
         if let Some(l) = self.liquid.as_mut() {
             l.on_frame(away);
         }
@@ -2822,7 +2835,7 @@ impl Dock {
     /// Liquid glass copies the screen only while someone can see it: not while the dock is
     /// tucked away or hidden for a full-screen app, unless a pop-up with liquid glass is open.
     fn sync_liquid(&mut self) {
-        let paused = (self.tucked || self.hidden) && !crate::liquid::popups_showing();
+        let paused = (self.stowed || self.hidden) && !crate::liquid::popups_showing();
         if let Some(l) = self.liquid.as_mut() {
             l.set_paused(paused);
         }
@@ -3117,7 +3130,7 @@ impl Dock {
             if *target == "desktop" {
                 show_desktop();
             } else {
-                crate::status::open(target);
+                crate::tiles::open_page(target);
             }
         }
         if !self.hovering {

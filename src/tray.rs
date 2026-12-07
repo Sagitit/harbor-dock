@@ -727,9 +727,11 @@ unsafe fn on_icon_message(b: &[u8]) -> (bool, bool) {
         let mut icons = icons.borrow_mut();
         let pos = icons.iter().position(|t| t.key == key);
         // An icon named by GUID stays with the program that made it: another one can't take it
-        // over (or remove it) by sending the same GUID.
+        // over (or remove it) by sending the same GUID. Once the program that made it has gone,
+        // its new copy (an update, run from a new folder) may take it back.
         if let Some(t) = pos.map(|i| &icons[i]) {
-            if t.guid.is_some() && !t.exe.is_empty() && !owner_exe.is_empty() && !t.exe.eq_ignore_ascii_case(&owner_exe) {
+            let alive = unsafe { IsWindow(t.owner) }.as_bool();
+            if alive && t.guid.is_some() && !t.exe.is_empty() && !owner_exe.is_empty() && !t.exe.eq_ignore_ascii_case(&owner_exe) {
                 trace(|| format!("  ignored: {key} belongs to {}", t.exe));
                 return;
             }
@@ -760,6 +762,9 @@ unsafe fn on_icon_message(b: &[u8]) -> (bool, bool) {
                 let t = &mut icons[i];
                 t.owner = owner;
                 t.uid = uid;
+                if !owner_exe.is_empty() {
+                    t.exe = owner_exe.clone();
+                }
                 if flags & NIF_MESSAGE != 0 {
                     t.callback = field(16).unwrap_or(0);
                 }

@@ -92,6 +92,11 @@ thread_local! {
     static NET: RefCell<Option<(Net, Instant)>> = const { RefCell::new(None) };
 }
 
+/// The sound was just changed here: the next reading must look again, not reuse the last one.
+fn forget() {
+    LAST.with(|l| *l.borrow_mut() = None);
+}
+
 /// Reads everything now (a reading from the last half second is shared: several docks ask).
 pub fn read() -> State {
     if let Some(s) = LAST.with(|l| l.borrow().as_ref().filter(|(_, t)| t.elapsed() < Duration::from_millis(500)).map(|(s, _)| s.clone())) {
@@ -225,6 +230,7 @@ pub fn volume() -> Option<(f32, bool)> {
 
 /// Sets the volume (0..1); any sound above zero also unmutes.
 pub fn set_volume(level: f32) {
+    forget();
     let Some(v) = speakers() else { return };
     unsafe {
         let _ = v.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
@@ -235,6 +241,7 @@ pub fn set_volume(level: f32) {
 }
 
 pub fn set_mute(muted: bool) {
+    forget();
     if let Some(v) = speakers() {
         unsafe {
             let _ = v.SetMute(muted, std::ptr::null());
@@ -249,6 +256,7 @@ pub fn battery_now() -> Option<(u8, bool)> {
 
 /// Turns the volume up or down by `delta` (0..1 scale); turning it up also unmutes.
 pub fn change_volume(delta: f32) {
+    forget();
     let Some(v) = speakers() else { return };
     unsafe {
         let now = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);

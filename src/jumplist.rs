@@ -49,34 +49,43 @@ fn folder() -> Option<std::path::PathBuf> {
     Some(std::path::Path::new(&appdata).join(r"Microsoft\Windows\Recent\CustomDestinations"))
 }
 
-/// Brings the cache up to date with the folder: new and changed files are read, gone ones forgotten.
-fn sync(cache: &mut std::collections::HashMap<std::path::PathBuf, Cached>) {
+/// Brings the cache up to date with the folder: new and changed files are read, gone ones
+/// forgotten. The files are read and parsed without holding the cache, so a right-click never
+/// waits on the background reader (or the other way round).
+fn sync() {
     let Some(dir) = folder() else { return };
     let Ok(files) = std::fs::read_dir(dir) else {
-        cache.clear();
+        if let Ok(mut c) = CACHE.lock() {
+            c.clear();
+        }
         return;
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut listed = Vec::new();
     for f in files.flatten() {
-        let path = f.path();
         let Ok(meta) = f.metadata() else { continue };
         // Kept small: a jump list is a few kilobytes.
         if !meta.is_file() || meta.len() > 4 << 20 {
             continue;
         }
-        let stamp = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
-        seen.insert(path.clone());
-        if cache.get(&path).is_some_and(|c| c.stamp == stamp) {
-            continue;
-        }
+        listed.push((f.path(), (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len())));
+    }
+    let stale: Vec<_> = {
+        let Ok(c) = CACHE.lock() else { return };
+        listed.iter().filter(|(p, s)| c.get(p).is_none_or(|e| e.stamp != *s)).cloned().collect()
+    };
+    let mut fresh = Vec::new();
+    for (path, stamp) in stale {
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let lower = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
         let words = |b: &[u8]| -> Vec<u16> { b.chunks_exact(2).map(|c| lower(u16::from_le_bytes([c[0], c[1]]))).collect() };
         let hay = [words(&bytes), words(bytes.get(1..).unwrap_or(&[]))];
         let lines = Some(parse(&bytes));
-        cache.insert(path, Cached { stamp, hay, lines });
+        fresh.push((path, Cached { stamp, hay, lines }));
     }
-    cache.retain(|p, _| seen.contains(p));
+    let Ok(mut c) = CACHE.lock() else { return };
+    c.extend(fresh);
+    let seen: std::collections::HashSet<_> = listed.into_iter().map(|(p, _)| p).collect();
+    c.retain(|p, _| seen.contains(p));
 }
 
 /// Reads the jump lists in the background (soon after start), so the first right-click on an
@@ -86,9 +95,7 @@ pub fn warm() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        if let Ok(mut c) = CACHE.lock() {
-            sync(&mut c);
-        }
+        sync();
     });
 }
 
@@ -116,8 +123,8 @@ fn belongs(task_path: &str, target: &crate::apps::Target) -> bool {
 pub fn for_program(target: &crate::apps::Target) -> Vec<Line> {
     let Some(exe_name) = target.exe_name.as_deref().filter(|n| !n.is_empty()) else { return Vec::new() };
     let needle: Vec<u16> = exe_name.to_lowercase().encode_utf16().collect();
-    let Ok(mut cache) = CACHE.lock() else { return Vec::new() };
-    sync(&mut cache);
+    sync();
+    let Ok(cache) = CACHE.lock() else { return Vec::new() };
     let mut best: Option<(std::time::SystemTime, Vec<Line>)> = None;
     for c in cache.values() {
         // Cheap check first: does the program's name appear in the file at all?

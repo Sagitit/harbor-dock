@@ -295,7 +295,14 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, _o
                     PENDING.with(|p| p.borrow_mut().take());
                     return;
                 }
-                let _ = ask(hwnd, MN_SELECTITEM, WPARAM(idx));
+                // If the app didn't take the selection in time, Enter could choose whatever it
+                // has highlighted instead: give the user the app's own menu back to pick from.
+                if ask(hwnd, MN_SELECTITEM, WPARAM(idx)).is_none() {
+                    log("menu didn't answer: showing the app's own");
+                    unhide(hwnd, rect);
+                    PENDING.with(|p| p.borrow_mut().take());
+                    return;
+                }
                 if level + 1 == path.len() {
                     log(&format!("choosing {:?}", texts));
                     key(hwnd, VK_RETURN.0);

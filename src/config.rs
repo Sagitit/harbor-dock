@@ -191,6 +191,28 @@ mod tests {
     }
 
     #[test]
+    fn a_slider_drag_backs_up_the_settings_from_before_the_drag() {
+        let dir = std::env::temp_dir().join(format!("harbor-config-drag-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let backup = path.with_extension("json.bak");
+        let before = Config { icon_size: 64.0, ..Config::default() }.save_to(&path, true).unwrap();
+        // Quick saves while dragging, then the save on release.
+        Config { icon_size: 70.0, ..Config::default() }.save_to(&path, false).unwrap();
+        Config { icon_size: 76.0, ..Config::default() }.save_to(&path, false).unwrap();
+        let after = Config { icon_size: 80.0, ..Config::default() }.save_with(&path, true, Some(&before)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), before);
+        // Let go where the last quick save was: still backed up from before the drag.
+        Config { icon_size: 90.0, ..Config::default() }.save_to(&path, false).unwrap();
+        let again = Config { icon_size: 90.0, ..Config::default() }.save_with(&path, true, Some(&after)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), again);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), after);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(backup).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn choosing_a_tiled_style_replaces_a_legacy_original_shape() {
         let mut cfg = Config { icon_shape: "original".into(), ..Config::default() };
         assert_eq!(cfg.effective_icon_style(), crate::gfx::IconStyle::Freeform);
@@ -267,13 +289,24 @@ impl Config {
         self.save_to(&config_path(), false)
     }
 
+    /// The save when a slider is let go: like [`Config::save`], but the backup becomes
+    /// `committed` (the settings file as it was before the quick saves), never a value the
+    /// slider only passed through.
+    pub fn save_after_quick(&self, committed: Option<&str>) -> io::Result<String> {
+        self.save_with(&config_path(), true, committed)
+    }
+
     fn save_to(&self, path: &Path, durable: bool) -> io::Result<String> {
+        self.save_with(path, durable, None)
+    }
+
+    fn save_with(&self, path: &Path, durable: bool, committed: Option<&str>) -> io::Result<String> {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_string_pretty(self)?;
         if durable {
-            write_safely(path, &text)?;
+            write_safely(path, &text, committed)?;
         } else {
             write_atomic(path, &text, false)?;
         }
@@ -301,17 +334,19 @@ impl Config {
 }
 
 /// Writes the settings so a power cut can't lose or damage them: to a new file, forced onto
-/// the disk, then swapped in. The copy it replaces is kept as config.json.bak.
-fn write_safely(path: &Path, text: &str) -> io::Result<()> {
+/// the disk, then swapped in. The copy it replaces (or `committed`, the last real save before
+/// some quick ones) is kept as config.json.bak.
+fn write_safely(path: &Path, text: &str, committed: Option<&str>) -> io::Result<()> {
+    let on_disk = std::fs::read_to_string(path).ok();
     // Only a file that reads back as settings becomes the backup.
-    if let Ok(previous) = std::fs::read_to_string(path) {
-        if previous == text {
-            // Already saved (a quick save may not have reached the disk yet: make sure it has).
-            return std::fs::OpenOptions::new().write(true).open(path)?.sync_all();
+    if let Some(previous) = committed.or(on_disk.as_deref()) {
+        if previous != text && serde_json::from_str::<Config>(previous.trim_start_matches('\u{feff}')).is_ok() {
+            write_atomic(&path.with_extension("json.bak"), previous, true)?;
         }
-        if serde_json::from_str::<Config>(previous.trim_start_matches('\u{feff}')).is_ok() {
-            write_atomic(&path.with_extension("json.bak"), &previous, true)?;
-        }
+    }
+    if on_disk.as_deref() == Some(text) {
+        // Already saved (a quick save may not have reached the disk yet: make sure it has).
+        return std::fs::OpenOptions::new().write(true).open(path)?.sync_all();
     }
     write_atomic(path, text, true)
 }

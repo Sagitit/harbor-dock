@@ -320,21 +320,10 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(windows::Win32::Graphics::Gdi::MonitorFromWindow(fg, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST), &mut mi);
                     // A maximized window is no game, even when it fills the screen (the taskbar is
                     // hidden, and browsers draw their own title bar): keep its picture fresh.
-                    // Nobody has touched the mouse or keyboard since the last picture of this same
-                    // window: it has most likely not changed. Take a new one only now and then
-                    // (a video can still change by itself).
-                    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-                    let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-                    let input = if GetLastInputInfo(&mut li).as_bool() { li.dwTime } else { 0 };
-                    thread_local! {
-                        static LAST_SNAP: std::cell::Cell<(isize, u32)> = const { std::cell::Cell::new((0, 0)) };
-                    }
-                    let idle_same = LAST_SNAP.get() == (fg.0 as isize, input) && snapshot::age(fg).is_some_and(|a| a < std::time::Duration::from_secs(10));
-                    if idle_same {
-                        // Keep the waiting cover and picture as they are: they still show it.
-                        snapshot::vouch(fg);
-                    } else if !IsIconic(fg).as_bool() && (IsZoomed(fg).as_bool() || !apps::foreground_is_fullscreen(mi.rcMonitor)) {
-                        LAST_SNAP.set((fg.0 as isize, input));
+                    // Taken every time, even with nobody at the mouse or keyboard: a video or a
+                    // progress bar changes by itself. An unchanged picture costs no redraw (the
+                    // cover skips identical pixels).
+                    if !IsIconic(fg).as_bool() && (IsZoomed(fg).as_bool() || !apps::foreground_is_fullscreen(mi.rcMonitor)) {
                         // With the fresh picture, the minimize cover waits ready over it.
                         // Taken on a thread of its own (see WM_APP_SNAP_READY).
                         snapshot::capture_soon(fg, hwnd, WM_APP_SNAP_READY, snapshot::Purpose::Foreground);
@@ -353,7 +342,9 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     use windows::Win32::System::SystemInformation::GetTickCount;
                     let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
                     let idle = if GetLastInputInfo(&mut li).as_bool() { GetTickCount().wrapping_sub(li.dwTime) } else { 0 };
-                    let mut needed = false;
+                    // While a dock is busy (its menu is open), try again on the next tick: the
+                    // docks couldn't be asked whether they still need it.
+                    let mut needed = DOCKS.with(|d| d.try_borrow_mut().is_err());
                     for_each_dock(|d| {
                         d.oled_tick(idle);
                         needed |= d.oled_active();

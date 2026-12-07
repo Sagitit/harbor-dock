@@ -292,6 +292,8 @@ struct Settings {
     save_pending: bool,
     /// The last save was a quick one (while dragging) that may not have reached the disk.
     unsynced: bool,
+    /// The settings file as it was before this drag's quick saves (it becomes the backup).
+    committed: Option<String>,
     tracking: bool,
 }
 
@@ -444,6 +446,7 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             anim_last: None,
             save_pending: false,
             unsynced: false,
+            committed: None,
             tracking: false,
         })
     }
@@ -618,11 +621,24 @@ impl Settings {
             return;
         }
         self.last_save = Instant::now();
-        let saved = if throttle { self.cfg.save_quick() } else { self.cfg.save() };
+        // The first quick save of a drag: remember the file as it was, for the backup.
+        if throttle && !self.unsynced {
+            self.committed = std::fs::read_to_string(crate::config::config_path()).ok();
+        }
+        let saved = if throttle {
+            self.cfg.save_quick()
+        } else if self.unsynced {
+            self.cfg.save_after_quick(self.committed.as_deref())
+        } else {
+            self.cfg.save()
+        };
         match saved {
             Ok(_) => {
                 self.saved_cfg = self.cfg.clone();
                 self.unsynced = throttle;
+                if !throttle {
+                    self.committed = None;
+                }
             }
             Err(error) if !throttle && self.dragging.is_none() => {
                 self.cfg = self.saved_cfg.clone();
