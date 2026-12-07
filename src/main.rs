@@ -733,6 +733,8 @@ fn main() {
             // Show the tray icons in the dock: apps now tell the dock about them too.
             tray::start(ctl, WM_APP_TRAY);
         }
+        // The apps' jump lists, read ahead in the background for the dock's menus.
+        jumplist::warm();
         // Harbor Dock's own tray icon: click it for Settings.
         trayicon::add(ctl, WM_APP_OWN_TRAY);
         if !config::config_dir().join("tray-icon-placed").exists() {

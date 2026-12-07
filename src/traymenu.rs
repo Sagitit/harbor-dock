@@ -193,6 +193,44 @@ fn key(menu: HWND, vk: u16) {
     }
 }
 
+/// Sends a menu message, waiting at most half a second for the app (a busy app must not hold
+/// the dock up).
+fn ask(hwnd: HWND, msg: u32, wp: WPARAM) -> Option<isize> {
+    let mut result = 0usize;
+    let ok = unsafe { SendMessageTimeoutW(hwnd, msg, wp, LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut result)) };
+    (ok.0 != 0).then_some(result as isize)
+}
+
+/// Was process `pid` started by `owner` (directly, or by a process it started)? That's how an
+/// app's helper (a menu drawn in a process of its own) is told from an unrelated app.
+fn helper_of(pid: u32, owner: u32) -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    if owner == 0 {
+        return false;
+    }
+    let mut parents = std::collections::HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            parents.insert(e.th32ProcessID, e.th32ParentProcessID);
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    // A few generations up at most (process ids are reused: stop at a loop).
+    let mut at = pid;
+    for _ in 0..4 {
+        match parents.get(&at) {
+            Some(&p) if p == owner => return true,
+            Some(&p) if p != 0 && p != at => at = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, _obj: i32, _child: i32, _thread: u32, _time: u32) {
     unsafe {
         let mut pid = 0u32;
@@ -205,17 +243,17 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, _o
         }
         if pid != want_pid {
             // Some apps draw their menus in a helper process of their own (Steam's comes from
-            // steamwebhelper): any menu but the dock's own that opens right after the click is
-            // taken to be the one asked for.
-            if pid == std::process::id() {
+            // steamwebhelper, which it started). Only such a helper's menu counts: any other
+            // app's popup that happens to open just then is left alone.
+            if pid == std::process::id() || !helper_of(pid, want_pid) {
                 return;
             }
-            log(&format!("menu from another process {pid}"));
+            log(&format!("menu from helper process {pid}"));
         }
         let mut rect = RECT::default();
         let _ = GetWindowRect(hwnd, &mut rect);
         hide(hwnd);
-        let hmenu = HMENU(SendMessageW(hwnd, MN_GETHMENU, WPARAM(0), LPARAM(0)).0 as *mut _);
+        let hmenu = HMENU(ask(hwnd, MN_GETHMENU, WPARAM(0)).unwrap_or(0) as *mut _);
         {
             let mut class = [0u16; 64];
             let n = GetClassNameW(hwnd, &mut class);
@@ -257,7 +295,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, _o
                     PENDING.with(|p| p.borrow_mut().take());
                     return;
                 }
-                SendMessageW(hwnd, MN_SELECTITEM, WPARAM(idx), LPARAM(0));
+                let _ = ask(hwnd, MN_SELECTITEM, WPARAM(idx));
                 if level + 1 == path.len() {
                     log(&format!("choosing {:?}", texts));
                     key(hwnd, VK_RETURN.0);
@@ -499,8 +537,9 @@ unsafe fn walk(acc: &IAccessible, depth: usize, in_frame: bool, out: &mut Vec<Ac
         if depth > 6 {
             return;
         }
+        // A menu has tens of items: a provider claiming thousands is not one (and is not read).
         let n = acc.accChildCount().unwrap_or(0);
-        if n <= 0 {
+        if n <= 0 || n > 400 || out.len() > 400 {
             return;
         }
         let mut kids = vec![VARIANT::default(); n as usize];

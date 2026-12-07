@@ -107,6 +107,16 @@ impl Tile {
     }
 }
 
+/// Opens what [`Tile::page`] names: a Windows page, or a program that comes with Windows
+/// (from the system folder, never by bare name).
+pub fn open_page(page: &str) {
+    if page.ends_with(".exe") {
+        crate::apps::launch(&crate::apps::system_program(page), "");
+    } else {
+        crate::status::open(page);
+    }
+}
+
 fn file() -> std::path::PathBuf {
     crate::config::config_dir().join("quick-tiles.txt")
 }

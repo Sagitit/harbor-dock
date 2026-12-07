@@ -1382,7 +1382,7 @@ fn run(hwnd: HWND, action: Action) {
                 });
             }
         }
-        Action::Button("open_file") => crate::apps::launch("notepad.exe", &format!("\"{}\"", crate::config::config_path().display())),
+        Action::Button("open_file") => crate::apps::launch(&crate::apps::system_program("notepad.exe"), &format!("\"{}\"", crate::config::config_path().display())),
         Action::Button("setup") => crate::open_setup(),
         Action::Button("quit") => unsafe { PostQuitMessage(0) },
         Action::Button(_) => {}

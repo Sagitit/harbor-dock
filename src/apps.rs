@@ -396,6 +396,15 @@ impl WindowScanner {
     }
 }
 
+/// A program that comes with Windows, by its full path in the system folder (System32): never
+/// looked up by name, which could find a same-named program in the current folder first.
+pub fn system_program(name: &str) -> String {
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    let dir = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { r"C:\Windows\System32".to_string() };
+    format!(r"{dir}\{name}")
+}
+
 pub fn launch(path: &str, args: &str) {
     unsafe {
         let file = HSTRING::from(path);

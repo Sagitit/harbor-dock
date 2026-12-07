@@ -33,32 +33,104 @@ pub enum Line {
     Separator,
 }
 
-/// The jump list of the app whose program is `exe_name` (e.g. "steam.exe"), if it has one.
-pub fn for_program(exe_name: &str) -> Vec<Line> {
-    let exe_name = exe_name.to_lowercase();
-    if exe_name.is_empty() {
-        return Vec::new();
-    }
-    let Ok(appdata) = std::env::var("APPDATA") else { return Vec::new() };
-    let dir = std::path::Path::new(&appdata).join("Microsoft\\Windows\\Recent\\CustomDestinations");
-    let Ok(files) = std::fs::read_dir(dir) else { return Vec::new() };
-    let needle: Vec<u16> = exe_name.encode_utf16().collect();
-    let mut best: Option<(std::time::SystemTime, Vec<Line>)> = None;
+/// One jump-list file as last read: its stamp (changed, size), its text (lower-case, read at
+/// both byte alignments, for a quick "is this program named in it" check), and its lines once
+/// parsed. Files are read again only when they change.
+struct Cached {
+    stamp: (std::time::SystemTime, u64),
+    hay: [Vec<u16>; 2],
+    lines: Option<Vec<Line>>,
+}
+
+static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Cached>>> = std::sync::LazyLock::new(Default::default);
+
+fn folder() -> Option<std::path::PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    Some(std::path::Path::new(&appdata).join(r"Microsoft\Windows\Recent\CustomDestinations"))
+}
+
+/// Brings the cache up to date with the folder: new and changed files are read, gone ones forgotten.
+fn sync(cache: &mut std::collections::HashMap<std::path::PathBuf, Cached>) {
+    let Some(dir) = folder() else { return };
+    let Ok(files) = std::fs::read_dir(dir) else {
+        cache.clear();
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
     for f in files.flatten() {
-        let Ok(bytes) = std::fs::read(f.path()) else { continue };
-        // Cheap check first: does the program's name appear in the file at all?
-        if !contains_utf16_ci(&bytes, &needle) {
+        let path = f.path();
+        let Ok(meta) = f.metadata() else { continue };
+        // Kept small: a jump list is a few kilobytes.
+        if !meta.is_file() || meta.len() > 4 << 20 {
             continue;
         }
-        let lines = parse(&bytes);
-        let mine = lines.iter().any(|l| matches!(l, Line::Task(t) if crate::apps::file_name(&t.path) == exe_name));
-        if !mine {
+        let stamp = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+        seen.insert(path.clone());
+        if cache.get(&path).is_some_and(|c| c.stamp == stamp) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let lower = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
+        let words = |b: &[u8]| -> Vec<u16> { b.chunks_exact(2).map(|c| lower(u16::from_le_bytes([c[0], c[1]]))).collect() };
+        let hay = [words(&bytes), words(bytes.get(1..).unwrap_or(&[]))];
+        let lines = Some(parse(&bytes));
+        cache.insert(path, Cached { stamp, hay, lines });
+    }
+    cache.retain(|p, _| seen.contains(p));
+}
+
+/// Reads the jump lists in the background (soon after start), so the first right-click on an
+/// app finds them ready.
+pub fn warm() {
+    let _ = std::thread::Builder::new().name("Harbor jump lists".into()).spawn(|| {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        if let Ok(mut c) = CACHE.lock() {
+            sync(&mut c);
+        }
+    });
+}
+
+/// Does a task's program belong to the app `target` names? The same program name in the app's
+/// own folder (or the folder above, for apps that start through an updater beside a versioned
+/// folder): another app that happens to use the same file name doesn't count.
+fn belongs(task_path: &str, target: &crate::apps::Target) -> bool {
+    let task = task_path.to_lowercase();
+    let Some(name) = target.exe_name.as_deref() else { return false };
+    if let Some(exe) = target.exe.as_deref() {
+        if task == exe {
+            return true;
+        }
+        if crate::apps::file_name(&task) != name {
+            return false;
+        }
+        let parent = |p: &str| p.rsplit_once('\\').map(|(d, _)| d.to_string()).unwrap_or_default();
+        let (td, ed) = (parent(&task), parent(exe));
+        return !ed.is_empty() && (td == ed || td.starts_with(&format!("{ed}\\")) || ed.starts_with(&format!("{td}\\")));
+    }
+    crate::apps::file_name(&task) == name
+}
+
+/// The jump list of the app `target` points at (e.g. Steam), if it has one.
+pub fn for_program(target: &crate::apps::Target) -> Vec<Line> {
+    let Some(exe_name) = target.exe_name.as_deref().filter(|n| !n.is_empty()) else { return Vec::new() };
+    let needle: Vec<u16> = exe_name.to_lowercase().encode_utf16().collect();
+    let Ok(mut cache) = CACHE.lock() else { return Vec::new() };
+    sync(&mut cache);
+    let mut best: Option<(std::time::SystemTime, Vec<Line>)> = None;
+    for c in cache.values() {
+        // Cheap check first: does the program's name appear in the file at all?
+        if !c.hay.iter().any(|h| h.windows(needle.len()).any(|w| w == &needle[..])) {
+            continue;
+        }
+        let Some(lines) = c.lines.as_ref() else { continue };
+        if !lines.iter().any(|l| matches!(l, Line::Task(t) if belongs(&t.path, target))) {
             continue;
         }
         // Several files can match (old copies): the newest wins.
-        let when = f.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(t, _)| when > *t) {
-            best = Some((when, lines));
+        if best.as_ref().is_none_or(|(t, _)| c.stamp.0 > *t) {
+            best = Some((c.stamp.0, lines.clone()));
         }
     }
     best.map(|(_, l)| l).unwrap_or_default()
@@ -77,14 +149,6 @@ pub fn run(t: &Task) {
             windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
         );
     }
-}
-
-fn contains_utf16_ci(bytes: &[u8], needle: &[u16]) -> bool {
-    let hay: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    let lower = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
-    // Text can start on an odd byte too.
-    let odd: Vec<u16> = bytes.get(1..).unwrap_or(&[]).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    [hay, odd].iter().any(|h| h.windows(needle.len()).any(|w| w.iter().zip(needle).all(|(&a, &b)| lower(a) == b)))
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {

@@ -2090,8 +2090,8 @@ impl Dock {
                 };
                 e.push(Entry::Header(name));
                 // The app's own jump list (Library, Store, recent items…), in the dock's style.
-                let exe = apps::resolve_target(&it.launch).exe_name.unwrap_or_default();
-                let lines = crate::jumplist::for_program(&exe);
+                let target = apps::resolve_target(&it.launch);
+                let lines = crate::jumplist::for_program(&target);
                 if !lines.is_empty() {
                     for line in lines {
                         match line {

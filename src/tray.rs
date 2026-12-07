@@ -566,16 +566,24 @@ fn bring_to_front(hwnd: HWND) {
     }
 }
 
-/// Windows' own taskbar window.
+/// Windows' own taskbar window: one of that name that belongs to the shell (Explorer), not any
+/// window that merely calls itself that.
 pub fn windows_taskbar() -> Option<HWND> {
     let host = HOST.with(|h| h.get());
     let mut after = HWND::default();
     unsafe {
+        let shell = GetShellWindow();
+        let mut shell_pid = 0u32;
+        if shell.is_invalid() || GetWindowThreadProcessId(shell, Some(&mut shell_pid)) == 0 || shell_pid == 0 {
+            return None;
+        }
         while let Ok(h) = FindWindowExW(HWND::default(), after, w!("Shell_TrayWnd"), None) {
             if h.is_invalid() {
                 return None;
             }
-            if h.0 as isize != host {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if h.0 as isize != host && pid == shell_pid {
                 return Some(h);
             }
             after = h;
@@ -584,12 +592,14 @@ pub fn windows_taskbar() -> Option<HWND> {
     None
 }
 
-/// Passes a message on to Windows' taskbar and returns its answer.
+/// Passes a message on to Windows' taskbar and returns its answer: tray messages (`copy`) wait
+/// up to a second for it, anything else a moment (the dock's own window waits meanwhile).
 fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let tb = windows_taskbar()?;
     let mut result = 0usize;
     let t0 = std::time::Instant::now();
-    let ok = unsafe { SendMessageTimeoutW(tb, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, Some(&mut result)) };
+    let wait = if msg == WM_COPYDATA { 1000 } else { 250 };
+    let ok = unsafe { SendMessageTimeoutW(tb, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, wait, Some(&mut result)) };
     let ms = t0.elapsed().as_millis();
     if ms > 50 {
         trace(|| format!("forward {msg:#x} took {ms} ms (ok={})", ok.0 != 0));
@@ -697,13 +707,18 @@ unsafe fn on_icon_message(b: &[u8]) -> (bool, bool) {
     let field = |at: usize| read_u32(nid, at);
     let (Some(hwnd), Some(uid), Some(flags)) = (field(4), field(8), field(12)) else { return (false, false) };
     let owner = HWND(handle(hwnd) as *mut _);
+    // An icon belongs to a real window (Windows itself refuses the rest).
+    if cmd != NIM_DELETE && !unsafe { IsWindow(owner) }.as_bool() {
+        return (false, false);
+    }
+    let owner_exe = crate::apps::window_exe(owner);
     // Icons can be identified by a GUID instead of window + number.
     let guid = (flags & NIF_GUID != 0).then(|| nid.get(936..952)).flatten().filter(|g| g.iter().any(|&x| x != 0));
     let key = match guid {
         Some(g) => format!("guid:{}", g.iter().map(|x| format!("{x:02x}")).collect::<String>()),
         None => format!("{hwnd:x}:{uid}"),
     };
-    trace(|| format!("cmd={cmd} key={key} flags={flags:#x} state={:?} mask={:?} exe={} owner={hwnd:x} callback={:?}", field(280), field(284), crate::apps::window_exe(owner), field(16)));
+    trace(|| format!("cmd={cmd} key={key} flags={flags:#x} state={:?} mask={:?} exe={owner_exe} owner={hwnd:x} callback={:?}", field(280), field(284), field(16)));
     let mut changed = false;
     let mut kept = false;
     let mut added = false;
@@ -711,6 +726,14 @@ unsafe fn on_icon_message(b: &[u8]) -> (bool, bool) {
     ICONS.with(|icons| {
         let mut icons = icons.borrow_mut();
         let pos = icons.iter().position(|t| t.key == key);
+        // An icon named by GUID stays with the program that made it: another one can't take it
+        // over (or remove it) by sending the same GUID.
+        if let Some(t) = pos.map(|i| &icons[i]) {
+            if t.guid.is_some() && !t.exe.is_empty() && !owner_exe.is_empty() && !t.exe.eq_ignore_ascii_case(&owner_exe) {
+                trace(|| format!("  ignored: {key} belongs to {}", t.exe));
+                return;
+            }
+        }
         match cmd {
             NIM_ADD | NIM_MODIFY => {
                 let i = match pos {
@@ -727,7 +750,7 @@ unsafe fn on_icon_message(b: &[u8]) -> (bool, bool) {
                             hidden: false,
                             image: None,
                             guid: guid.map(guid_text),
-                            exe: crate::apps::window_exe(owner),
+                            exe: owner_exe.clone(),
                             promoted: false,
                         });
                         added = true;

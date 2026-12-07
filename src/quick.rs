@@ -966,7 +966,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 if let Some(Some(uri)) = with(|c| c.on_click(x, y, msg == WM_RBUTTONUP)) {
                     close();
-                    crate::status::open(uri);
+                    crate::tiles::open_page(uri);
                 }
                 LRESULT(0)
             }
