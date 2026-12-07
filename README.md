@@ -12,7 +12,6 @@ A single 1.6 MB program written in Rust, drawn on the same GPU animation engine 
 [![Rust](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#building-from-source)
 [![Version](https://img.shields.io/github/v/release/Sagitit/harbor-dock?style=for-the-badge&label=version&color=8A63D2)](https://github.com/Sagitit/harbor-dock/releases/latest)
 [![Download](https://img.shields.io/badge/Download-HarborDock.exe-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Sagitit/harbor-dock/releases/latest/download/HarborDock.exe)
-[![Vibe-coded](https://img.shields.io/badge/Vibe--coded-with_AI-D97757?style=for-the-badge&logo=claude&logoColor=white)](#how-this-was-made)
 
 <br>
 
@@ -147,13 +146,11 @@ cargo build --release
 - Jump lists show the items apps add themselves; Windows' own recent-files lists aren't read yet.
 - Steam's tray menu keeps its own look (Steam turns off the accessibility interface needed to read it).
 
-## How this was made
+## Credits
 
-Harbor Dock is **vibe-coded**. I don't know how to code: every line was written by AI ([Claude Code](https://claude.com/claude-code)) from my descriptions of what I wanted, and each change was checked by a second AI ([Codex](https://github.com/openai/codex)) acting as code reviewer. My part was the idea, the taste, and a lot of testing on my own PC.
-
-It's my daily dock, and it has been through many rounds of review for crashes, speed and disk use. Still, a human programmer has never read it, so treat it as a hobby project: if something breaks, [open an issue](https://github.com/Sagitit/harbor-dock/issues) and describe what you saw.
+Built with the help of AI ([Claude Code](https://claude.com/claude-code), reviewed by [Codex](https://github.com/openai/codex)). Found a bug? [Open an issue](https://github.com/Sagitit/harbor-dock/issues).
 
 <div align="center">
 <br>
-<sub>Made for Windows 11 · Rust + Windows Composition · built with AI</sub>
+<sub>Made for Windows 11 · Rust + Windows Composition</sub>
 </div>
