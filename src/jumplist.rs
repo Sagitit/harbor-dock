@@ -71,24 +71,24 @@ fn sync() {
     }
     let stale: Vec<_> = {
         let Ok(c) = CACHE.lock() else { return };
-        listed.iter().filter(|(p, s)| c.get(p).is_none_or(|e| e.stamp != *s)).cloned().collect()
+        listed.iter().filter(|(p, s)| c.get(p).is_none_or(|e| e.stamp != *s)).map(|(p, s)| (p.clone(), *s, c.get(p).map(|e| e.stamp))).collect()
     };
     let mut fresh = Vec::new();
-    for (path, stamp) in stale {
+    for (path, stamp, before) in stale {
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let lower = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
         let words = |b: &[u8]| -> Vec<u16> { b.chunks_exact(2).map(|c| lower(u16::from_le_bytes([c[0], c[1]]))).collect() };
         let hay = [words(&bytes), words(bytes.get(1..).unwrap_or(&[]))];
         let lines = Some(parse(&bytes));
-        fresh.push((path, Cached { stamp, hay, lines }));
+        fresh.push((path, before, Cached { stamp, hay, lines }));
     }
-    // Another reader may have published meanwhile: keep a result only if the file is still the
-    // one it read (a slow, older read never replaces a newer one). The files are looked at
-    // before taking the cache, so a right-click never waits on the disk.
-    let current: Vec<_> = fresh.iter().map(|(path, _)| std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))).collect();
+    // Keep a result only if the file is still the one it read, and nobody else has published
+    // for it since this read began (a slow, older read never replaces a newer one). The files
+    // are looked at before taking the cache, so a right-click never waits on the disk.
+    let current: Vec<_> = fresh.iter().map(|(path, ..)| std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))).collect();
     let Ok(mut c) = CACHE.lock() else { return };
-    for ((path, entry), now) in fresh.into_iter().zip(current) {
-        if now == Some(entry.stamp) && c.get(&path).is_none_or(|e| e.stamp != entry.stamp) {
+    for ((path, before, entry), now) in fresh.into_iter().zip(current) {
+        if now == Some(entry.stamp) && c.get(&path).map(|e| e.stamp) == before {
             c.insert(path, entry);
         }
     }

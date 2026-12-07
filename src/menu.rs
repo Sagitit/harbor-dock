@@ -56,6 +56,8 @@ pub enum Event {
     Timer(usize),
     /// A switch or a tick was clicked.
     Toggled(usize),
+    /// The screen behind the owner changed (its liquid glass has a new frame to draw).
+    Glass,
 }
 
 /// The caller's answer to an `Event`.
@@ -320,6 +322,13 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         }
         if msg.message == WM_TIMER && msg.hwnd == owner && matches!(on_event(Event::Timer(msg.wParam.0)), Reply::Handled) {
             continue;
+        }
+        // The owner's glass keeps up with the screen while its menu is open.
+        if msg.message == crate::liquid::WM_APP_LIQUID && msg.hwnd == owner {
+            crate::liquid::on_message(owner);
+            if matches!(on_event(Event::Glass), Reply::Handled) {
+                continue;
+            }
         }
         unsafe {
             let _ = TranslateMessage(&msg);

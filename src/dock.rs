@@ -1936,11 +1936,6 @@ impl Dock {
     /// new entries (the menu then stays open), or None to close the menu and return it.
     fn run_menu(&mut self, entries: Vec<crate::menu::Entry>, centre_x: Option<i32>, toggle: Option<fn(&mut Dock, usize) -> Option<Vec<crate::menu::Entry>>>) -> Option<usize> {
         use crate::menu::{Event, Place, Reply};
-        // The menu holds the dock until it closes: a return still waiting for the glass's
-        // first new picture happens now, not after the menu.
-        if self.reveal_slide || self.reveal_show {
-            self.finish_reveal();
-        }
         let m = self.metrics();
         let mut wr = RECT::default();
         let mut pt = POINT::default();
@@ -1958,6 +1953,22 @@ impl Dock {
                     let _ = KillTimer(hwnd, id);
                 }
                 self.on_status_timer();
+                Reply::Handled
+            }
+            // So does the glass (and a return waiting for its first new picture finishes).
+            Event::Glass => {
+                self.on_liquid_frame();
+                Reply::Handled
+            }
+            Event::Timer(id) if id == TIMER_REVEAL || id == TIMER_STOW => {
+                unsafe {
+                    let _ = KillTimer(hwnd, id);
+                }
+                if id == TIMER_REVEAL {
+                    self.finish_reveal();
+                } else {
+                    self.on_stow_timer();
+                }
                 Reply::Handled
             }
             Event::Toggled(id) => match toggle.and_then(|f| f(self, id)) {
