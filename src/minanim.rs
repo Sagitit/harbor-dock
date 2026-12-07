@@ -273,9 +273,11 @@ const QUIET_MS: u64 = 1500;
 /// into the icon. Restores that Windows starts itself (Alt+Tab etc.) just appear: the window
 /// is already on screen by then, so the effect can't stand in for it.
 /// Returns false only when there's no recent picture to play it with.
-/// With `any_age`, an older picture will do (better than the window just vanishing).
+/// With `any_age`, an older picture will do (better than the window just vanishing), unless
+/// Windows' own shrink is playing this minimize (it wasn't switched off for it): two effects at
+/// once, one of them from an old picture, would be worse than Windows' alone.
 pub fn play(engine: &Rc<Engine>, target: HWND, icon: RECT, any_age: bool) -> bool {
-    if !ENABLED.load(Ordering::Relaxed) {
+    if !ENABLED.load(Ordering::Relaxed) || (any_age && windows_animation()) {
         return true;
     }
     unsafe {

@@ -11,6 +11,7 @@ use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -48,58 +49,79 @@ fn is_dark(hwnd: HWND) -> bool {
     unsafe { DwmGetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut on as *mut _ as *mut _, std::mem::size_of::<BOOL>() as u32) }.is_ok() && on.as_bool()
 }
 
+struct Cached {
+    pid: u32,
+    frame: Arc<Snap>,
+    /// The capture as taken: neither shrunk to a thumbnail since nor read back from disk. Only
+    /// such a picture may replace the sharp recovery image on disk.
+    full: bool,
+}
+
 #[derive(Default)]
 struct FrameCache {
-    frames: HashMap<isize, (u32, Arc<Snap>)>,
+    frames: HashMap<isize, Cached>,
 }
 
 impl FrameCache {
     fn get(&self, key: isize, pid: u32) -> Option<Arc<Snap>> {
-        self.frames.get(&key).filter(|(owner, _)| *owner == pid).map(|(_, frame)| frame.clone())
+        self.frames.get(&key).filter(|c| c.pid == pid).map(|c| c.frame.clone())
+    }
+
+    /// The picture, and whether it is still the full capture (see `Cached::full`).
+    fn get_full(&self, key: isize, pid: u32) -> Option<(Arc<Snap>, bool)> {
+        self.frames.get(&key).filter(|c| c.pid == pid).map(|c| (c.frame.clone(), c.full))
     }
 
     fn demote(&mut self, key: isize, pid: u32) -> Option<Arc<Snap>> {
-        let (_, frame) = self.frames.get_mut(&key).filter(|(owner, _)| *owner == pid)?;
-        if let Some(thumb) = resized(frame, PREVIEW_EDGE) {
-            *frame = Arc::new(thumb);
-        }
-        Some(frame.clone())
+        let c = self.frames.get_mut(&key).filter(|c| c.pid == pid)?;
+        c.shrink();
+        Some(c.frame.clone())
     }
 
     fn pixel_bytes(&self) -> usize {
-        self.frames.values().map(|(_, frame)| frame.pixels.len()).sum()
+        self.frames.values().map(|c| c.frame.pixels.len()).sum()
     }
 
-    fn insert(&mut self, key: isize, pid: u32, frame: Arc<Snap>, sharp: bool) -> Arc<Snap> {
-        let limit = if sharp { ANIMATION_EDGE } else { PREVIEW_EDGE };
+    /// `capture`: a picture just taken (kept at animation size); otherwise one read back from
+    /// disk (kept at preview size).
+    fn insert(&mut self, key: isize, pid: u32, frame: Arc<Snap>, capture: bool) -> Arc<Snap> {
+        let limit = if capture { ANIMATION_EDGE } else { PREVIEW_EDGE };
         let frame = resized(&frame, limit).map(Arc::new).unwrap_or(frame);
         if edge(&frame) > PREVIEW_EDGE {
-            for (&previous, (_, current)) in &mut self.frames {
+            for (&previous, current) in &mut self.frames {
                 if previous != key {
-                    if let Some(thumb) = resized(current, PREVIEW_EDGE) {
-                        *current = Arc::new(thumb);
-                    }
+                    current.shrink();
                 }
             }
         }
-        self.frames.insert(key, (pid, frame.clone()));
+        self.frames.insert(key, Cached { pid, frame: frame.clone(), full: capture });
         let mut bytes = self.pixel_bytes();
         if bytes > CACHE_PIXEL_BUDGET {
             let mut older: Vec<_> = self.frames.iter()
                 .filter(|(other, _)| **other != key)
-                .map(|(&other, (_, frame))| (frame.taken, other))
+                .map(|(&other, c)| (c.frame.taken, other))
                 .collect();
             older.sort_unstable();
             for (_, other) in older {
                 if bytes <= CACHE_PIXEL_BUDGET {
                     break;
                 }
-                if let Some((_, old)) = self.frames.remove(&other) {
-                    bytes -= old.pixels.len();
+                if let Some(old) = self.frames.remove(&other) {
+                    bytes -= old.frame.pixels.len();
                 }
             }
         }
         frame
+    }
+}
+
+impl Cached {
+    /// Down to a thumbnail (a small window's picture already is one, and stays full).
+    fn shrink(&mut self) {
+        if let Some(thumb) = resized(&self.frame, PREVIEW_EDGE) {
+            self.frame = Arc::new(thumb);
+            self.full = false;
+        }
     }
 }
 
@@ -158,7 +180,15 @@ fn prune_disk(folder: &Path) {
     if let Ok(dir) = std::fs::read_dir(folder) {
         for f in dir.flatten() {
             let name = f.file_name().to_string_lossy().to_string();
-            // Only the writer owns staging files.
+            // Staging files belong to this run's writer while it works. Any other one was left
+            // by an earlier run (`{key}.tmp` by older versions, `{key}.{pid}.tmp` by one that
+            // quit mid-write).
+            if let Some(stem) = name.strip_suffix(".tmp") {
+                if stem.rsplit_once('.').map(|(_, pid)| pid) != Some(&*std::process::id().to_string()) {
+                    let _ = std::fs::remove_file(f.path());
+                }
+                continue;
+            }
             let Some(key) = name.strip_suffix(".bin").and_then(|k| isize::from_str_radix(k, 16).ok()) else { continue };
             if !unsafe { IsWindow(HWND(key as *mut _)) }.as_bool() {
                 let _ = std::fs::remove_file(f.path());
@@ -330,11 +360,12 @@ fn read_frame_pixels(file: &mut (impl Read + Seek), w: u32, h: u32, limit: u32) 
 }
 
 /// `hwnd` is being minimized: keep its picture sharp on disk too, so it still comes back sharp
-/// after the dock restarts.
+/// after the dock restarts. A thumbnail never replaces a sharper image already saved; it only
+/// seeds one when there's none.
 pub fn minimized(hwnd: HWND) {
     let pid = owner_pid(hwnd);
-    if let Some(s) = cached(hwnd, pid) {
-        save(hwnd, pid, s, true);
+    if let Some((s, full)) = SNAPS.with(|c| c.borrow().get_full(hwnd.0 as isize, pid)) {
+        save(hwnd, pid, s, full);
         SNAPS.with(|s| s.borrow_mut().demote(hwnd.0 as isize, pid));
     }
 }
@@ -354,25 +385,30 @@ pub enum Purpose {
 
 #[derive(Default)]
 struct CaptureQueue {
-    in_flight: HashMap<isize, Purpose>,
+    /// Windows being captured: why, and since when.
+    in_flight: HashMap<isize, (Purpose, Instant)>,
     ready: VecDeque<(isize, u32, Option<Snap>)>,
 }
 
 static CAPTURES: LazyLock<Mutex<CaptureQueue>> = LazyLock::new(|| Mutex::new(CaptureQueue::default()));
 const CAPTURE_LIMIT: usize = 2;
+/// A capture still running after this is stuck on a window that stopped responding. It keeps
+/// its window from getting a second worker, but no longer takes up one of the shared slots.
+const CAPTURE_STALL: Duration = Duration::from_secs(2);
 
 impl CaptureQueue {
     fn begin(&mut self, window: isize, purpose: Purpose) -> bool {
-        if let Some(current) = self.in_flight.get_mut(&window) {
+        if let Some((current, _)) = self.in_flight.get_mut(&window) {
             if purpose == Purpose::PreMinimize || *current == Purpose::Preview {
                 *current = purpose;
             }
             return false;
         }
-        if self.in_flight.len() >= CAPTURE_LIMIT {
+        let running = self.in_flight.values().filter(|(_, since)| since.elapsed() < CAPTURE_STALL).count();
+        if running >= CAPTURE_LIMIT {
             return false;
         }
-        self.in_flight.insert(window, purpose);
+        self.in_flight.insert(window, (purpose, Instant::now()));
         true
     }
 }
@@ -381,7 +417,8 @@ impl CaptureQueue {
 /// and bound the total so a stalled window can't block Harbor Dock's own UI or spawn workers indefinitely.
 pub fn capture_soon(hwnd: HWND, notify: HWND, msg: u32, purpose: Purpose) {
     let pid = owner_pid(hwnd);
-    if pid == 0 || unsafe { IsIconic(hwnd).as_bool() } {
+    // A window that has stopped responding would only tie up a worker.
+    if pid == 0 || unsafe { IsIconic(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() } {
         return;
     }
     let (h, n) = (hwnd.0 as isize, notify.0 as isize);
@@ -413,17 +450,47 @@ pub fn take_ready() -> Option<(HWND, Purpose, bool)> {
     let (h, pid, snap, purpose) = {
         let mut pending = CAPTURES.lock().ok()?;
         let (h, pid, snap) = pending.ready.pop_front()?;
-        let purpose = pending.in_flight.remove(&h)?;
+        let (purpose, _) = pending.in_flight.remove(&h)?;
         (h, pid, snap, purpose)
     };
     let hwnd = HWND(h as *mut _);
-    if let Some(frame) = snap.filter(|_| owner_pid(hwnd) == pid && !unsafe { IsIconic(hwnd) }.as_bool()) {
-        let frame = Arc::new(frame);
-        save(hwnd, pid, frame.clone(), false);
-        keep(hwnd, pid, frame);
-        return Some((hwnd, purpose, true));
+    Some((hwnd, purpose, keep_ready(hwnd, pid, snap)))
+}
+
+fn keep_ready(hwnd: HWND, pid: u32, snap: Option<Snap>) -> bool {
+    let Some(frame) = snap.filter(|_| owner_pid(hwnd) == pid && !unsafe { IsIconic(hwnd) }.as_bool()) else { return false };
+    let frame = Arc::new(frame);
+    save(hwnd, pid, frame.clone(), false);
+    keep(hwnd, pid, frame);
+    true
+}
+
+/// The dock is about to minimize `hwnd` (its icon was clicked): take its picture first, waiting
+/// at most `wait` for it, since a minimized window can't be captured. A window too slow to answer
+/// keeps the picture it had. Main thread. True when a fresh picture was kept.
+pub fn capture_before_minimize(hwnd: HWND, notify: HWND, msg: u32, wait: Duration) -> bool {
+    capture_soon(hwnd, notify, msg, Purpose::Preview);
+    let h = hwnd.0 as isize;
+    let until = Instant::now() + wait;
+    loop {
+        {
+            let Ok(mut pending) = CAPTURES.lock() else { return false };
+            if let Some(i) = pending.ready.iter().position(|(k, ..)| *k == h) {
+                let (_, pid, snap) = pending.ready.remove(i).unwrap();
+                pending.in_flight.remove(&h);
+                drop(pending);
+                return keep_ready(hwnd, pid, snap);
+            }
+            // Nothing running for it (no free worker, or it has stopped responding).
+            if !pending.in_flight.contains_key(&h) {
+                return false;
+            }
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(4));
     }
-    Some((hwnd, purpose, false))
 }
 
 fn keep(hwnd: HWND, pid: u32, snap: Arc<Snap>) {
@@ -715,7 +782,7 @@ mod tests {
         let mut queue = CaptureQueue::default();
         assert!(queue.begin(1, Purpose::Preview));
         assert!(!queue.begin(1, Purpose::PreMinimize));
-        assert!(queue.in_flight[&1] == Purpose::PreMinimize);
+        assert!(queue.in_flight[&1].0 == Purpose::PreMinimize);
         assert!(queue.begin(2, Purpose::Foreground));
         assert!(!queue.begin(3, Purpose::Foreground));
         queue.in_flight.remove(&1);
@@ -730,17 +797,50 @@ mod tests {
     }
 
     #[test]
-    fn pruning_keeps_a_staged_snapshot_until_its_writer_finishes() {
+    fn pruning_keeps_this_runs_staged_snapshot_and_removes_leftovers() {
         let dir = std::env::temp_dir().join(format!("harbor-snapshot-stage-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let staging = dir.join("1234.tmp");
-        std::fs::write(&staging, b"staged image").unwrap();
-        prune_disk(&dir);
-        let existed = staging.exists();
-        if existed {
-            std::fs::remove_file(staging).unwrap();
+        let ours = dir.join(format!("1234.{}.tmp", std::process::id()));
+        let crashed = dir.join(format!("1234.{}.tmp", std::process::id().wrapping_add(1)));
+        let legacy = dir.join("1234.tmp");
+        for f in [&ours, &crashed, &legacy] {
+            std::fs::write(f, b"staged image").unwrap();
         }
-        std::fs::remove_dir(dir).unwrap();
-        assert!(existed);
+        prune_disk(&dir);
+        let kept = [ours.exists(), crashed.exists(), legacy.exists()];
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(kept, [true, false, false]);
+    }
+
+    #[test]
+    fn only_an_untouched_capture_may_replace_the_sharp_recovery_image() {
+        let mut cache = FrameCache::default();
+        cache.insert(1, 1, Arc::new(frame(1920, 1080, 10)), true);
+        assert!(cache.get_full(1, 1).unwrap().1);
+        // Another window's capture shrinks this one to a thumbnail.
+        cache.insert(2, 1, Arc::new(frame(1920, 1080, 11)), true);
+        let (thumb, full) = cache.get_full(1, 1).unwrap();
+        assert_eq!((thumb.w, full), (960, false));
+        assert!(cache.get_full(2, 1).unwrap().1);
+        // A small window's picture is already thumbnail-sized: shrinking leaves it full.
+        cache.insert(3, 1, Arc::new(frame(800, 600, 12)), true);
+        cache.demote(3, 1);
+        assert!(cache.get_full(3, 1).unwrap().1);
+        // A picture read back from disk is never written back over it.
+        cache.insert(4, 1, Arc::new(frame(800, 600, 13)), false);
+        assert!(!cache.get_full(4, 1).unwrap().1);
+    }
+
+    #[test]
+    fn a_stalled_capture_stops_taking_up_a_shared_slot() {
+        let mut queue = CaptureQueue::default();
+        let long_ago = Instant::now().checked_sub(CAPTURE_STALL * 2).unwrap();
+        queue.in_flight.insert(1, (Purpose::Foreground, long_ago));
+        queue.in_flight.insert(2, (Purpose::Foreground, long_ago));
+        assert!(queue.begin(3, Purpose::Foreground));
+        assert!(queue.begin(4, Purpose::Foreground));
+        assert!(!queue.begin(5, Purpose::Foreground));
+        // The stalled window still gets no second worker.
+        assert!(!queue.begin(1, Purpose::Foreground));
     }
 }
