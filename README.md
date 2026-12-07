@@ -6,7 +6,7 @@
 
 **A fast, glassy, macOS-style dock for Windows 11.**
 
-A single 1.6 MB program written in Rust, drawn on the same GPU animation engine as Windows itself.
+A single 1.8 MB program written in Rust, drawn on the same GPU animation engine as Windows itself.
 
 [![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](#getting-started)
 [![Rust](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#building-from-source)
@@ -36,11 +36,14 @@ A minimizing window bends into a funnel and pours into its dock icon, then pours
 ### 🕒 Clock, tray and calendar
 The clock and tray icons sit on their own glass island. The calendar rises out of the dock with your notifications on top: swipe one away or clear them all.
 
+### 🎨 Six icon styles
+Flat, Liquid glass, Clay, Monochrome, Material You or Freeform, in light or dark, tinted with your accent colour or each app's own.
+
 </td>
 <td width="50%" valign="top">
 
 ### ⚡ Quick Settings
-Wi-Fi, Bluetooth, volume, brightness, HDR, dark mode, night light, casting and more, one click from the dock.
+Wi-Fi, Bluetooth, volume, microphone, brightness for each screen, HDR, dark mode, night light, casting and more, one click from the dock. Pick your speakers or mic right there, and drag the tiles into your own order.
 
 ### ✨ Glass everywhere
 Menus, tray menus (even Discord's), previews and panels are frosted glass that rises from the dock. Animations run at your screen's full refresh rate: 240 Hz on a 240 Hz monitor.
@@ -48,14 +51,39 @@ Menus, tray menus (even Discord's), previews and panels are frosted glass that r
 ### 🖥️ Built for real setups
 Auto-hide that only gets out of the way when a window needs the room, a dock on every screen, and OLED care.
 
+### 🎛️ Settings for everything
+A settings window like Windows 11's own: the speed of every animation, Reduce motion, which sliders Quick Settings shows, and much more. Changes apply instantly.
+
 </td>
 </tr>
 </table>
 
+## See it in action
+
 <div align="center">
+
+<a href="docs/dock.mp4"><img src="docs/dock.gif" alt="The mouse gliding along the dock, icons growing under it" width="720"></a>
+<br><sub>Icons grow under the mouse (<a href="docs/dock.mp4">MP4</a>)</sub>
+
+<br>
+
+<a href="docs/quick-settings.mp4"><img src="docs/quick-settings.gif" alt="Quick Settings opening from the dock, then tiles being dragged into a new order" width="380"></a>
+&nbsp;&nbsp;
+<img src="docs/quick-settings.png" alt="Quick Settings with tiles, a brightness slider for each screen, volume and microphone" width="330">
+<br><sub>Quick Settings: open it, then drag tiles around in edit mode (<a href="docs/quick-settings.mp4">MP4</a>)</sub>
+
+<br>
+
+<img src="docs/icon-styles.png" alt="The same dock in six icon styles: Flat, Liquid glass, Clay, Monochrome, Material You and Freeform" width="860">
+<br><sub>The six icon styles</sub>
+
+<br>
+
 <img src="docs/menu.png" alt="A glass right-click menu rising from the dock" width="420">
 &nbsp;
-<img src="docs/settings.png" alt="The Harbor Dock settings window, styled like Windows 11 Settings" width="420">
+<img src="docs/settings.png" alt="The Animations page of the settings window, with speed sliders" width="420">
+<br><sub>Glass menus, and the settings window</sub>
+
 </div>
 
 ## Getting started
@@ -97,7 +125,7 @@ Once installed, Harbor Dock keeps itself up to date: new versions download in th
 
 **Clock and tray.** The apps stay centred on screen; the clock and tray sit beside them on a glass island of their own. It shows the tray icons you chose to show in Windows' taskbar settings. The rest wait behind the ^ button, in a small popup like Windows' (click, right-click and tooltips go to the app). Drag an icon out of the popup onto the dock to keep it next to the clock, or drag one off the island to hide it again; Windows' taskbar settings follow. Right-click a tray icon and its app's menu opens as a glass menu. This works for apps that use Windows' standard menus and for apps such as Discord that draw their own; Steam's can't be read, so it keeps its own look.
 
-**Quick Settings.** The network, volume and battery icons open the dock's own Quick Settings: buttons for Wi-Fi, Bluetooth, mute, HDR, dark mode, night light, screen snip, project, cast, accessibility and live captions (the pencil picks which ones show; right-click one for its settings page), sliders for brightness (when the monitor allows it) and volume, and the battery. Right-click the icons for settings.
+**Quick Settings.** The network, volume and battery icons open the dock's own Quick Settings: buttons for Wi-Fi, Bluetooth, mute, HDR, dark mode, night light, screen snip, project, cast, accessibility and live captions (the pencil picks which ones show; right-click one for its settings page), sliders for brightness (one per screen, when the monitor allows it), volume and the microphone, and the battery. The arrow next to the volume or microphone slider picks which speakers or microphone to use. Click the pencil to add or take away tiles, and drag a tile to move it. Settings › Quick Settings picks which sliders show. Right-click the icons for settings.
 
 **Calendar and notifications.** The time and date open the dock's own calendar, which rises out of the dock with your notifications on top. Click a notification to open its app. Dismiss it with the × that appears on hover or by swiping it to the right, or use Clear all. The arrows, the mouse wheel or the arrow keys change the month, and the bell opens Windows' notification centre. Right-click the time for date/time settings, Task Manager and Show desktop. Panels close when you click their icon again or click elsewhere. Turn the whole island off with "Show clock and tray".
 
@@ -105,7 +133,9 @@ Once installed, Harbor Dock keeps itself up to date: new versions download in th
 
 **OLED care** (Settings › Behaviour › Screen, off by default). The dock drifts a few pixels every couple of minutes and dims after two minutes without mouse or keyboard input, so nothing stays lit in one place.
 
-**Icon shape.** Every app icon sits on the same rounded-square tile by default, so the dock looks tidy. Right-click › **Icon shape** to pick Rounded square, Circle or Original.
+**Icon styles.** Every app icon sits on the same rounded-square tile by default, so the dock looks tidy. Settings › Appearance picks the style (Flat, Liquid glass, Clay, Monochrome, Material You or Freeform), the shape (Rounded square, Circle or Original), light or dark icons, and for Monochrome and Material You a plain, accent or per-app colour.
+
+**Animations.** Settings › Animations sets the speed of everything at once, or of each part on its own: dock icons, pop-ups, the magic lamp and more. **Reduce motion** swaps big moves for short fades.
 
 **Hide Windows taskbar.** Right-click › **Hide Windows taskbar** to hide it while the dock runs. It comes back when you untick it or quit the dock.
 
@@ -115,7 +145,7 @@ Once installed, Harbor Dock keeps itself up to date: new versions download in th
 
 ## Customizing
 
-Right-click the dock and choose **Settings…** (or run `HarborDock.exe --settings`). The settings window follows Windows 11's own Settings app: Mica, light and dark themes, your accent colour. It has pages for appearance, behaviour, the clock and tray, animations and displays, and every change applies instantly.
+Right-click the dock and choose **Settings…** (or run `HarborDock.exe --settings`). The settings window follows Windows 11's own Settings app: Mica, light and dark themes, your accent colour. It has pages for appearance, behaviour, the clock and tray, animations, displays and Quick Settings, and every change applies instantly.
 
 Everything is also in a plain settings file, `%APPDATA%\HarborDock\config.json` (About › Settings file). See `HOW-TO-CUSTOMIZE.txt` in the same folder for an explanation of each setting.
 
@@ -123,7 +153,7 @@ Everything is also in a plain settings file, `%APPDATA%\HarborDock\config.json` 
 
 | | |
 |---|---|
-| 📦 **Size** | ~1.6 MB, a single .exe that installs itself |
+| 📦 **Size** | ~1.8 MB, a single .exe that installs itself |
 | 🧠 **Memory** | ~50 MB, including the live glass and previews |
 | 💤 **Idle CPU** | ~0%. It only wakes up when windows open or close, or you use it. |
 
