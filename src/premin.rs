@@ -101,6 +101,11 @@ pub fn start() {
 /// What the window at `pt` says is there (HTMINBUTTON for its minimize button...). The window
 /// right under it is asked first: some apps draw their title bar as a window of its own inside
 /// theirs (File Explorer), and only that one knows where its buttons are.
+///
+/// A window with an ordinary Windows title bar is also asked where its buttons are drawn, and
+/// that wins: on some Windows builds the hit test still uses the old, narrower button sizes, so
+/// the left part of the minimize button reads as title bar, and the left part of the maximize
+/// button as minimize.
 unsafe fn hit_test(pt: POINT) -> Option<u32> {
     unsafe {
         let ask = |w: HWND| -> Option<u32> {
@@ -114,10 +119,96 @@ unsafe fn hit_test(pt: POINT) -> Option<u32> {
         let under = WindowFromPoint(pt);
         let root = GetAncestor(under, GA_ROOT);
         let own = ask(under);
-        if under == root || matches!(own, Some(HTMINBUTTON | HTMAXBUTTON | HTCLOSE | HTCAPTION)) {
+        let caption = |hit: Option<u32>| matches!(hit, Some(HTMINBUTTON | HTMAXBUTTON | HTCLOSE | HTCAPTION));
+        // An answer from a title bar window of the app's own (File Explorer) stands as it is.
+        if under != root && caption(own) {
             return own;
         }
-        ask(root)
+        let hit = if under == root { own } else { ask(root) };
+        if caption(hit) {
+            let mut info = TITLEBARINFOEX { cbSize: std::mem::size_of::<TITLEBARINFOEX>() as u32, ..Default::default() };
+            let ok = SendMessageTimeoutW(root, WM_GETTITLEBARINFOEX, WPARAM(0), LPARAM(&mut info as *mut _ as isize), SMTO_ABORTIFHUNG, 300, None);
+            if ok.0 != 0 {
+                if let Some(drawn) = drawn_button(&info.rgrect, &info.rgstate, pt) {
+                    return Some(drawn);
+                }
+            }
+        }
+        hit
+    }
+}
+
+/// Which of the minimize, maximize and close buttons a window's title bar draws at `pt`, from
+/// where it says they are (`WM_GETTITLEBARINFOEX`: boxes and states, in its order). None when it
+/// draws none of them there, or doesn't say (apps that draw their own title bar give empty
+/// boxes): the hit test's answer stands then.
+fn drawn_button(rects: &[RECT; 6], states: &[u32; 6], pt: POINT) -> Option<u32> {
+    const UNAVAILABLE: u32 = 0x1;
+    const INVISIBLE: u32 = 0x8000;
+    const OFFSCREEN: u32 = 0x10000;
+    let at = |i: usize| {
+        let r = &rects[i];
+        states[i] & (INVISIBLE | OFFSCREEN) == 0 && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+    };
+    if at(2) {
+        // A greyed-out minimize button doesn't minimize anything.
+        return Some(if states[2] & UNAVAILABLE == 0 { HTMINBUTTON } else { HTCAPTION });
+    }
+    if at(3) {
+        return Some(HTMAXBUTTON);
+    }
+    if at(5) {
+        return Some(HTCLOSE);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, right: i32) -> RECT {
+        RECT { left, top: 81, right, bottom: 118 }
+    }
+
+    /// Character Map at 125 % on Windows build 26300: where its title bar draws its buttons.
+    fn charmap() -> ([RECT; 6], [u32; 6]) {
+        let rects = [RECT { left: 18, top: 81, right: 582, bottom: 118 }, RECT::default(), rect(403, 463), rect(463, 522), RECT::default(), rect(522, 582)];
+        // Maximize greyed out, the help button and the reserved slot not there.
+        (rects, [0x100000, 0x8000, 0, 0x1, 0x8000, 0])
+    }
+
+    #[test]
+    fn the_drawn_minimize_button_counts_where_the_hit_test_says_title_bar() {
+        let (rects, states) = charmap();
+        // The hit test says title bar from 403 to 447; clicking there minimizes.
+        assert_eq!(drawn_button(&rects, &states, POINT { x: 420, y: 100 }), Some(HTMINBUTTON));
+        assert_eq!(drawn_button(&rects, &states, POINT { x: 462, y: 100 }), Some(HTMINBUTTON));
+    }
+
+    #[test]
+    fn the_drawn_maximize_button_is_not_a_minimize() {
+        let (rects, states) = charmap();
+        // The hit test says minimize from 448 to 491; clicking at 470 doesn't minimize.
+        assert_eq!(drawn_button(&rects, &states, POINT { x: 470, y: 100 }), Some(HTMAXBUTTON));
+        assert_eq!(drawn_button(&rects, &states, POINT { x: 560, y: 100 }), Some(HTCLOSE));
+    }
+
+    #[test]
+    fn elsewhere_or_without_boxes_the_hit_test_stands() {
+        let (rects, states) = charmap();
+        assert_eq!(drawn_button(&rects, &states, POINT { x: 200, y: 100 }), None);
+        assert_eq!(drawn_button(&rects, &states, POINT { x: 420, y: 130 }), None);
+        // An app that draws its own title bar (Electron, Store apps) says nothing.
+        assert_eq!(drawn_button(&[RECT::default(); 6], &[0x8000; 6], POINT { x: 0, y: 0 }), None);
+        assert_eq!(drawn_button(&[RECT::default(); 6], &[0; 6], POINT { x: 0, y: 0 }), None);
+    }
+
+    #[test]
+    fn a_greyed_out_minimize_button_is_not_a_minimize() {
+        let (rects, mut states) = charmap();
+        states[2] = 0x1;
+        assert_eq!(drawn_button(&rects, &states, POINT { x: 420, y: 100 }), Some(HTCAPTION));
     }
 }
 
