@@ -66,14 +66,32 @@ const FINAL_CARDS: [Card; 3] = [
     ("startup", "\u{E7E8}", "Start with Windows", "Harbor Dock is there every time you sign in"),
 ];
 
-struct Fonts {
-    scale: f32,
-    body: IDWriteTextFormat,
-    caption: IDWriteTextFormat,
-    title: IDWriteTextFormat,
-    step: IDWriteTextFormat,
-    card_icon: IDWriteTextFormat,
-    badge: IDWriteTextFormat,
+pub(crate) struct Fonts {
+    pub(crate) scale: f32,
+    pub(crate) body: IDWriteTextFormat,
+    pub(crate) caption: IDWriteTextFormat,
+    pub(crate) title: IDWriteTextFormat,
+    pub(crate) step: IDWriteTextFormat,
+    pub(crate) card_icon: IDWriteTextFormat,
+    pub(crate) badge: IDWriteTextFormat,
+}
+
+/// The text styles of the setup screen (also the installer's), at scale `s`.
+pub(crate) fn make_fonts(dwrite: &IDWriteFactory, s: f32) -> Result<Fonts> {
+    let mk = |family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| unsafe {
+        dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))
+    };
+    let text = w!("Segoe UI Variable Text");
+    let icons = w!("Segoe Fluent Icons");
+    Ok(Fonts {
+        scale: s,
+        body: mk(text, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
+        caption: mk(text, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
+        title: mk(w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0)?,
+        step: mk(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?,
+        card_icon: mk(icons, DWRITE_FONT_WEIGHT_NORMAL, 20.0)?,
+        badge: mk(icons, DWRITE_FONT_WEIGHT_NORMAL, 10.0)?,
+    })
 }
 
 struct Setup {
@@ -316,21 +334,7 @@ impl Setup {
         if self.fonts.as_ref().is_some_and(|f| f.scale == self.s) {
             return Ok(());
         }
-        let s = self.s;
-        let mk = |family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| unsafe {
-            self.dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))
-        };
-        let text = w!("Segoe UI Variable Text");
-        let icons = w!("Segoe Fluent Icons");
-        self.fonts = Some(Fonts {
-            scale: s,
-            body: mk(text, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
-            caption: mk(text, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
-            title: mk(w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0)?,
-            step: mk(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?,
-            card_icon: mk(icons, DWRITE_FONT_WEIGHT_NORMAL, 20.0)?,
-            badge: mk(icons, DWRITE_FONT_WEIGHT_NORMAL, 10.0)?,
-        });
+        self.fonts = Some(make_fonts(&self.dwrite, self.s)?);
         Ok(())
     }
 
@@ -600,42 +604,42 @@ impl Setup {
 }
 
 /// Text on an accent-coloured button or badge.
-fn on_accent(dark: bool) -> D2D1_COLOR_F {
+pub(crate) fn on_accent(dark: bool) -> D2D1_COLOR_F {
     if dark { rgba(0.0, 0.0, 0.0, 1.0) } else { rgba(1.0, 1.0, 1.0, 1.0) }
 }
 
 /// Drawing helpers for one frame.
-struct Painter<'a> {
-    ctx: &'a ID2D1DeviceContext,
-    s: f32,
-    pal: &'a Pal,
-    f: &'a Fonts,
-    dwrite: &'a IDWriteFactory,
+pub(crate) struct Painter<'a> {
+    pub(crate) ctx: &'a ID2D1DeviceContext,
+    pub(crate) s: f32,
+    pub(crate) pal: &'a Pal,
+    pub(crate) f: &'a Fonts,
+    pub(crate) dwrite: &'a IDWriteFactory,
 }
 
 impl Painter<'_> {
-    fn brush(&self, c: D2D1_COLOR_F, a: f32) -> Result<ID2D1SolidColorBrush> {
+    pub(crate) fn brush(&self, c: D2D1_COLOR_F, a: f32) -> Result<ID2D1SolidColorBrush> {
         unsafe { self.ctx.CreateSolidColorBrush(&D2D1_COLOR_F { a: c.a * a, ..c }, None) }
     }
 
-    fn fill_rr(&self, r: D2D_RECT_F, rad: f32, c: D2D1_COLOR_F, a: f32) -> Result<()> {
+    pub(crate) fn fill_rr(&self, r: D2D_RECT_F, rad: f32, c: D2D1_COLOR_F, a: f32) -> Result<()> {
         unsafe { self.ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &self.brush(c, a)?) };
         Ok(())
     }
 
-    fn stroke_rr(&self, r: D2D_RECT_F, rad: f32, c: D2D1_COLOR_F, a: f32, width: f32) -> Result<()> {
+    pub(crate) fn stroke_rr(&self, r: D2D_RECT_F, rad: f32, c: D2D1_COLOR_F, a: f32, width: f32) -> Result<()> {
         let h = width / 2.0;
         let r = rect(r.left + h, r.top + h, r.right - h, r.bottom - h);
         unsafe { self.ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &self.brush(c, a)?, width, None) };
         Ok(())
     }
 
-    fn circle(&self, x: f32, y: f32, r: f32, c: D2D1_COLOR_F, a: f32) -> Result<()> {
+    pub(crate) fn circle(&self, x: f32, y: f32, r: f32, c: D2D1_COLOR_F, a: f32) -> Result<()> {
         unsafe { self.ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r, radiusY: r }, &self.brush(c, a)?) };
         Ok(())
     }
 
-    fn draw_text(&self, t: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F, a: f32, align: DWRITE_TEXT_ALIGNMENT, centre_v: bool) -> Result<()> {
+    pub(crate) fn draw_text(&self, t: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F, a: f32, align: DWRITE_TEXT_ALIGNMENT, centre_v: bool) -> Result<()> {
         unsafe {
             fmt.SetTextAlignment(align)?;
             fmt.SetParagraphAlignment(if centre_v { DWRITE_PARAGRAPH_ALIGNMENT_CENTER } else { DWRITE_PARAGRAPH_ALIGNMENT_NEAR })?;
@@ -645,15 +649,15 @@ impl Painter<'_> {
         Ok(())
     }
 
-    fn text(&self, t: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F, a: f32, centre_v: bool) -> Result<()> {
+    pub(crate) fn text(&self, t: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F, a: f32, centre_v: bool) -> Result<()> {
         self.draw_text(t, fmt, r, c, a, DWRITE_TEXT_ALIGNMENT_LEADING, centre_v)
     }
 
-    fn text_c(&self, t: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F, a: f32) -> Result<()> {
+    pub(crate) fn text_c(&self, t: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F, a: f32) -> Result<()> {
         self.draw_text(t, fmt, r, c, a, DWRITE_TEXT_ALIGNMENT_CENTER, true)
     }
 
-    fn measure(&self, text: &str, f: &IDWriteTextFormat, width: f32) -> f32 {
+    pub(crate) fn measure(&self, text: &str, f: &IDWriteTextFormat, width: f32) -> f32 {
         unsafe {
             let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
@@ -665,7 +669,7 @@ impl Painter<'_> {
     }
 
     /// WinUI's accent button.
-    fn accent_button(&self, r: D2D_RECT_F, label: &str, hovered: bool, pressed: bool, dark: bool) -> Result<()> {
+    pub(crate) fn accent_button(&self, r: D2D_RECT_F, label: &str, hovered: bool, pressed: bool, dark: bool) -> Result<()> {
         let a = if pressed { 0.8 } else if hovered { 0.9 } else { 1.0 };
         self.fill_rr(r, 4.0 * self.s, self.pal.accent, a)?;
         let fg = on_accent(dark);
@@ -673,7 +677,7 @@ impl Painter<'_> {
     }
 
     /// WinUI's standard button (or a subtle one: no fill until pointed at).
-    fn button(&self, r: D2D_RECT_F, label: &str, hovered: bool, pressed: bool, subtle: bool) -> Result<()> {
+    pub(crate) fn button(&self, r: D2D_RECT_F, label: &str, hovered: bool, pressed: bool, subtle: bool) -> Result<()> {
         let p = self.pal;
         let s = self.s;
         if subtle {
@@ -688,7 +692,7 @@ impl Painter<'_> {
     }
 
     /// WinUI's toggle switch at the right of a card, with "On"/"Off" before it.
-    fn toggle(&self, card: D2D_RECT_F, on: bool, t: f32, hovered: bool, pressed: bool, a: f32) -> Result<()> {
+    pub(crate) fn toggle(&self, card: D2D_RECT_F, on: bool, t: f32, hovered: bool, pressed: bool, a: f32) -> Result<()> {
         let (p, s) = (self.pal, self.s);
         let cy = (card.top + card.bottom) / 2.0;
         let xr = card.right - 16.0 * s;
@@ -708,7 +712,7 @@ impl Painter<'_> {
 
     /// A little picture of the dock in look `look` on a colourful wallpaper. `size` scales the
     /// dock within it.
-    fn scene(&self, r: D2D_RECT_F, look: &str, dark: bool, size: f32, a: f32) -> Result<()> {
+    pub(crate) fn scene(&self, r: D2D_RECT_F, look: &str, dark: bool, size: f32, a: f32) -> Result<()> {
         let s = self.s;
         let ctx = self.ctx;
         unsafe {

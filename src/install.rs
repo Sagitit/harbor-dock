@@ -3,7 +3,9 @@
 //! can be uninstalled there, and start from there. A newer download updates it the same way.
 //! "HarborDock.exe --uninstall" (what Settings > Apps runs) takes it all away again.
 
+use crate::install_ui::{self, Choice, Job, Kind};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
@@ -87,8 +89,33 @@ pub fn handle_start() -> bool {
     if cfg!(debug_assertions) || declined(&me) {
         return true;
     }
+    let kind = if target.exists() { Kind::Update } else { Kind::Install };
+    let (from, to) = (me.clone(), target.clone());
+    let job: Job = Box::new(move |_| {
+        one_at_a_time();
+        install(&from, &to).map_err(|e| e.to_string())
+    });
+    let choice = install_ui::run(kind, job).unwrap_or_else(|| offer_plainly(&me, &target, kind));
+    match choice {
+        Choice::Done => {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            if std::process::Command::new(&target).args(args).spawn().is_err() {
+                ask("Harbor Dock was installed, but couldn't be started. Start it from the Start menu.", MB_OK | MB_ICONWARNING);
+            }
+            false
+        }
+        Choice::JustRun => {
+            remember_declined(&me);
+            true
+        }
+        Choice::Cancel | Choice::Failed => false,
+    }
+}
+
+/// The offer with plain message boxes, for when the installer's window can't be shown.
+fn offer_plainly(me: &Path, target: &Path, kind: Kind) -> Choice {
     let version = env!("CARGO_PKG_VERSION");
-    let text = if target.exists() {
+    let text = if kind == Kind::Update {
         format!(
             "Update the installed Harbor Dock to version {version}?\n\n\
              Yes: update it and start it\nNo: just run this copy, without installing\nCancel: do nothing"
@@ -102,25 +129,18 @@ pub fn handle_start() -> bool {
         )
     };
     match ask(&text, MB_YESNOCANCEL | MB_ICONQUESTION) {
-        IDYES => match { one_at_a_time(); install(&me, &target) } {
-            Ok(()) => {
-                let args: Vec<String> = std::env::args().skip(1).collect();
-                if std::process::Command::new(&target).args(args).spawn().is_ok() {
-                    return false;
-                }
-                ask("Harbor Dock was installed, but couldn't be started. Start it from the Start menu.", MB_OK | MB_ICONWARNING);
-                false
-            }
+        IDYES => match {
+            one_at_a_time();
+            install(me, target)
+        } {
+            Ok(()) => Choice::Done,
             Err(e) => {
                 ask(&format!("Harbor Dock couldn't be installed:\n{e}"), MB_OK | MB_ICONWARNING);
-                false
+                Choice::Failed
             }
         },
-        IDNO => {
-            remember_declined(&me);
-            true
-        }
-        _ => false,
+        IDNO => Choice::JustRun,
+        _ => Choice::Cancel,
     }
 }
 
@@ -257,60 +277,92 @@ fn write_uninstall_entry(exe: &Path) {
 }
 
 fn uninstall() {
+    // The installed program, if it's this very copy: deleted once it has ended.
+    let later: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let for_job = later.clone();
+    let job: Job = Box::new(move |delete_settings| {
+        let exe = uninstall_work(delete_settings)?;
+        if let Ok(mut l) = for_job.lock() {
+            *l = exe;
+        }
+        Ok(())
+    });
+    let choice = install_ui::run(Kind::Uninstall, job).unwrap_or_else(|| uninstall_plainly(&later));
+    let exe = later.lock().ok().and_then(|mut l| l.take());
+    if let (Choice::Done, Some(exe)) = (choice, exe) {
+        delete_after_exit(&exe);
+    }
+}
+
+/// The uninstall with plain message boxes, for when the installer's window can't be shown.
+fn uninstall_plainly(later: &Arc<Mutex<Option<PathBuf>>>) -> Choice {
     if ask("Uninstall Harbor Dock?", MB_YESNO | MB_ICONQUESTION) != IDYES {
-        return;
+        return Choice::Cancel;
     }
-    one_at_a_time();
-    if stop_running().is_err() {
-        ask(STILL_RUNNING, MB_OK | MB_ICONWARNING);
-        return;
-    }
-    // Its files first: if they can't go, it stays listed in Settings > Apps to try again.
-    let delete_later = match remove_files() {
-        Ok(later) => later,
+    let delete_settings = ask("Also delete your Harbor Dock settings?", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+    match uninstall_work(delete_settings) {
+        Ok(exe) => {
+            if let Ok(mut l) = later.lock() {
+                *l = exe;
+            }
+            ask("Harbor Dock was uninstalled.", MB_OK | MB_ICONINFORMATION);
+            Choice::Done
+        }
         Err(e) => {
             ask(&format!("Harbor Dock couldn't be uninstalled:\n{e}"), MB_OK | MB_ICONWARNING);
-            return;
+            Choice::Failed
         }
-    };
+    }
+}
+
+/// Takes Harbor Dock away. Some(the program) if it's this very copy, still to be deleted.
+fn uninstall_work(delete_settings: bool) -> std::result::Result<Option<PathBuf>, String> {
+    one_at_a_time();
+    if stop_running().is_err() {
+        return Err(STILL_RUNNING.into());
+    }
+    // Its files first: if they can't go, it stays listed in Settings > Apps to try again.
+    let delete_later = remove_files().map_err(|e| e.to_string())?;
     // Whatever the running copy didn't put back on its way out.
     crate::taskbar::ensure_visible();
     crate::dock::set_startup(false);
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        let _ = std::fs::remove_file(PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Harbor Dock.lnk"));
+        let _ = std::fs::remove_file(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Harbor Dock.lnk"));
     }
-    // The Settings > Apps entry goes once the program has (below, if it's this copy).
+    // The Settings > Apps entry goes once the program has (see `delete_after_exit`, if it's
+    // this copy).
     if delete_later.is_none() {
         unsafe {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
         }
     }
-    if ask("Also delete your Harbor Dock settings?", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+    if delete_settings {
         let _ = std::fs::remove_dir_all(crate::config::config_dir());
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("HarborDock"));
     }
-    ask("Harbor Dock was uninstalled.", MB_OK | MB_ICONINFORMATION);
-    if let Some(exe) = delete_later {
-        // This program is the installed copy, which can't delete itself while running: it goes
-        // a moment after it ends (right after this), and then the folder, only if that leaves
-        // it empty, and then its Settings > Apps entry, only if the program really went. The
-        // paths reach cmd as variables, which it puts in as they are.
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-        let started = std::process::Command::new("cmd.exe")
-            .raw_arg(concat!(
-                r#"/D /C ping 127.0.0.1 -n 4 >nul & del /F /Q /A:-D "%HD_EXE%" & rmdir "%HD_DIR%" & "#,
-                r#"if not exist "%HD_EXE%" %SystemRoot%\System32\reg.exe delete "#,
-                r#""HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\HarborDock" /f >nul"#
-            ))
-            .env("HD_EXE", &exe)
-            .env("HD_DIR", &dir)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        if started.is_err() {
-            ask("Harbor Dock's program couldn't be removed. Uninstall it again from Settings > Apps.", MB_OK | MB_ICONWARNING);
-        }
+    Ok(delete_later)
+}
+
+/// This program is the installed copy, which can't delete itself while running: it goes a
+/// moment after it ends (right after this), and then the folder, only if that leaves it empty,
+/// and then its Settings > Apps entry, only if the program really went. The paths reach cmd as
+/// variables, which it puts in as they are.
+fn delete_after_exit(exe: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let started = std::process::Command::new("cmd.exe")
+        .raw_arg(concat!(
+            r#"/D /C ping 127.0.0.1 -n 4 >nul & del /F /Q /A:-D "%HD_EXE%" & rmdir "%HD_DIR%" & "#,
+            r#"if not exist "%HD_EXE%" %SystemRoot%\System32\reg.exe delete "#,
+            r#""HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\HarborDock" /f >nul"#
+        ))
+        .env("HD_EXE", exe)
+        .env("HD_DIR", &dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    if started.is_err() {
+        ask("Harbor Dock's program couldn't be removed. Uninstall it again from Settings > Apps.", MB_OK | MB_ICONWARNING);
     }
 }
 

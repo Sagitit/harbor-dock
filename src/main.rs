@@ -16,6 +16,7 @@ mod dock;
 mod gfx;
 mod health;
 mod install;
+mod install_ui;
 mod preview;
 mod minanim;
 mod premin;
