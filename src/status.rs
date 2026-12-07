@@ -83,16 +83,44 @@ impl State {
     }
 }
 
-/// Reads everything now.
+thread_local! {
+    /// The last reading, shared by every dock (each checks once a second).
+    static LAST: RefCell<Option<(State, Instant)>> = const { RefCell::new(None) };
+    /// The clock's words, and the minute (or second) they were made for.
+    static CLOCK: RefCell<Option<((u16, u16, u16, u16, u16, u16, bool), (String, String, String))>> = const { RefCell::new(None) };
+    /// Which network is in use, and when it was last looked up.
+    static NET: RefCell<Option<(Net, Instant)>> = const { RefCell::new(None) };
+}
+
+/// Reads everything now (a reading from the last half second is shared: several docks ask).
 pub fn read() -> State {
+    if let Some(s) = LAST.with(|l| l.borrow().as_ref().filter(|(_, t)| t.elapsed() < Duration::from_millis(500)).map(|(s, _)| s.clone())) {
+        return s;
+    }
     let (time, date, long_date) = clock();
-    State { time, date, long_date, net: network(), volume: volume(), battery: battery() }
+    let s = State { time, date, long_date, net: network(), volume: volume(), battery: battery() };
+    LAST.with(|l| *l.borrow_mut() = Some((s.clone(), Instant::now())));
+    s
 }
 
 /// Show seconds in the clock (from the settings).
 pub static SECONDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The time and dates in words, made again only when the minute (or the second, when the clock
+/// shows seconds) changes.
 fn clock() -> (String, String, String) {
+    let seconds = SECONDS.load(std::sync::atomic::Ordering::Relaxed);
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let key = (now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, if seconds { now.wSecond } else { 0 }, seconds);
+    if let Some(words) = CLOCK.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, w)| w.clone())) {
+        return words;
+    }
+    let words = clock_words();
+    CLOCK.with(|c| *c.borrow_mut() = Some((key, words.clone())));
+    words
+}
+
+fn clock_words() -> (String, String, String) {
     unsafe {
         let mut buf = [0u16; 128];
         let fmt = |n: i32, buf: &[u16]| String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
@@ -106,7 +134,43 @@ fn clock() -> (String, String, String) {
     }
 }
 
+/// Set by Windows (on a thread of its own) when a network connection or route changes.
+static NET_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Asks Windows to say when connections or routes change, so the network is looked up again
+/// only then (and every half minute, in case a change was missed).
+fn watch_network() {
+    use windows::Win32::Foundation::{BOOLEAN, HANDLE};
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    unsafe extern "system" fn on_interface(_: *const core::ffi::c_void, _: *const MIB_IPINTERFACE_ROW, _: MIB_NOTIFICATION_TYPE) {
+        NET_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    unsafe extern "system" fn on_route(_: *const core::ffi::c_void, _: *const MIB_IPFORWARD_ROW2, _: MIB_NOTIFICATION_TYPE) {
+        NET_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    STARTED.call_once(|| unsafe {
+        // Kept for the life of the app.
+        let mut a = HANDLE::default();
+        let mut b = HANDLE::default();
+        let _ = NotifyIpInterfaceChange(AF_UNSPEC, Some(on_interface), None, BOOLEAN(0), &mut a);
+        let _ = NotifyRouteChange2(AF_UNSPEC, Some(on_route), std::ptr::null(), BOOLEAN(0), &mut b);
+    });
+}
+
 fn network() -> Net {
+    watch_network();
+    let fresh = NET.with(|n| n.borrow().as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(30)).map(|(n, _)| *n));
+    if let Some(net) = fresh.filter(|_| !NET_CHANGED.load(std::sync::atomic::Ordering::Relaxed)) {
+        return net;
+    }
+    NET_CHANGED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let net = network_now();
+    NET.with(|n| *n.borrow_mut() = Some((net, Instant::now())));
+    net
+}
+
+fn network_now() -> Net {
     unsafe {
         let mut index = 0u32;
         // Which connection would reach the internet (8.8.8.8)? None: offline.

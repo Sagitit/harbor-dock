@@ -1623,12 +1623,15 @@ fn restored_rect(hwnd: HWND) -> Option<RECT> {
 
 /// With HARBOR_LAMP_LOG set, notes how long the effect took to start (in %TEMP%).
 pub fn log(line: &str) {
-    if std::env::var_os("HARBOR_LAMP_LOG").is_some() {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("harbor-lamp.log")) {
-            let _ = writeln!(f, "{line}");
-        }
+    if logging() {
+        crate::tray::append_capped(&std::env::temp_dir().join("harbor-lamp.log"), line, true);
     }
+}
+
+/// HARBOR_LAMP_LOG is set (read once): worth putting a log line together.
+pub fn logging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HARBOR_LAMP_LOG").is_some())
 }
 
 // ---------------------------------------------------------------- maximize / un-maximize

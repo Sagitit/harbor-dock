@@ -146,7 +146,10 @@ pub struct Liquid {
     hwnd: HWND,
     feed: std::rc::Rc<std::cell::RefCell<Feed>>,
     pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
+    /// The display being captured, and the capture while it runs (paused while nobody sees
+    /// the glass: see `set_paused`).
+    item: GraphicsCaptureItem,
+    session: Option<GraphicsCaptureSession>,
     token: windows::Foundation::EventRegistrationToken,
     surface: CompositionDrawingSurface,
     /// The copy, laid out like the dock window (not shown itself: the glass pieces take their
@@ -193,10 +196,7 @@ impl Liquid {
                 }
                 Ok(())
             }))?;
-            let session = pool.CreateCaptureSession(&item)?;
-            let _ = session.SetIsCursorCaptureEnabled(false);
-            // No yellow frame around the screen (Windows 11).
-            let _ = session.SetIsBorderRequired(false);
+            let session = start_session(&pool, &item)?;
 
             let mut wr = RECT::default();
             let _ = GetWindowRect(hwnd, &mut wr);
@@ -213,7 +213,6 @@ impl Liquid {
             brush.SetVerticalAlignmentRatio(0.0)?;
             visual.SetBrush(&brush)?;
             visual.SetSize(windows::Foundation::Numerics::Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
-            session.StartCapture()?;
             DEVICE.with(|d| *d.borrow_mut() = Some(device.clone()));
             let feed = std::rc::Rc::new(std::cell::RefCell::new(Feed {
                 hwnd: hwnd.0 as isize,
@@ -228,7 +227,20 @@ impl Liquid {
                 vivid: 1.45,
             }));
             FEEDS.with(|f| f.borrow_mut().push(feed.clone()));
-            Ok(Liquid { hwnd, feed, pool, session, token, surface, visual, size, _device: device })
+            Ok(Liquid { hwnd, feed, pool, item, session: Some(session), token, surface, visual, size, _device: device })
+        }
+    }
+
+    /// Stops copying the screen while nobody sees the glass (the dock tucked away or hidden for
+    /// a full-screen app, and no pop-up showing liquid glass), and starts again for its return.
+    /// The newest frame is kept, so the glass has a picture straight away.
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused {
+            if let Some(s) = self.session.take() {
+                let _ = s.Close();
+            }
+        } else if self.session.is_none() {
+            self.session = start_session(&self.pool, &self.item).ok();
         }
     }
 
@@ -351,7 +363,9 @@ fn paint(f: &Feed, surface: &CompositionDrawingSurface, frame: &Frame, at: POINT
 impl Drop for Liquid {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.token);
-        let _ = self.session.Close();
+        if let Some(s) = self.session.take() {
+            let _ = s.Close();
+        }
         let _ = self.pool.Close();
         let me = self.hwnd.0 as isize;
         FEEDS.with(|f| f.borrow_mut().retain(|f| f.try_borrow().map(|f| f.hwnd != me).unwrap_or(true)));
@@ -368,6 +382,21 @@ impl Drop for Liquid {
             let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
         }
     }
+}
+
+/// Starts capturing the display into `pool` (no mouse pointer, no yellow frame).
+fn start_session(pool: &Direct3D11CaptureFramePool, item: &GraphicsCaptureItem) -> Result<GraphicsCaptureSession> {
+    let session = pool.CreateCaptureSession(item)?;
+    let _ = session.SetIsCursorCaptureEnabled(false);
+    // No yellow frame around the screen (Windows 11).
+    let _ = session.SetIsBorderRequired(false);
+    session.StartCapture()?;
+    Ok(session)
+}
+
+/// A pop-up showing liquid glass is open or about to open (it needs the capture running).
+pub fn popups_showing() -> bool {
+    AREAS.with(|a| a.borrow().values().any(|a| a.wanted.get() || unsafe { IsWindowVisible(a.hwnd) }.as_bool()))
 }
 
 fn factory_interop() -> Result<IGraphicsCaptureItemInterop> {

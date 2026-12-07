@@ -41,27 +41,48 @@ pub fn count() -> usize {
     COUNT.load(Ordering::Relaxed)
 }
 
-/// Counts the notifications again in the background (the dock asks every few seconds).
+/// Counts the notifications again in the background (each dock asks every few seconds; one
+/// count serves them all). One worker thread does every count, keeping Windows' listener.
 pub fn recount() {
+    static ASK: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if let Ok(mut last) = LAST.lock() {
+        if last.is_some_and(|t| t.elapsed().as_millis() < 4000) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
     if COUNTING.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(|| {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
-        let n = (|| -> Result<usize> {
-            let listener = UserNotificationListener::Current()?;
-            if listener.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
-                return Ok(0);
+    let Ok(mut ask) = ASK.lock() else { return };
+    if ask.as_ref().is_none_or(|tx| tx.send(()).is_err()) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let _ = tx.send(());
+        *ask = Some(tx);
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
-            Ok(listener.GetNotificationsAsync(NotificationKinds::Toast)?.get()?.Size()? as usize)
-        })();
-        if let Ok(n) = n {
-            COUNT.store(n, Ordering::Relaxed);
-        }
-        COUNTING.store(false, Ordering::Release);
-    });
+            let mut listener: Option<UserNotificationListener> = None;
+            while rx.recv().is_ok() {
+                let n = (|| -> Result<usize> {
+                    if listener.is_none() {
+                        listener = Some(UserNotificationListener::Current()?);
+                    }
+                    let l = listener.as_ref().expect("just set");
+                    if l.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
+                        return Ok(0);
+                    }
+                    Ok(l.GetNotificationsAsync(NotificationKinds::Toast)?.get()?.Size()? as usize)
+                })();
+                if let Ok(n) = n {
+                    COUNT.store(n, Ordering::Relaxed);
+                }
+                COUNTING.store(false, Ordering::Release);
+            }
+        });
+    }
 }
 
 /// Reads the notifications in the background, then posts `msg` to `hwnd`; the result is in

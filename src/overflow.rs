@@ -274,7 +274,7 @@ impl Overflow {
             let w = ((PAD * 2.0 + CELL * self.cols as f32) * s).max(170.0 * s).round() as i32;
             let h = ((PAD * 2.0 + CELL * rows as f32 + TIP_H) * s).round() as i32;
             let centre = (self.zone.left + self.zone.right) / 2;
-            let x = (centre - w / 2).clamp(screen.left + 4, screen.right - w - 4);
+            let x = crate::gfx::fit(centre - w / 2, screen.left + 4, screen.right - w - 4);
             let y = self.dock_top - (10.0 * s) as i32 - h;
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });

@@ -77,6 +77,18 @@ pub fn ms(ms: u32) -> TimeSpan {
     TimeSpan { Duration: ms as i64 * 10_000 }
 }
 
+/// `v` kept between `lo` and `hi`, like `clamp`, but never a crash: when there's less room
+/// than that (a panel wider than a small or highly scaled screen), it goes to `lo`.
+pub fn fit<T: PartialOrd>(v: T, lo: T, hi: T) -> T {
+    if hi < lo || v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
 impl Gfx {
     pub fn new(engine: &Rc<Engine>, hwnd: HWND) -> Result<Gfx> {
         unsafe {

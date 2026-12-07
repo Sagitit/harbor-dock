@@ -303,6 +303,10 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     taskbar::apply(cfg.hide_taskbar);
                     settings::config_changed();
                     setup::config_changed();
+                    // OLED care may have been switched on (or off: one more tick puts it back).
+                    unsafe {
+                        SetTimer(hwnd, TIMER_OLED, 500, None);
+                    }
                 }
                 TIMER_TASKBAR => taskbar::rehide(),
                 TIMER_SNAP => unsafe {
@@ -331,8 +335,15 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     use windows::Win32::System::SystemInformation::GetTickCount;
                     let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
                     let idle = if GetLastInputInfo(&mut li).as_bool() { GetTickCount().wrapping_sub(li.dwTime) } else { 0 };
-                    for_each_dock(|d| d.oled_tick(idle));
-                    SetTimer(hwnd, TIMER_OLED, 500, None);
+                    let mut needed = false;
+                    for_each_dock(|d| {
+                        d.oled_tick(idle);
+                        needed |= d.oled_active();
+                    });
+                    // Only while a dock uses it (a settings change starts it again).
+                    if needed {
+                        SetTimer(hwnd, TIMER_OLED, 500, None);
+                    }
                 },
                 TIMER_SYNC => sync_docks(),
                 TIMER_REBUILD => {

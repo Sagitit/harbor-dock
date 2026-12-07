@@ -74,7 +74,8 @@ fn pwstr_take(p: PWSTR) -> String {
 /// Works out the program / app ID behind a pinned path (.exe, .lnk or shell:AppsFolder\ID).
 pub fn resolve_target(path: &str) -> Target {
     let p = path.trim();
-    if p.len() > APPS_FOLDER.len() && p[..APPS_FOLDER.len()].eq_ignore_ascii_case(APPS_FOLDER) {
+    // (Checked slicing: a path with non-English letters may not split at that byte.)
+    if p.len() > APPS_FOLDER.len() && p.get(..APPS_FOLDER.len()).is_some_and(|h| h.eq_ignore_ascii_case(APPS_FOLDER)) {
         return Target { exe: None, aumid: Some(p[APPS_FOLDER.len()..].to_lowercase()), exe_name: None };
     }
     if p.to_lowercase().ends_with(".lnk") {

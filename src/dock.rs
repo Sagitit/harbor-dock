@@ -776,6 +776,8 @@ impl Dock {
         let hide = self.cfg.hide_in_fullscreen && apps::foreground_is_fullscreen(self.monitor);
         if hide != self.hidden {
             self.hidden = hide;
+            // Liquid glass starts copying the screen again before the dock shows.
+            self.sync_liquid();
             unsafe {
                 let _ = ShowWindow(self.hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
@@ -1140,6 +1142,7 @@ impl Dock {
         }
         let m = self.metrics();
         self.tucked = true;
+        self.sync_liquid();
         let rest = self.rest_offset();
         let _ = self.gfx.root.SetOffset(v3(rest.X, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
         // Shrink the input area to the edge strip once the slide has finished.
@@ -1156,6 +1159,7 @@ impl Dock {
             return;
         }
         self.tucked = false;
+        self.sync_liquid();
         let _ = self.gfx.root.SetOffset(self.rest_offset());
         self.set_rest_region();
     }
@@ -1198,6 +1202,11 @@ impl Dock {
             self.oled_step = self.oled_step.wrapping_add(1);
             self.move_to_rest();
         }
+    }
+
+    /// OLED care is on here, or still has something to put back (dimmed, drifted).
+    pub fn oled_active(&self) -> bool {
+        self.cfg.oled_care || self.oled_dim || self.oled_step != 0
     }
 
     fn move_to_rest(&self) {
@@ -2790,13 +2799,22 @@ impl Dock {
         Some(at)
     }
 
-    /// Once a second: has the time, network, sound or battery changed?
-    /// The screen behind the dock changed (liquid glass): refresh its copy, unless the dock
-    /// is tucked away.
+    /// The screen behind the dock changed (liquid glass), or a pop-up asked for its copy:
+    /// refresh the dock's copy, unless the dock is tucked away or hidden.
     pub fn on_liquid_frame(&mut self) {
-        let tucked = self.tucked;
+        let away = self.tucked || self.hidden;
         if let Some(l) = self.liquid.as_mut() {
-            l.on_frame(tucked);
+            l.on_frame(away);
+        }
+        self.sync_liquid();
+    }
+
+    /// Liquid glass copies the screen only while someone can see it: not while the dock is
+    /// tucked away or hidden for a full-screen app, unless a pop-up with liquid glass is open.
+    fn sync_liquid(&mut self) {
+        let paused = (self.tucked || self.hidden) && !crate::liquid::popups_showing();
+        if let Some(l) = self.liquid.as_mut() {
+            l.set_paused(paused);
         }
     }
 
@@ -2806,7 +2824,7 @@ impl Dock {
         st.promo_countdown = st.promo_countdown.saturating_sub(1);
         if st.promo_countdown == 0 {
             st.promo_countdown = 5;
-            crate::tray::refresh_promotions();
+            crate::tray::refresh_promotions_if_changed();
             crate::notes::recount();
         }
         let dot_changed = st.dot != (crate::notes::count() > 0);

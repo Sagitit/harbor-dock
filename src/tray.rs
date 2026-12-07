@@ -73,9 +73,25 @@ thread_local! {
     /// The order you dragged the icons into (stable ids, see `stable_id`).
     static ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Icons whose apps were asked to add them again (see `ask_again`): how often, and when last.
-    /// Ticks of TIMER_FRONT.
-    static FRONT_TICKS: Cell<u32> = const { Cell::new(0) };
     static ASKED: RefCell<HashMap<String, (u32, std::time::Instant)>> = RefCell::new(HashMap::new());
+    /// TIMER_FRONT runs fast until then (just after icons changed), slow otherwise.
+    static FAST_UNTIL: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    /// When icons whose apps have gone were last looked for.
+    static LAST_SWEEP: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// How often our window checks it is still ahead of Windows' taskbar window: often for a few
+/// seconds after icons change (when Windows' taskbar tends to step in front), rarely otherwise.
+const FRONT_FAST_MS: u32 = 100;
+const FRONT_SLOW_MS: u32 = 2000;
+const FRONT_FAST_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Icons are changing: check often for a little while.
+fn hurry(hwnd: HWND) {
+    FAST_UNTIL.with(|f| f.set(Some(std::time::Instant::now() + FRONT_FAST_FOR)));
+    unsafe {
+        SetTimer(hwnd, TIMER_FRONT, FRONT_FAST_MS, None);
+    }
 }
 
 /// Asks an icon's app to add it again, as Windows does after Explorer restarts. For an icon the
@@ -137,7 +153,7 @@ pub fn start(notify: HWND, msg: u32) {
         // Often: apps look for the taskbar window by name and use the first one found, and
         // Windows' own taskbar steps in front of ours now and then (right after the dock asks apps
         // to add their icons, for one). Whatever an app sends meanwhile goes to Windows, not us.
-        SetTimer(hwnd, TIMER_FRONT, 100, None);
+        hurry(hwnd);
         SetTimer(hwnd, TIMER_ANNOUNCE, 300, None);
     }
 }
@@ -281,7 +297,8 @@ fn read_settings() -> Vec<Setting> {
             let sub = HSTRING::from_wide(&name[..len as usize]).unwrap_or_default();
             let Some(mut exe) = text(&sub, w!("ExecutablePath")) else { continue };
             for (id, path) in &folders {
-                if exe.len() >= id.len() && exe[..id.len()].eq_ignore_ascii_case(id) && !path.is_empty() {
+                // (Checked slicing: a path with non-English letters may not split at that byte.)
+                if exe.get(..id.len()).is_some_and(|h| h.eq_ignore_ascii_case(id)) && !path.is_empty() {
                     exe = format!("{path}{}", &exe[id.len()..]);
                 }
             }
@@ -349,6 +366,59 @@ pub fn image(key: &str) -> Option<Rc<(Vec<u8>, u32, u32)>> {
 }
 
 /// Checks Windows' list again (you may have changed it in Settings). True if anything moved.
+pub fn refresh_promotions_if_changed() -> bool {
+    promotions_changed() && refresh_promotions()
+}
+
+thread_local! {
+    /// Windows' tray-icon settings key and an event it sets when anything under it changes.
+    static PROMO_WATCH: RefCell<Option<(isize, isize)>> = const { RefCell::new(None) };
+}
+
+/// Has anything changed in Windows' tray-icon settings since last asked? (True the first time,
+/// and whenever the change watch can't be set up.)
+fn promotions_changed() -> bool {
+    use windows::Win32::System::Registry::*;
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+    let arm = |key: HKEY, ev: HANDLE| unsafe { RegNotifyChangeKeyValue(key, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, ev, true).is_ok() };
+    PROMO_WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        match *w {
+            None => unsafe {
+                let mut key = HKEY::default();
+                if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Control Panel\\NotifyIconSettings"), 0, KEY_NOTIFY | KEY_READ, &mut key).is_err() {
+                    return true;
+                }
+                let Ok(ev) = CreateEventW(None, true, false, None) else {
+                    let _ = RegCloseKey(key);
+                    return true;
+                };
+                if arm(key, ev) {
+                    *w = Some((key.0 as isize, ev.0 as isize));
+                } else {
+                    let _ = RegCloseKey(key);
+                    let _ = CloseHandle(ev);
+                }
+                true
+            },
+            Some((key, ev)) => unsafe {
+                let (key, ev) = (HKEY(key as *mut _), HANDLE(ev as *mut _));
+                if WaitForSingleObject(ev, 0) != WAIT_OBJECT_0 {
+                    return false;
+                }
+                let _ = ResetEvent(ev);
+                if !arm(key, ev) {
+                    // Can't watch any more: read every time, as before.
+                    let _ = RegCloseKey(key);
+                    let _ = CloseHandle(ev);
+                    *w = None;
+                }
+                true
+            },
+        }
+    })
+}
+
 pub fn refresh_promotions() -> bool {
     let settings = read_settings();
     let changed = ICONS.with(|i| {
@@ -407,7 +477,7 @@ pub fn click(key: &str, kind: Click, at: POINT) {
         return;
     };
     if kind != Click::Hover {
-        trace(&format!("click {key} owner={:x} uid={uid} callback={callback:#x} version={version} at={},{} window={}", owner.0 as isize, at.x, at.y, unsafe { IsWindow(owner) }.as_bool()));
+        trace(|| format!("click {key} owner={:x} uid={uid} callback={callback:#x} version={version} at={},{} window={}", owner.0 as isize, at.x, at.y, unsafe { IsWindow(owner) }.as_bool()));
     }
     if callback == 0 || !unsafe { IsWindow(owner) }.as_bool() {
         return;
@@ -524,7 +594,7 @@ fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let ok = unsafe { SendMessageTimeoutW(tb, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, Some(&mut result)) };
     let ms = t0.elapsed().as_millis();
     if ms > 50 {
-        trace(&format!("forward {msg:#x} took {ms} ms (ok={})", ok.0 != 0));
+        trace(|| format!("forward {msg:#x} took {ms} ms (ok={})", ok.0 != 0));
     }
     (ok.0 != 0).then_some(LRESULT(result as isize))
 }
@@ -547,8 +617,9 @@ extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             // Windows' taskbar steps in front of ours as it takes an icon change: step back in
             // front before the app sends its next one (an add right after a delete, say).
             bring_to_front(hwnd);
+            hurry(hwnd);
             if kind == 1 {
-                trace(&format!("  -> ours={added} refuse={refuse} windows={:?}", answer.map(|a| a.0)));
+                trace(|| format!("  -> ours={added} refuse={refuse} windows={:?}", answer.map(|a| a.0)));
             }
             if refuse {
                 return LRESULT(0);
@@ -566,18 +637,23 @@ extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 bring_to_front(hwnd);
                 announce();
+                hurry(hwnd);
                 return LRESULT(0);
             }
             if wp.0 == TIMER_FRONT {
                 bring_to_front(hwnd);
-                // Once a second: drop icons whose apps have gone.
-                let tick = FRONT_TICKS.with(|t| {
-                    t.set(t.get().wrapping_add(1));
-                    t.get()
-                });
-                if tick % 10 != 0 {
+                let now = std::time::Instant::now();
+                if FAST_UNTIL.with(|f| f.get().is_some_and(|t| now >= t)) {
+                    FAST_UNTIL.with(|f| f.set(None));
+                    unsafe {
+                        SetTimer(hwnd, TIMER_FRONT, FRONT_SLOW_MS, None);
+                    }
+                }
+                // At most once a second: drop icons whose apps have gone.
+                if LAST_SWEEP.with(|l| l.get().is_some_and(|t| now.duration_since(t).as_millis() < 1000)) {
                     return LRESULT(0);
                 }
+                LAST_SWEEP.with(|l| l.set(Some(now)));
                 let before = ICONS.with(|i| i.borrow().len());
                 ICONS.with(|i| i.borrow_mut().retain(|t| unsafe { IsWindow(t.owner) }.as_bool()));
                 if ICONS.with(|i| i.borrow().len()) != before {
@@ -629,7 +705,7 @@ unsafe fn on_icon_message(b: &[u8]) -> (bool, bool) {
         Some(g) => format!("guid:{}", g.iter().map(|x| format!("{x:02x}")).collect::<String>()),
         None => format!("{hwnd:x}:{uid}"),
     };
-    trace(&format!("cmd={cmd} key={key} flags={flags:#x} state={:?} mask={:?} exe={} owner={hwnd:x} callback={:?}", field(280), field(284), crate::apps::window_exe(owner), field(16)));
+    trace(|| format!("cmd={cmd} key={key} flags={flags:#x} state={:?} mask={:?} exe={} owner={hwnd:x} callback={:?}", field(280), field(284), crate::apps::window_exe(owner), field(16)));
     let mut changed = false;
     let mut kept = false;
     let mut added = false;
@@ -727,7 +803,7 @@ unsafe fn icon_rect_answer(b: &[u8]) -> Option<LRESULT> {
         None => format!("{hwnd:x}:{uid}"),
     };
     let found = SPOTS.with(|s| s.borrow().get(&key).copied());
-    trace(&format!("where is {key} (part {part}): {found:?}"));
+    trace(|| format!("where is {key} (part {part}): {found:?}"));
     let r = found?;
     let pack = |x: i32, y: i32| LRESULT(((x as u16 as u32) | ((y as u16 as u32) << 16)) as i32 as isize);
     // Asked in two parts: the corner, then the size (Windows adds the two up for the app).
@@ -834,12 +910,26 @@ pub fn promote_own(uid: u32) -> bool {
     true
 }
 
-/// Notes what the tray host sees, when HARBOR_TRAY_LOG names a file (for testing).
-fn trace(s: &str) {
-    if let Ok(path) = std::env::var("HARBOR_TRAY_LOG") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{s}");
-        }
+/// Notes what the tray host sees, when HARBOR_TRAY_LOG names a file (for testing). The line is
+/// only put together (and the owner's program looked up) when the log is on, and the file
+/// stops growing at `LOG_CAP`.
+fn trace(line: impl FnOnce() -> String) {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(path) = PATH.get_or_init(|| std::env::var("HARBOR_TRAY_LOG").ok()) {
+        append_capped(std::path::Path::new(path), &line(), true);
+    }
+}
+
+/// Test logs stop growing past this size.
+pub const LOG_CAP: u64 = 4 << 20;
+
+/// Adds a line to a test log, unless it has reached `LOG_CAP` (`create`: start it if missing).
+pub fn append_capped(path: &std::path::Path, line: &str, create: bool) {
+    use std::io::Write;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= LOG_CAP) {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(create).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
     }
 }

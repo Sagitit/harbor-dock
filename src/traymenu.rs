@@ -75,12 +75,14 @@ pub fn reading() -> bool {
 
 /// Notes what happened, when %TEMP%\harbor-tray.log exists (for testing).
 fn log(s: &str) {
-    use std::io::Write;
+    log_with(|| s.to_string());
+}
+
+/// Like `log`, with the line only put together when the log is on (some are costly).
+fn log_with(line: impl FnOnce() -> String) {
     let path = std::env::temp_dir().join("harbor-tray.log");
     if path.exists() {
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
-            let _ = writeln!(f, "{s}");
-        }
+        crate::tray::append_capped(&path, &line(), false);
     }
 }
 
@@ -625,7 +627,7 @@ unsafe extern "system" fn poll_acc(_: HWND, _: u32, id: usize, _: u32) {
             if since.elapsed() < ACC_WAIT {
                 SetTimer(None, 0, 15, Some(poll_acc));
             } else {
-                log(&format!("nothing to read after {} ms: {}", since.elapsed().as_millis(), dump_acc(hwnd)));
+                log_with(|| format!("nothing to read after {} ms: {}", since.elapsed().as_millis(), dump_acc(hwnd)));
                 match ACC_POLL.with(|p| p.borrow_mut().take()).and_then(|p| p.guess) {
                     // Not a menu after all (or one with nothing to read): back as it was.
                     Some(rect) => {

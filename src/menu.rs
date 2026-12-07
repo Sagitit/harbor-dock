@@ -532,11 +532,11 @@ impl Menu {
             let top_edge = screen.top + margin;
             let bottom_edge = (screen.bottom - margin).max(top_edge + 1);
             let right_edge = (screen.right - margin).max(screen.left + margin + 1);
-            let pw = ((w * s).round() as i32).clamp(1, right_edge - screen.left - margin);
+            let pw = crate::gfx::fit((w * s).round() as i32, 1, right_edge - screen.left - margin);
             let desired = ((self.content_h * s).round() as i32).max(1);
             let (x, y, ph, drops_down) = match self.place {
                 Place::Above { centre_x, bottom } => {
-                    let bottom = bottom.clamp(top_edge + 1, bottom_edge);
+                    let bottom = crate::gfx::fit(bottom, top_edge + 1, bottom_edge);
                     let height = desired.min(bottom - top_edge);
                     (centre_x - pw / 2, bottom - height, height, false)
                 }
@@ -547,7 +547,7 @@ impl Menu {
                     (anchor.left, y, height, below)
                 }
             };
-            let x = x.clamp(screen.left + margin, right_edge - pw);
+            let x = crate::gfx::fit(x, screen.left + margin, right_edge - pw);
             self.drops_down = drops_down;
             self.w = pw as f32 / s;
             self.h = ph as f32 / s;
