@@ -6,11 +6,13 @@
 
 **A fast, glassy, macOS-style dock for Windows 11.**
 
-A single 1 MB program written in Rust, drawn on the same GPU animation engine as Windows itself.
+A single 1.6 MB program written in Rust, drawn on the same GPU animation engine as Windows itself.
 
 [![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](#getting-started)
 [![Rust](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#building-from-source)
-[![Download](https://img.shields.io/badge/Download-latest-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Sagitit/harbor-dock/releases/latest)
+[![Version](https://img.shields.io/github/v/release/Sagitit/harbor-dock?style=for-the-badge&label=version&color=8A63D2)](https://github.com/Sagitit/harbor-dock/releases/latest)
+[![Download](https://img.shields.io/badge/Download-HarborDock.exe-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Sagitit/harbor-dock/releases/latest/download/HarborDock.exe)
+[![Vibe-coded](https://img.shields.io/badge/Vibe--coded-with_AI-D97757?style=for-the-badge&logo=claude&logoColor=white)](#how-this-was-made)
 
 <br>
 
@@ -62,6 +64,9 @@ Auto-hide that only gets out of the way when a window needs the room, a dock on 
 1. Download **HarborDock.exe** from the [latest release](https://github.com/Sagitit/harbor-dock/releases/latest). There is nothing to install.
 2. Double-click it. The dock appears at the bottom of your main screen.
 3. Right-click the dock and choose **Start with Windows** to keep it.
+
+> [!NOTE]
+> The first time, Windows SmartScreen may say it "protected your PC", because the program isn't signed. Click **More info**, then **Run anyway**.
 
 > [!TIP]
 > Set the Windows taskbar to auto-hide, or right-click the dock and choose **Hide Windows taskbar**, so only the dock shows.
@@ -117,8 +122,8 @@ Everything is also in a plain settings file, `%APPDATA%\HarborDock\config.json` 
 
 | | |
 |---|---|
-| 📦 **Size** | ~1 MB, a single .exe with nothing to install |
-| 🧠 **Memory** | ~14 MB |
+| 📦 **Size** | ~1.6 MB, a single .exe with nothing to install |
+| 🧠 **Memory** | ~50 MB, including the live glass and previews |
 | 💤 **Idle CPU** | ~0%. It only wakes up when windows open or close, or you use it. |
 
 ## Building from source
@@ -129,7 +134,12 @@ You need [Rust](https://rustup.rs) (GNU toolchain). From this folder:
 cargo build --release
 ```
 
-The .exe is written to `release\harbor-dock.exe` inside the build folder set in `.cargo\config.toml`. Change that path to one on your PC; a short one avoids long-path problems on Windows.
+The program is written to `target\release\harbor-dock.exe`. If the build fails with long-path errors, pick a short build folder first:
+
+```powershell
+$env:CARGO_TARGET_DIR = "C:\hd-build"
+cargo build --release
+```
 
 ## Known limits
 
@@ -137,7 +147,13 @@ The .exe is written to `release\harbor-dock.exe` inside the build folder set in 
 - Jump lists show the items apps add themselves; Windows' own recent-files lists aren't read yet.
 - Steam's tray menu keeps its own look (Steam turns off the accessibility interface needed to read it).
 
+## How this was made
+
+Harbor Dock is **vibe-coded**. I don't know how to code: every line was written by AI ([Claude Code](https://claude.com/claude-code)) from my descriptions of what I wanted, and each change was checked by a second AI ([Codex](https://github.com/openai/codex)) acting as code reviewer. My part was the idea, the taste, and a lot of testing on my own PC.
+
+It's my daily dock, and it has been through many rounds of review for crashes, speed and disk use. Still, a human programmer has never read it, so treat it as a hobby project: if something breaks, [open an issue](https://github.com/Sagitit/harbor-dock/issues) and describe what you saw.
+
 <div align="center">
 <br>
-<sub>Made for Windows 11 · Rust + Windows Composition</sub>
+<sub>Made for Windows 11 · Rust + Windows Composition · built with AI</sub>
 </div>

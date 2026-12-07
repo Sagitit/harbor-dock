@@ -1,3 +1,4 @@
-[build]
-# Short build folder path (long paths break some build steps on Windows).
-target-dir = "C:/Users/Faisal/.harbor-dock-build"
+# Build settings shared by everyone who builds Harbor Dock.
+# Tip: on Windows a short build folder avoids long-path problems. Set one for yourself with
+#   $env:CARGO_TARGET_DIR = "C:\hd-build"
+# before running cargo, rather than putting your own path here.
