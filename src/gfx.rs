@@ -431,7 +431,7 @@ impl Gfx {
 /// tile stays as big as in the other styles (the dock sees the bigger picture and lets it
 /// overhang the icon's spot by as much).
 fn tile_spill(px: f32, style: IconStyle) -> f32 {
-    (px * if matches!(style, IconStyle::Soft | IconStyle::Clay) { 0.12 } else if style == IconStyle::Skeuo { 0.06 } else { 0.0 }).round()
+    (px * if matches!(style, IconStyle::Soft | IconStyle::Clay) { 0.12 } else if style == IconStyle::Skeuo { 0.09 } else { 0.0 }).round()
 }
 
 /// Draws a tiled icon (see `Gfx::tiled_icon`) with its picture's top-left corner at `origin`,
@@ -507,7 +507,7 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                         let (top, bottom) = if badge_colours { (info.badge_top, info.badge_bottom) } else { ([bg[0], bg[1], bg[2]], [bg[0], bg[1], bg[2]]) };
                         let deep = |v: [f32; 3], k: f32| color([v[0] * k, v[1] * k, v[2] * k, 1.0]);
                         gradient(
-                            &[stop(0.0, color(mix(top, [1.0; 3], 0.22))), stop(0.45, color(mix(top, bottom, 0.45))), stop(1.0, deep(bottom, 0.66))],
+                            &[stop(0.0, color(mix(top, [1.0; 3], 0.30))), stop(0.45, color(mix(top, bottom, 0.45))), stop(1.0, deep(bottom, 0.52))],
                             (l, t),
                             (l, t + ts),
                         )?
@@ -590,7 +590,7 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                 if style == IconStyle::Skeuo {
                     // Realistic 3D: the tile stands off the dock over a soft shadow, as macOS's
                     // icons do (about 1/80 of the icon down, blurred as far).
-                    blurred(&geom, [0.0, 0.0, 0.0, if dark { 0.60 } else { 0.40 }], ts * 0.02, 0.0, ts * 0.022)?;
+                    blurred(&geom, [0.0, 0.0, 0.0, if dark { 0.75 } else { 0.55 }], ts * 0.028, 0.0, ts * 0.04)?;
                 }
                 ctx.FillGeometry(&geom, &fill, None::<&ID2D1Brush>);
                 if matches!(style, IconStyle::Clay | IconStyle::Skeuo) {
@@ -617,8 +617,8 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                     let result = (|| -> Result<()> {
                         if style == IconStyle::Skeuo {
                             // A narrow bevel: a lit lip along the top edge, shade inside the bottom.
-                            blurred(&frame, [0.0, 0.0, 0.0, 0.45], ts * 0.025, 0.0, -ts * 0.03)?;
-                            blurred(&frame, [1.0, 1.0, 1.0, 0.55], ts * 0.012, 0.0, ts * 0.018)?;
+                            blurred(&frame, [0.0, 0.0, 0.0, 0.60], ts * 0.03, 0.0, -ts * 0.045)?;
+                            blurred(&frame, [1.0, 1.0, 1.0, 0.75], ts * 0.015, 0.0, ts * 0.028)?;
                             // The gloss: a wide, curved highlight over the top half, brightest at
                             // the top and ending in a soft curve, like light on a glazed surface.
                             let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
@@ -629,7 +629,7 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                             };
                             let white = |a: f32| color([1.0, 1.0, 1.0, a]);
                             let stops = rt.CreateGradientStopCollection(
-                                &[stop(0.0, white(0.36)), stop(0.38, white(0.34)), stop(0.75, white(0.15)), stop(0.96, white(0.07)), stop(1.0, white(0.0))],
+                                &[stop(0.0, white(0.50)), stop(0.38, white(0.46)), stop(0.75, white(0.22)), stop(0.97, white(0.12)), stop(1.0, white(0.0))],
                                 D2D1_GAMMA_2_2,
                                 D2D1_EXTEND_MODE_CLAMP,
                             )?;
@@ -762,7 +762,7 @@ fn draw_tile(ctx: &ID2D1DeviceContext, origin: (f32, f32), pixels: &[u8], w: u32
                     (IconStyle::Mono | IconStyle::Material | IconStyle::Glass | IconStyle::Soft, true, _) => centred(ts * 0.9, 0.0),
                     (_, true, _) => fill_with_icon(&geom, l, t, ts)?,
                     // 3D's glyph a little smaller, for its body and shadow under it.
-                    (IconStyle::Skeuo, false, _) => centred(ts * shape.content() * 0.94, size * 0.12),
+                    (IconStyle::Skeuo, false, _) => centred(ts * shape.content() * 0.90, size * 0.22),
                     (_, false, _) => centred(ts * shape.content(), 0.0),
                 }
                 // The tile's edges.
@@ -2168,12 +2168,12 @@ fn restyle_pixels(px: &[u8], w: u32, h: u32, info: &IconInfo, style: IconStyle, 
 fn skeuo_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usize, size: f32, top: f32, tall: f32, cut: bool, back: [f32; 3], dark: bool) -> Vec<u8> {
     let n = w * h;
     let px = |f: f32| (size * f).round().max(1.0) as usize;
-    let (depth, rb, rsh) = (px(0.028), px(0.02), px(0.045));
-    let drop = depth + px(0.02);
+    let (depth, rb, rsh) = (px(0.055), px(0.026), px(0.05));
+    let drop = depth + px(0.025);
     let bevel = blur(&blur(mask, w, h, rb), w, h, rb);
     let shadow = blur(&blur(mask, w, h, rsh), w, h, rsh);
     // Undo the blur's spreading, so the steepest slope is about 1.
-    let kb = (2 * rb + 1) as f32 / 2.0 * 1.3;
+    let kb = (2 * rb + 1) as f32 / 2.0 * 1.6;
     let norm = |x: f32, y: f32, z: f32| {
         let len = (x * x + y * y + z * z).sqrt();
         [x / len, y / len, z / len]
@@ -2184,7 +2184,7 @@ fn skeuo_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
     let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
     let scale = |c: [f32; 3], k: f32| [c[0] * k, c[1] * k, c[2] * k];
     let face_of = |i: usize| if cut { mask[i] } else { alpha[i] };
-    let shadow_strength = if dark { 0.60 } else { 0.42 };
+    let shadow_strength = if dark { 0.72 } else { 0.55 };
     let mut out = vec![0u8; n * 4];
     for y in 0..h {
         for x in 0..w {
@@ -2197,7 +2197,7 @@ fn skeuo_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
                 let b = face_of(j);
                 if b > body {
                     body = b;
-                    let deep = scale(col[j], 0.58 - 0.2 * k as f32 / depth as f32);
+                    let deep = scale(col[j], 0.55 - 0.28 * k as f32 / depth as f32);
                     body_c = if cut { mix3(deep, scale(back, 0.55), 0.3) } else { deep };
                 }
             }
@@ -2211,9 +2211,9 @@ fn skeuo_pixels(col: &[[f32; 3]], alpha: &[f32], mask: &[f32], w: usize, h: usiz
             let lit = nrm[0] * light[0] + nrm[1] * light[1] + nrm[2] * light[2] - light[2];
             let shine = ((nrm[0] * half[0] + nrm[1] * half[1] + nrm[2] * half[2]).max(0.0).powi(40) - flat_shine).max(0.0);
             let f = ((y as f32 - top) / tall.max(1.0)).clamp(0.0, 1.0);
-            let mut c = scale(col[i], (1.0 + lit * 0.9).max(0.0));
+            let mut c = scale(col[i], (1.0 + lit * 1.1).max(0.0));
             c = mix3(c, [1.0; 3], 0.16 * (1.0 - f) * (1.0 - f));
-            c = mix3(c, [1.0; 3], (shine * 1.6 + lit.max(0.0) * 0.35).min(0.75));
+            c = mix3(c, [1.0; 3], (shine * 2.0 + lit.max(0.0) * 0.45).min(0.85));
             // Face over body over shadow.
             let ba = body * (1.0 - g);
             let sa = s * (1.0 - g) * (1.0 - body);
