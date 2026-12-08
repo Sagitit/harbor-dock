@@ -178,7 +178,10 @@ message (like `WM_APP_MEDIA` today); the dock then redraws only widgets whose ke
 - Settings: on/off, width, "Show newest notification text" (privacy toggle, default off).
 
 ### Now playing (existing)
-- Unchanged behaviour; gains move + resize. Narrow: art + buttons only; wider: + title; full:
+- Gains the playing app's logo (asked for by the owner after approval): a small badge on
+  the cover's corner (next to the title when the cover is off), with an "App logo" switch in
+  Settings.
+- Otherwise unchanged behaviour; gains move + resize. Narrow: art + buttons only; wider: + title; full:
   + artist and bar (today's layout). Existing Now playing settings stay.
 
 ## Settings
