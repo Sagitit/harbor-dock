@@ -1,9 +1,69 @@
 //! Dock widgets: glanceable bits of information on the dock bar (now playing, weather,
 //! resources, stocks, notifications), each in its own glass island beside the apps.
-// Used by the dock from the shared-slot step on (plan task 3), which removes this.
-#![allow(dead_code)]
+
+pub mod music;
+pub mod slot;
 
 use crate::config::Config;
+use crate::gfx::Gfx;
+use windows::UI::Composition::{CompositionDrawingSurface, Compositor, SpriteVisual};
+use windows::core::Result;
+
+/// What a widget is drawn with.
+pub struct Ctx<'a> {
+    pub gfx: &'a Gfx,
+    pub c: &'a Compositor,
+    pub cfg: &'a Config,
+    /// The dock's height and the widget's scale (the display's, sized with the dock).
+    pub h: f32,
+    pub s: f32,
+    /// Light glass: draw dark.
+    pub light: bool,
+    /// The part under the mouse, and the part held down.
+    pub hover: Option<usize>,
+    pub pressed: Option<usize>,
+    /// The width it was sized to (screen pixels); None: as wide as its content needs.
+    pub width: Option<f32>,
+}
+
+/// A widget as drawn: its width and its clickable parts' [left, right].
+pub struct Drawn {
+    pub w: f32,
+    pub zones: Vec<[f32; 2]>,
+}
+
+/// One kind of widget: what it shows and what it does. Its place on the dock, glass, hover
+/// and dragging are the slot's (see `slot`).
+pub trait Widget {
+    fn id(&self) -> WidgetId;
+    /// Reads what it shows (from data gathered elsewhere). False: it shouldn't show now.
+    fn update(&mut self, cfg: &Config) -> bool;
+    /// Text that changes when its picture would.
+    fn key(&self, ctx: &Ctx) -> String;
+    fn draw(&mut self, ctx: &Ctx, surface: &CompositionDrawingSurface) -> Result<Drawn>;
+    /// Its picture's visual was made: add any live parts to it.
+    fn attach(&mut self, _c: &Compositor, _sprite: &SpriteVisual) -> Result<()> {
+        Ok(())
+    }
+    /// After every update (drawn again or not): keep live parts in step.
+    fn sync(&mut self, _ctx: &Ctx) {}
+    fn click(&mut self, zone: usize);
+    fn tip(&self, zone: usize) -> String;
+    /// Pressed at (u, v) from its top-left: true if it takes the drag itself (a slider).
+    fn on_press(&mut self, _u: f32, _v: f32, _s: f32) -> bool {
+        false
+    }
+    fn on_drag(&mut self, _u: f32) {}
+    fn on_release(&mut self, _u: f32) {}
+}
+
+/// A new widget of this kind.
+pub fn make(id: WidgetId) -> Option<Box<dyn Widget>> {
+    match id {
+        WidgetId::Music => Some(Box::new(music::MusicWidget::default())),
+        _ => None,
+    }
+}
 
 /// The widgets there are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]

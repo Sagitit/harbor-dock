@@ -562,7 +562,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         },
         media::WM_APP_MEDIA => {
             // The song, or play/pause, changed (or the app playing it).
-            for_each_dock(|d| d.media_changed());
+            for_each_dock(|d| d.widgets_changed());
             LRESULT(0)
         }
         startup::WM_APP_STARTUP_CHANGED => {

@@ -155,9 +155,9 @@ struct Layout {
     right: f32,
     /// Right edge of everything, the status island included.
     outer_right: f32,
-    /// Left edge of the now-playing island (its own glass, left of the apps), and of
-    /// everything (the apps' plate's left edge when there's no such island).
-    music_left: f32,
+    /// Each widget's left edge, in the order of `Dock::widgets`.
+    widget_left: Vec<f32>,
+    /// Left edge of everything (the apps' plate's left edge when there are no widgets left of it).
     outer_left: f32,
 }
 
@@ -247,7 +247,12 @@ pub struct Dock {
     /// Clock, tray icons and network/sound/battery at the right end (when turned on).
     status: Option<StatusArea>,
     /// What's playing, on its own glass left of the apps (None: off, or nothing to show).
-    music: Option<MusicArea>,
+    /// The widgets on the dock (now playing, weather…), in order: left side, then right.
+    widgets: Vec<crate::widgets::slot::WidgetSlot>,
+    /// Numbers for new widget slots' live values.
+    slot_seq: u32,
+    /// A widget held down: which, and whether it took the drag itself (a slider).
+    widget_held: Option<(usize, bool)>,
     sys: crate::status::State,
 }
 
@@ -318,7 +323,9 @@ impl Dock {
             preview_wait: None,
             preview_quiet: None,
             status: None,
-            music: None,
+            widgets: Vec::new(),
+            slot_seq: 0,
+            widget_held: None,
             sys: Default::default(),
         };
         config::write_help_file();
@@ -449,8 +456,9 @@ impl Dock {
         let g = c.CreatePropertySet()?;
         let mid = self.win_w / 2.0;
         self.status = None;
-        self.music = None;
-        for (k, v) in [("H", 0.0), ("L", mid), ("R", mid), ("ML", mid), ("MR", mid), ("SR", 0.0), ("SC", 0.0), ("TL", mid), ("TM", mid), ("QL", mid), ("QM", mid)] {
+        self.widgets.clear();
+        self.widget_held = None;
+        for (k, v) in [("H", 0.0), ("L", mid), ("R", mid), ("ML", mid), ("MR", mid), ("SR", 0.0), ("SC", 0.0), ("TL", mid), ("TM", mid)] {
             g.InsertScalar(&HSTRING::from(k), v)?;
         }
         self.h = 0.0;
@@ -517,7 +525,7 @@ impl Dock {
         if self.cfg.status_area {
             let _ = self.make_status();
         }
-        self.media_changed();
+        self.widgets_changed();
         Ok(())
     }
 
@@ -954,20 +962,29 @@ impl Dock {
         // The apps stay centred on the screen; the status island sits to their right
         // (shifted left only if it wouldn't fit).
         let extra = self.status_width();
-        let island_gap = if extra > 0.0 { (10.0 * m.s).round() } else { 0.0 };
-        // What's playing, on its own glass at the left (mirroring the clock at the right).
-        let music = self.music_width();
-        let music_gap = if music > 0.0 { (10.0 * m.s).round() } else { 0.0 };
-        let mut x0 = ((self.win_w - total_rest.max(m.base)) / 2.0).round();
+        let gap = (10.0 * m.s).round();
+        let island_gap = if extra > 0.0 { gap } else { 0.0 };
         let side = self.side_pad(&m);
-        let overhang = x0 + total_rest.max(m.base) + side + island_gap + extra + m.pad - self.win_w;
-        if overhang > 0.0 {
-            x0 = (x0 - overhang).max(side).round();
-        }
-        let underhang = m.pad - (x0 - side - music_gap - music);
-        if music > 0.0 && underhang > 0.0 {
-            x0 = (x0 + underhang).round();
-        }
+        // The widgets, on their own glass each side of the apps. Everything stays centred;
+        // what doesn't fit slides along, then gets narrower, then is left out (`widgets::fit`).
+        let strip_items = |strip: crate::widgets::Strip| -> Vec<crate::widgets::StripItem> {
+            self.widgets
+                .iter()
+                .filter(|w| w.strip == strip)
+                .map(|w| crate::widgets::StripItem { id: w.widget.id(), want: w.state.w, min: w.state.w })
+                .collect()
+        };
+        let (placed_l, placed_r, shift) = crate::widgets::fit(
+            &strip_items(crate::widgets::Strip::Left),
+            &strip_items(crate::widgets::Strip::Right),
+            total_rest.max(m.base) + 2.0 * side,
+            extra,
+            gap,
+            self.win_w - 2.0 * m.pad,
+        );
+        let x0 = ((self.win_w - total_rest.max(m.base)) / 2.0 + shift).round();
+        let left_w: f32 = placed_l.iter().map(|p| p.w + gap).sum();
+        let right_w: f32 = placed_r.iter().map(|p| p.w + gap).sum();
         let mut rest_start = Vec::with_capacity(n);
         let mut x = 0.0;
         for w in &rest_w {
@@ -978,11 +995,11 @@ impl Dock {
         // Past the last app (over the clock and tray) the magnification dies away quickly,
         // so the last icon doesn't grow while you're using the tray.
         let apps_end = x0 + total_rest;
-        // (Likewise before the first app, over what's playing.)
+        // (Likewise before the first app, over the widgets there.)
         let mouse_mag = mouse.map(|mx| {
-            if extra > 0.0 && mx > apps_end {
+            if (extra > 0.0 || right_w > 0.0) && mx > apps_end {
                 mx + 4.0 * (mx - apps_end)
-            } else if music > 0.0 && mx < x0 {
+            } else if left_w > 0.0 && mx < x0 {
                 mx - 4.0 * (x0 - mx)
             } else {
                 mx
@@ -1022,16 +1039,31 @@ impl Dock {
                 mx - mapped
             }
         };
+        let plate_right = x0m + total_mag.max(m.base) + side;
+        // Left widgets grow leftward from the plate, right ones rightward; a widget left out
+        // (no room) has no place (NaN).
+        let widget_left = self
+            .widgets
+            .iter()
+            .map(|w| {
+                let id = w.widget.id();
+                match w.strip {
+                    crate::widgets::Strip::Left => placed_l.iter().find(|p| p.id == id).map(|p| x0m - side - p.x - p.w),
+                    crate::widgets::Strip::Right => placed_r.iter().find(|p| p.id == id).map(|p| plate_right + p.x),
+                }
+                .unwrap_or(f32::NAN)
+            })
+            .collect();
         let mut layout = Layout {
             left: x0m - side,
-            right: x0m + total_mag.max(m.base) + side,
-            outer_right: x0m + total_mag.max(m.base) + side + if extra > 0.0 { island_gap + extra } else { 0.0 },
+            right: plate_right,
+            outer_right: plate_right + right_w + if extra > 0.0 { island_gap + extra } else { 0.0 },
             centers: vec![self.drag.map_or(0.0, |d| d.pos.0); self.items.len()],
             scales: vec![1.0; self.items.len()],
             sep_x: None,
-            status_left: x0m + total_mag.max(m.base) + side + island_gap,
-            music_left: x0m - side - music_gap - music,
-            outer_left: x0m - side - if music > 0.0 { music_gap + music } else { 0.0 },
+            status_left: plate_right + right_w + island_gap,
+            widget_left,
+            outer_left: x0m - side - left_w,
         };
         for (i, k) in kinds.iter().enumerate() {
             let center = x0m + mag_start[i] + mag_w[i] / 2.0;
@@ -1125,14 +1157,22 @@ impl Dock {
             }
         }
 
-        if let Some(mu) = self.music.as_mut() {
-            if mu.ql.is_nan() {
-                snap(&g, "QL", &mut mu.ql, rest.music_left.round());
+        for (i, w) in self.widgets.iter_mut().enumerate() {
+            let (Some(&rest_l), Some(&mag_l)) = (rest.widget_left.get(i), l.widget_left.get(i)) else { continue };
+            // No room for it on the screen: hidden until there is.
+            let room = !rest_l.is_nan();
+            let _ = w.island.SetIsVisible(room);
+            let _ = w.sprite.SetIsVisible(room);
+            if !room {
+                continue;
+            }
+            if w.rest_l.is_nan() {
+                snap(&g, &w.left_name(), &mut w.rest_l, rest_l.round());
             } else {
-                glide(&c, &g, "QL", &mut mu.ql, rest.music_left.round(), dur);
+                glide(&c, &g, &w.left_name(), &mut w.rest_l, rest_l.round(), dur);
             }
             if mouse.is_some() {
-                set(&g, "QM", l.music_left);
+                set(&g, &w.mag_name(), mag_l);
             }
         }
         if let Some(st) = self.status.as_mut() {
@@ -1177,9 +1217,8 @@ impl Dock {
         } else if let Some(i) = self.hit(self.mouse.0, self.mouse.1).filter(|_| self.cfg.show_labels) {
             let it = &self.items[i];
             Some((it.key.clone(), it.name.clone(), self.layout.centers[i], m.win_h - m.pad - m.base * self.layout.scales[i]))
-        } else if let Some(z) = self.music_zone(self.mouse.0, self.mouse.1) {
-            // Same "status:<zone>:" shape as the clock's, so it waits like those labels do.
-            self.music_tip(z).map(|(tip, cx)| (format!("status:music{z}:{tip}"), tip, cx, m.win_h - m.plate_h + 4.0 * m.s))
+        } else if let Some((i, Some(z))) = self.widget_at(self.mouse.0, self.mouse.1) {
+            self.widget_tip(i, z).map(|(key, tip, cx)| (key, tip, cx, m.win_h - m.plate_h + 4.0 * m.s))
         } else if let Some(z) = self.status_zone(self.mouse.0, self.mouse.1) {
             let tip = self.zone_tip(z);
             (!tip.is_empty()).then(|| (format!("status:{z}:{tip}"), tip, self.zone_center(z), m.win_h - m.plate_h + 4.0 * m.s))
@@ -1527,7 +1566,7 @@ impl Dock {
     // ---------------------------------------------------------------- mouse
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
-        if self.music_seek_move(x) {
+        if self.widget_drag_move(x) {
             return;
         }
         if self.tray_drag_move(x, y) {
@@ -1578,7 +1617,7 @@ impl Dock {
         self.mouse = (x, y);
         self.apply(Some(x));
         self.update_status_hover(x, y);
-        self.update_music_hover(x, y);
+        self.update_widget_hover(x, y);
         self.update_label();
         self.update_preview();
     }
@@ -1616,7 +1655,7 @@ impl Dock {
         self.hovering = false;
         self.apply(None);
         self.update_status_hover(-1.0, -1.0);
-        self.update_music_hover(-1.0, -1.0);
+        self.update_widget_hover(-1.0, -1.0);
         self.update_label();
         self.preview_wait = None;
         unsafe {
@@ -1850,7 +1889,7 @@ impl Dock {
                 SetCapture(self.hwnd);
             }
         } else {
-            if !self.music_press(x, y) {
+            if !self.widget_press(x, y) {
                 self.status_press(x, y);
             }
         }
@@ -1860,7 +1899,7 @@ impl Dock {
         if self.tray_drag_drop(x, y) {
             return;
         }
-        if self.drag.is_none() && (self.music_release(x, y) || self.status_release(x, y)) {
+        if self.drag.is_none() && (self.widget_release(x, y) || self.status_release(x, y)) {
             return;
         }
         let Some(d) = self.drag.take() else { return };
@@ -2597,95 +2636,82 @@ pub fn register_app() {
 
 // -------------------------------------------------------------------- now playing
 
-/// What's playing (see `media`), on its own piece of glass left of the apps: the album art, the
-/// song and the artist (click: go to the app), and previous, play/pause and next buttons. It
-/// comes when something plays and goes when nothing does.
-pub struct MusicArea {
-    island: ContainerVisual,
-    sprite: SpriteVisual,
-    surface: CompositionDrawingSurface,
-    now: crate::media::Now,
-    /// What it was last drawn with.
-    drawn: String,
-    width: f32,
-    /// Each zone's [left, right]: the song, then the buttons.
-    zones: Vec<[f32; 2]>,
-    hover: Option<usize>,
-    pressed: Option<usize>,
-    /// Resting left edge and the glass's width, as last given to the compositor.
-    ql: f32,
-    qw: f32,
-    /// Where in the song the bar is being dragged to (0 to 1), while it is.
-    seeking: Option<f32>,
-    /// The bar showing how far through the song it is: its box (clipped round) and the fill
-    /// inside, stretched by the compositor as the song plays.
-    bar_box: ContainerVisual,
-    fill: SpriteVisual,
-    bar: Option<[f32; 4]>,
-    /// The fill's colour (white, or black on light glass).
-    fill_ink: bool,
+// -------------------------------------------------------------------- widgets
+
+/// What a widget is drawn with: sized with the dock, like the clock.
+fn widget_ctx<'a>(gfx: &'a Gfx, cfg: &'a Config, m: &Metrics, c: &'a Compositor, hover: Option<usize>, pressed: Option<usize>, width: Option<f32>) -> crate::widgets::Ctx<'a> {
+    let k = ((cfg.icon_size + 2.0 * cfg.padding) / (52.0 + 2.0 * 9.0)).clamp(0.6, 1.4);
+    crate::widgets::Ctx { gfx, c, cfg, h: m.plate_h, s: m.s * k, light: cfg.glass().light, hover, pressed, width }
 }
 
-/// The now-playing island's left edge, resting blended into magnified by the hover amount.
-const MUSIC_LEFT: &str = "(g.QL + g.H * (g.QM - g.QL))";
-
 impl Dock {
-    fn music_width(&self) -> f32 {
-        self.music.as_ref().map_or(0.0, |m| m.width)
-    }
-
-    /// What's playing, if it should show now.
-    fn music_wanted(&self) -> Option<crate::media::Now> {
-        if !self.cfg.now_playing {
-            return None;
-        }
-        let now = crate::media::current()?;
-        (!now.title.trim().is_empty() && (now.playing || self.cfg.now_playing_paused)).then_some(now)
-    }
-
-    /// What's playing changed (or the settings did): show it, or take the island away.
-    pub fn media_changed(&mut self) {
-        match self.music_wanted() {
-            None => {
-                let Some(mu) = self.music.take() else { return };
-                if let Ok(children) = self.gfx.root.Children() {
-                    let _ = children.Remove(&mu.island);
-                    let _ = children.Remove(&mu.sprite);
+    /// What the widgets show changed (or the settings did): bring the ones that should show,
+    /// in their places, and take the rest away.
+    pub fn widgets_changed(&mut self) {
+        let order = crate::widgets::order(&self.cfg);
+        let mut old = std::mem::take(&mut self.widgets);
+        let mut changed = false;
+        for (strip, id) in order {
+            let mut slot = match old.iter().position(|w| w.widget.id() == id) {
+                Some(i) => {
+                    let mut slot = old.remove(i);
+                    if !slot.widget.update(&self.cfg) {
+                        self.drop_slot(&slot);
+                        changed = true;
+                        continue;
+                    }
+                    slot
                 }
-                self.relayout_islands();
+                None => {
+                    let Some(mut widget) = crate::widgets::make(id) else { continue };
+                    if !widget.update(&self.cfg) {
+                        continue;
+                    }
+                    let Ok(slot) = self.make_slot(widget, strip) else { continue };
+                    changed = true;
+                    slot
+                }
+            };
+            if slot.strip != strip {
+                slot.strip = strip;
+                changed = true;
             }
-            Some(now) => {
-                if self.music.is_none() && self.make_music().is_err() {
-                    return;
-                }
-                if let Some(mu) = self.music.as_mut() {
-                    mu.now = now;
-                }
-                self.redraw_music();
-                self.music_progress();
-            }
+            self.widgets.push(slot);
+        }
+        for slot in old {
+            self.drop_slot(&slot);
+            changed = true;
+        }
+        self.widget_held = None;
+        for i in 0..self.widgets.len() {
+            changed |= self.redraw_widget(i);
+        }
+        if changed {
+            self.relayout_islands();
         }
     }
 
-    fn make_music(&mut self) -> Result<()> {
+    /// A new widget's glass and picture (they fade in).
+    fn make_slot(&mut self, mut widget: Box<dyn crate::widgets::Widget>, strip: crate::widgets::Strip) -> Result<crate::widgets::slot::WidgetSlot> {
         let m = self.metrics();
         let c = self.gfx.compositor.clone();
         let g = self.g.clone().ok_or_else(|| Error::from(E_FAIL))?;
-        g.InsertScalar(&HSTRING::from("QW"), 1.0)?;
-        let offset = format!("Vector3({MUSIC_LEFT}, {}, 0)", m.win_h - m.plate_h);
+        let n = self.slot_seq;
+        self.slot_seq += 1;
+        let mid = self.win_w / 2.0;
+        for (k, v) in [("L", mid), ("M", mid), ("W", 1.0)] {
+            g.InsertScalar(&HSTRING::from(format!("W{n}{k}")), v)?;
+        }
+        let offset = format!("Vector3({}, {}, 0)", crate::widgets::slot::WidgetSlot::left_expr(n), m.win_h - m.plate_h);
         let island = self.glass()?;
-        bind(&c, &island, "Size", &format!("Vector2(g.QW, {})", m.plate_h), &[("g", &g)])?;
+        bind(&c, &island, "Size", &format!("Vector2(g.W{n}W, {})", m.plate_h), &[("g", &g)])?;
         bind(&c, &island, "Offset", &offset, &[("g", &g)])?;
         let surface = self.gfx.new_surface(1.0, m.plate_h)?;
         let sprite = c.CreateSpriteVisual()?;
         sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
         sprite.SetSize(v2(1.0, m.plate_h))?;
         bind(&c, &sprite, "Offset", &offset, &[("g", &g)])?;
-        let bar_box = c.CreateContainerVisual()?;
-        let fill = c.CreateSpriteVisual()?;
-        bar_box.Children()?.InsertAtTop(&fill)?;
-        bar_box.SetIsVisible(false)?;
-        sprite.Children()?.InsertAtTop(&bar_box)?;
+        widget.attach(&c, &sprite)?;
         if let Some(label) = &self.label {
             self.gfx.root.Children()?.InsertBelow(&island, label)?;
             self.gfx.root.Children()?.InsertBelow(&sprite, label)?;
@@ -2699,156 +2725,60 @@ impl Dock {
             island.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
             sprite.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
         }
-        self.music = Some(MusicArea {
+        Ok(crate::widgets::slot::WidgetSlot {
+            widget,
+            strip,
+            n,
             island,
             sprite,
             surface,
-            now: Default::default(),
             drawn: String::new(),
-            width: 0.0,
+            state: crate::widgets::slot::SlotState { drag_dx: None, w: 0.0 },
             zones: Vec::new(),
             hover: None,
             pressed: None,
-            ql: f32::NAN,
-            qw: f32::NAN,
-            bar_box,
-            fill,
-            bar: None,
-            fill_ink: false,
-            seeking: None,
-        });
-        Ok(())
+            rest_l: f32::NAN,
+            gw: f32::NAN,
+        })
     }
 
-    /// Draws the island again (only if what it shows changed); if its width changed, the dock
-    /// lays itself out around it.
-    fn redraw_music(&mut self) {
+    fn drop_slot(&self, slot: &crate::widgets::slot::WidgetSlot) {
+        if let Ok(children) = self.gfx.root.Children() {
+            let _ = children.Remove(&slot.island);
+            let _ = children.Remove(&slot.sprite);
+        }
+    }
+
+    /// Draws widget `i` again (only if what it shows changed) and keeps its live parts in
+    /// step. True if its width changed (the dock lays itself out again around it).
+    fn redraw_widget(&mut self, i: usize) -> bool {
         let m = self.metrics();
-        // Sized with the dock, like the clock.
-        let k = ((self.cfg.icon_size + 2.0 * self.cfg.padding) / (52.0 + 2.0 * 9.0)).clamp(0.6, 1.4);
-        let s = m.s * k;
-        let ink = self.cfg.glass().light;
-        let (show_art, controls, dur) = (self.cfg.now_playing_art, self.cfg.now_playing_controls, self.cfg.dock_ms());
         let c = self.gfx.compositor.clone();
-        let Some(mu) = self.music.as_mut() else { return };
-        let n = &mu.now;
-        let bar = self.cfg.now_playing_bar && n.length >= 1.0;
-        let key = format!("{}|{show_art}|{controls}|{bar}|{ink}|{s}|{}|{:?}|{:?}", n.key(), m.plate_h, mu.hover, mu.pressed);
-        if key == mu.drawn {
-            return;
-        }
-        let look = crate::gfx::MusicLook {
-            title: &n.title,
-            artist: &n.artist,
-            playing: n.playing,
-            art: n.art.as_deref(),
-            show_art,
-            controls,
-            enabled: [n.can_prev, n.can_toggle, n.can_next],
-            bar,
-            hover: mu.hover,
-            pressed: mu.pressed,
-            ink,
-        };
-        let Ok(place) = self.gfx.draw_music(&mu.surface, &look, m.plate_h, s) else { return };
-        let w = place.w;
-        mu.drawn = key;
-        let _ = mu.sprite.SetSize(v2(w.ceil(), m.plate_h));
-        mu.zones = place.zones;
-        // Where the bar goes (its fill is moved along in `music_progress`).
-        if mu.bar != place.bar || mu.fill_ink != ink {
-            mu.bar = place.bar;
-            mu.fill_ink = ink;
-            let _ = (|| -> Result<()> {
-                let Some(b) = place.bar else { return mu.bar_box.SetIsVisible(false) };
-                let size = v2(b[2] - b[0], b[3] - b[1]);
-                mu.bar_box.SetOffset(v3(b[0], b[1], 0.0))?;
-                mu.bar_box.SetSize(size)?;
-                let round = c.CreateRoundedRectangleGeometry()?;
-                round.SetSize(size)?;
-                round.SetCornerRadius(v2(size.Y / 2.0, size.Y / 2.0))?;
-                mu.bar_box.SetClip(&c.CreateGeometricClipWithGeometry(&round)?)?;
-                mu.fill.SetSize(size)?;
-                let v = if ink { 0 } else { 255 };
-                mu.fill.SetBrush(&c.CreateColorBrushWithColor(color((v, v, v, 235)))?)?;
-                mu.bar_box.SetIsVisible(true)
-            })();
-        }
-        if let Some(g) = self.g.as_ref() {
-            if mu.qw.is_nan() {
-                snap(g, "QW", &mut mu.qw, w);
-            } else {
-                glide(&c, g, "QW", &mut mu.qw, w, dur);
+        let dur = self.cfg.dock_ms();
+        let Some(slot) = self.widgets.get_mut(i) else { return false };
+        let saved = self.cfg.widget_widths.get(slot.widget.id().key()).map(|w| crate::widgets::px(*w, m.s));
+        let ctx = widget_ctx(&self.gfx, &self.cfg, &m, &c, slot.hover, slot.pressed, saved);
+        let key = format!("{}|{}|{}|{:?}|{:?}|{:?}|{}", slot.widget.key(&ctx), ctx.h, ctx.s, ctx.width, slot.hover, slot.pressed, ctx.light);
+        let mut grew = false;
+        if key != slot.drawn {
+            if let Ok(drawn) = slot.widget.draw(&ctx, &slot.surface) {
+                slot.drawn = key;
+                let _ = slot.sprite.SetSize(v2(drawn.w.ceil(), ctx.h));
+                slot.zones = drawn.zones;
+                grew = (drawn.w - slot.state.w).abs() > 0.5;
+                slot.state.redrawn(drawn.w);
+                if let Some(g) = self.g.as_ref() {
+                    let name = slot.width_name();
+                    if slot.gw.is_nan() {
+                        snap(g, &name, &mut slot.gw, drawn.w);
+                    } else {
+                        glide(&c, g, &name, &mut slot.gw, drawn.w, dur);
+                    }
+                }
             }
         }
-        if (w - mu.width).abs() > 0.5 {
-            mu.width = w;
-            self.relayout_islands();
-        }
-    }
-
-    /// Puts the bar's fill where the song is and, while it plays, lets the compositor move it
-    /// along to the end by itself (nothing to do here every second).
-    fn music_progress(&self) {
-        let c = &self.gfx.compositor;
-        let Some(mu) = self.music.as_ref().filter(|mu| mu.seeking.is_none()) else { return };
-        let Some((at, left)) = mu.now.progress().filter(|_| mu.bar.is_some()) else { return };
-        let name = HSTRING::from("Scale.X");
-        let _ = mu.fill.StopAnimation(&name);
-        let _ = mu.fill.SetScale(v3(at, 1.0, 1.0));
-        if mu.now.playing && left > 0.05 {
-            let _ = (|| -> Result<()> {
-                let a = c.CreateScalarKeyFrameAnimation()?;
-                a.InsertKeyFrame(0.0, at)?;
-                a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &c.CreateLinearEasingFunction()?)?;
-                a.SetDuration(windows::Foundation::TimeSpan { Duration: (left as f64 * 10_000_000.0) as i64 })?;
-                mu.fill.StartAnimation(&name, &a)
-            })();
-        }
-    }
-
-    /// Where along the bar (0 to 1) the point is, if it's on the bar (with some room around
-    /// it: the bar is thin) and the song's length is known.
-    fn music_bar_at(&self, x: f32, y: f32) -> Option<f32> {
-        let mu = self.music.as_ref()?;
-        let b = mu.bar?;
-        if mu.now.length < 1.0 || !mu.now.can_seek {
-            return None;
-        }
-        let m = self.metrics();
-        let top = m.win_h - m.plate_h;
-        let room = 6.0 * m.s;
-        let u = x - self.layout.music_left;
-        if u < b[0] - room || u > b[2] + room || y < top + b[1] - room || y > top + b[3] + room {
-            return None;
-        }
-        self.music_seek_fraction(x)
-    }
-
-    /// How far along the bar x is (0 to 1), wherever the mouse is up or down.
-    fn music_seek_fraction(&self, x: f32) -> Option<f32> {
-        let b = self.music.as_ref()?.bar?;
-        Some(((x - self.layout.music_left - b[0]) / (b[2] - b[0]).max(1.0)).clamp(0.0, 1.0))
-    }
-
-    /// The mouse moved while dragging along the bar. True while it's being dragged.
-    fn music_seek_move(&mut self, x: f32) -> bool {
-        if self.music.as_ref().is_none_or(|mu| mu.seeking.is_none()) {
-            return false;
-        }
-        let Some(at) = self.music_seek_fraction(x) else { return true };
-        if let Some(mu) = self.music.as_mut() {
-            mu.seeking = Some(at);
-        }
-        self.music_show_seek(at);
-        true
-    }
-
-    /// Holds the bar's fill at `at` (0 to 1) while it's being dragged.
-    fn music_show_seek(&self, at: f32) {
-        let Some(mu) = self.music.as_ref() else { return };
-        let _ = mu.fill.StopAnimation(&HSTRING::from("Scale.X"));
-        let _ = mu.fill.SetScale(v3(at, 1.0, 1.0));
+        slot.widget.sync(&ctx);
+        grew
     }
 
     /// An island came, went or changed width: lay the dock out again around it.
@@ -2863,100 +2793,101 @@ impl Dock {
         }
     }
 
-    /// The now-playing zone under (x, y), dock-window pixels: 0 the song, 1-3 the buttons.
-    fn music_zone(&self, x: f32, y: f32) -> Option<usize> {
-        let mu = self.music.as_ref()?;
+    /// The widget and part under (x, y), dock-window pixels.
+    fn widget_at(&self, x: f32, y: f32) -> Option<(usize, Option<usize>)> {
         let m = self.metrics();
         if y < m.win_h - m.plate_h || y > m.win_h {
             return None;
         }
-        let u = x - self.layout.music_left;
-        mu.zones.iter().position(|z| u >= z[0] && u < z[1])
+        self.widgets.iter().enumerate().find_map(|(i, w)| {
+            let left = *self.layout.widget_left.get(i)?;
+            (!left.is_nan() && x >= left && x < left + w.state.w).then(|| (i, w.zone_at(x - left)))
+        })
     }
 
-    fn update_music_hover(&mut self, x: f32, y: f32) {
-        let zone = if self.hovering { self.music_zone(x, y) } else { None };
-        let Some(mu) = self.music.as_mut() else { return };
-        if mu.hover != zone {
-            mu.hover = zone;
-            if mu.pressed != zone {
-                mu.pressed = None;
+    fn update_widget_hover(&mut self, x: f32, y: f32) {
+        let under = if self.hovering { self.widget_at(x, y) } else { None };
+        let mut grew = false;
+        for i in 0..self.widgets.len() {
+            let zone = under.filter(|u| u.0 == i).and_then(|u| u.1);
+            let w = &mut self.widgets[i];
+            if w.hover != zone {
+                w.hover = zone;
+                if w.pressed != zone {
+                    w.pressed = None;
+                }
+                grew |= self.redraw_widget(i);
             }
-            self.redraw_music();
+        }
+        if grew {
+            self.relayout_islands();
         }
     }
 
-    /// Left button pressed on the island: show it pressed. False if not on it.
-    fn music_press(&mut self, x: f32, y: f32) -> bool {
-        if let Some(at) = self.music_bar_at(x, y) {
-            if let Some(mu) = self.music.as_mut() {
-                mu.seeking = Some(at);
-            }
-            self.music_show_seek(at);
+    /// Left button pressed on a widget: show it pressed, or let it take the drag (a slider).
+    /// False if not on one.
+    fn widget_press(&mut self, x: f32, y: f32) -> bool {
+        let Some((i, zone)) = self.widget_at(x, y) else { return false };
+        let m = self.metrics();
+        let c = self.gfx.compositor.clone();
+        let s = widget_ctx(&self.gfx, &self.cfg, &m, &c, None, None, None).s;
+        let left = self.layout.widget_left[i];
+        if self.widgets[i].widget.on_press(x - left, y - (m.win_h - m.plate_h), s) {
+            self.widget_held = Some((i, true));
             unsafe {
                 SetCapture(self.hwnd);
             }
             return true;
         }
-        let Some(zone) = self.music_zone(x, y) else { return false };
-        if let Some(mu) = self.music.as_mut() {
-            mu.pressed = Some(zone);
+        self.widget_held = Some((i, false));
+        self.widgets[i].pressed = zone;
+        if self.redraw_widget(i) {
+            self.relayout_islands();
         }
-        self.redraw_music();
         true
     }
 
-    /// Left button released: a click if it's still on the zone it was pressed on.
-    fn music_release(&mut self, x: f32, y: f32) -> bool {
-        if let Some(at) = self.music.as_mut().and_then(|mu| mu.seeking.take()) {
+    /// The mouse moved while a widget took the drag. True while it has it.
+    fn widget_drag_move(&mut self, x: f32) -> bool {
+        let Some((i, true)) = self.widget_held else { return false };
+        let left = self.layout.widget_left.get(i).copied().unwrap_or(0.0);
+        if let Some(w) = self.widgets.get_mut(i) {
+            w.widget.on_drag(x - left);
+        }
+        true
+    }
+
+    /// Left button released: a click if it's still on the part it was pressed on.
+    fn widget_release(&mut self, x: f32, y: f32) -> bool {
+        let Some((i, took)) = self.widget_held.take() else { return false };
+        if i >= self.widgets.len() {
+            return true;
+        }
+        if took {
             unsafe {
                 let _ = ReleaseCapture();
             }
-            let at = self.music_seek_fraction(x).unwrap_or(at);
-            if let Some(mu) = self.music.as_mut() {
-                // Jump there now; the app confirms (or corrects) it a moment later.
-                mu.now.position = at as f64 * mu.now.length;
-                mu.now.at = Some(std::time::Instant::now());
-                crate::media::seek(mu.now.position);
-            }
-            self.music_progress();
+            let left = self.layout.widget_left.get(i).copied().unwrap_or(0.0);
+            self.widgets[i].widget.on_release(x - left);
             return true;
         }
-        let Some(pressed) = self.music.as_mut().and_then(|mu| mu.pressed.take()) else { return false };
-        self.redraw_music();
-        if self.music_zone(x, y) != Some(pressed) {
-            return true;
+        let pressed = self.widgets[i].pressed.take();
+        if self.redraw_widget(i) {
+            self.relayout_islands();
         }
-        let Some(now) = self.music.as_ref().map(|mu| mu.now.clone()) else { return true };
-        use crate::media::Button;
-        match pressed {
-            0 => crate::media::open_player(),
-            1 if now.can_prev => crate::media::press(Button::Previous),
-            2 if now.can_toggle => crate::media::press(Button::PlayPause),
-            3 if now.can_next => crate::media::press(Button::Next),
-            _ => {}
+        if let Some(zone) = pressed.filter(|&z| self.widget_at(x, y) == Some((i, Some(z)))) {
+            self.widgets[i].widget.click(zone);
         }
         true
     }
 
-    /// The label over a now-playing zone, and where it goes (centre x).
-    fn music_tip(&self, zone: usize) -> Option<(String, f32)> {
-        let mu = self.music.as_ref()?;
-        let z = mu.zones.get(zone)?;
-        let n = &mu.now;
-        let tip = match zone {
-            0 => {
-                if n.artist.is_empty() {
-                    n.title.clone()
-                } else {
-                    format!("{} – {}", n.title, n.artist)
-                }
-            }
-            1 => "Previous".into(),
-            2 => (if n.playing { "Pause" } else { "Play" }).into(),
-            _ => "Next".into(),
-        };
-        Some((tip, self.layout.music_left + (z[0] + z[1]) / 2.0))
+    /// The label over a widget's part: its identity, its text, and where it goes (centre x).
+    fn widget_tip(&self, i: usize, zone: usize) -> Option<(String, String, f32)> {
+        let w = self.widgets.get(i)?;
+        let z = w.zones.get(zone)?;
+        let tip = w.widget.tip(zone);
+        let left = *self.layout.widget_left.get(i)?;
+        Some((format!("status:w{}{zone}:{tip}", w.widget.id().key()), tip, left + (z[0] + z[1]) / 2.0))
     }
 }
 
