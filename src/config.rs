@@ -91,6 +91,8 @@ pub struct Config {
     pub now_playing: bool,
     pub now_playing_art: bool,
     pub now_playing_controls: bool,
+    /// A thin bar under the song showing how far through it is.
+    pub now_playing_bar: bool,
     /// Keep showing it while paused (off: only while something plays).
     pub now_playing_paused: bool,
     /// How long the mouse rests on the clock or a tray icon before its label shows, in ms.
@@ -176,6 +178,7 @@ impl Default for Config {
             now_playing: true,
             now_playing_art: true,
             now_playing_controls: true,
+            now_playing_bar: true,
             now_playing_paused: true,
             tip_delay_ms: 500,
             icon_theme: "auto".into(),
@@ -640,6 +643,7 @@ SETTINGS
                      Click the song to go to the app.
   now_playing_art    true/false (default true): with the album art.
   now_playing_controls  true/false (default true): with previous, play/pause and next buttons.
+  now_playing_bar    true/false (default true): a thin bar showing how far through the song it is.
   now_playing_paused true/false (default true): keep showing it while paused (false: only
                      while something plays).
   tip_delay_ms       How long to rest the mouse on the clock or a tray icon before its label

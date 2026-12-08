@@ -32,9 +32,24 @@ pub struct Now {
     pub can_next: bool,
     pub can_toggle: bool,
     pub art: Option<Art>,
+    /// Where the song was (seconds) at `at`, and how long it is (0: the app doesn't say).
+    pub position: f64,
+    pub length: f64,
+    pub at: Option<std::time::Instant>,
 }
 
 impl Now {
+    /// How far through the song it is now (0-1), and the seconds left; None if the app
+    /// doesn't say how long the song is.
+    pub fn progress(&self) -> Option<(f32, f32)> {
+        if self.length < 1.0 {
+            return None;
+        }
+        let moved = if self.playing { self.at.map_or(0.0, |t| t.elapsed().as_secs_f64()) } else { 0.0 };
+        let pos = (self.position + moved).clamp(0.0, self.length);
+        Some(((pos / self.length) as f32, (self.length - pos) as f32))
+    }
+
     /// What the dock draws, as text (it's drawn again only when this changes).
     pub fn key(&self) -> String {
         format!(
@@ -55,7 +70,7 @@ static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Windows' list of playing apps, and the one we're listening to (with its two event tokens).
 static MANAGER: Mutex<Option<GlobalSystemMediaTransportControlsSessionManager>> = Mutex::new(None);
-static WATCHED: Mutex<Option<(GlobalSystemMediaTransportControlsSession, EventRegistrationToken, EventRegistrationToken)>> = Mutex::new(None);
+static WATCHED: Mutex<Option<(GlobalSystemMediaTransportControlsSession, [EventRegistrationToken; 3])>> = Mutex::new(None);
 /// One look at a time (Windows' events come on several threads).
 static LOOKING: Mutex<()> = Mutex::new(());
 /// The art last read, and which song it's for (read again only when the song changes).
@@ -123,9 +138,10 @@ fn watch(session: Option<&GlobalSystemMediaTransportControlsSession>) {
             return;
         }
     }
-    if let Some((old, a, b)) = w.take() {
+    if let Some((old, [a, b, c])) = w.take() {
         let _ = old.RemoveMediaPropertiesChanged(a);
         let _ = old.RemovePlaybackInfoChanged(b);
+        let _ = old.RemoveTimelinePropertiesChanged(c);
     }
     let Some(s) = session else { return };
     let a = s.MediaPropertiesChanged(&TypedEventHandler::new(|_, _| {
@@ -137,8 +153,13 @@ fn watch(session: Option<&GlobalSystemMediaTransportControlsSession>) {
         std::thread::spawn(look);
         Ok(())
     }));
-    if let (Ok(a), Ok(b)) = (a, b) {
-        *w = Some((s.clone(), a, b));
+    // Moved through the song (a seek, or the app saying where it is now).
+    let c = s.TimelinePropertiesChanged(&TypedEventHandler::new(|_, _| {
+        std::thread::spawn(look);
+        Ok(())
+    }));
+    if let (Ok(a), Ok(b), Ok(c)) = (a, b, c) {
+        *w = Some((s.clone(), [a, b, c]));
     }
 }
 
@@ -149,6 +170,8 @@ fn read(s: &GlobalSystemMediaTransportControlsSession) -> Result<Now> {
     let title = props.Title()?.to_string();
     let artist = props.Artist()?.to_string();
     let app = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let (position, length) = timeline(s, playing).unwrap_or((0.0, 0.0));
     // The art: read again only for another song (and tried again while there's none: apps
     // often give it a moment after the title).
     let song = format!("{app}|{title}|{artist}");
@@ -164,12 +187,38 @@ fn read(s: &GlobalSystemMediaTransportControlsSession) -> Result<Now> {
         title,
         artist,
         app,
-        playing: info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+        playing,
         can_prev: controls.IsPreviousEnabled().unwrap_or(false),
         can_next: controls.IsNextEnabled().unwrap_or(false),
         can_toggle: controls.IsPlayPauseToggleEnabled().unwrap_or(false) || controls.IsPlayEnabled().unwrap_or(false) || controls.IsPauseEnabled().unwrap_or(false),
         art,
+        position,
+        length,
+        at: Some(std::time::Instant::now()),
     })
+}
+
+/// Where the song is now and how long it is, in seconds. Apps say where it was when they last
+/// said so: if it's playing, it has moved on since.
+fn timeline(s: &GlobalSystemMediaTransportControlsSession, playing: bool) -> Result<(f64, f64)> {
+    let t = s.GetTimelineProperties()?;
+    let secs = |d: i64| d as f64 / 10_000_000.0;
+    let start = secs(t.StartTime()?.Duration);
+    let length = secs(t.EndTime()?.Duration) - start;
+    if length < 1.0 {
+        return Ok((0.0, 0.0));
+    }
+    let mut pos = secs(t.Position()?.Duration) - start;
+    let said = t.LastUpdatedTime()?.UniversalTime;
+    if playing && said > 0 {
+        let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime() };
+        let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+        let since = secs(now - said);
+        if (0.0..length).contains(&since) {
+            pos += since;
+        }
+    }
+    Ok((pos.clamp(0.0, length), length))
 }
 
 /// The album art as small BGRA pixels (at most 160 px a side; it's drawn small).

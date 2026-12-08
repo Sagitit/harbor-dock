@@ -36,13 +36,14 @@ const NAV_W: f32 = 280.0;
 const ENTER_MS: f32 = 340.0;
 const ENTER_STAGGER_MS: f32 = 24.0;
 
-const PAGES: [(&str, &str); 7] = [
+const PAGES: [(&str, &str); 8] = [
     ("\u{E771}", "Appearance"),
     ("\u{E713}", "Behaviour"),
     ("\u{E823}", "Clock & tray"),
     ("\u{E945}", "Animations"),
     ("\u{E7F4}", "Displays"),
     ("\u{E9E9}", "Quick Settings"),
+    ("\u{ECA5}", "Widgets"),
     ("\u{E946}", "About"),
 ];
 
@@ -503,6 +504,7 @@ impl Settings {
             "now_playing" => c.now_playing,
             "now_playing_art" => c.now_playing_art,
             "now_playing_controls" => c.now_playing_controls,
+            "now_playing_bar" => c.now_playing_bar,
             "now_playing_paused" => c.now_playing_paused,
             "preview_title_bold" => c.preview_title_bold,
             "hide_taskbar" => c.hide_taskbar,
@@ -536,6 +538,7 @@ impl Settings {
             "now_playing" => c.now_playing = v,
             "now_playing_art" => c.now_playing_art = v,
             "now_playing_controls" => c.now_playing_controls = v,
+            "now_playing_bar" => c.now_playing_bar = v,
             "now_playing_paused" => c.now_playing_paused = v,
             "preview_title_bold" => c.preview_title_bold = v,
             "hide_taskbar" => c.hide_taskbar = v,
@@ -807,10 +810,6 @@ impl Settings {
             2 => {
                 c.status_area = d.status_area;
                 c.clock_seconds = d.clock_seconds;
-                c.now_playing = d.now_playing;
-                c.now_playing_art = d.now_playing_art;
-                c.now_playing_controls = d.now_playing_controls;
-                c.now_playing_paused = d.now_playing_paused;
                 c.tip_delay_ms = d.tip_delay_ms;
                 c.hide_taskbar = d.hide_taskbar;
             }
@@ -835,6 +834,13 @@ impl Settings {
                 c.qs_mic = d.qs_mic;
                 c.qs_devices = d.qs_devices;
                 c.qs_battery = d.qs_battery;
+            }
+            6 => {
+                c.now_playing = d.now_playing;
+                c.now_playing_art = d.now_playing_art;
+                c.now_playing_controls = d.now_playing_controls;
+                c.now_playing_bar = d.now_playing_bar;
+                c.now_playing_paused = d.now_playing_paused;
             }
             _ => return,
         }
@@ -1017,15 +1023,6 @@ impl Settings {
                     ],
                 },
                 Section {
-                    header: Some("Now playing"),
-                    rows: vec![
-                        row("now_playing", "\u{E8D6}", "Show what's playing", "The song from any music app (Spotify, a browser, Apple Music…) on the left of the dock, with play, pause, next and previous", Toggle),
-                        row("now_playing_art", "\u{EB9F}", "Album art", "Show the cover next to the song", Toggle),
-                        row("now_playing_controls", "\u{E768}", "Play buttons", "Previous, play/pause and next", Toggle),
-                        row("now_playing_paused", "\u{E769}", "Keep it when paused", "Off: it goes away when the music stops", Toggle),
-                    ],
-                },
-                Section {
                     header: Some("Tips"),
                     rows: vec![row(
                         "tips",
@@ -1102,6 +1099,31 @@ impl Settings {
                             "\u{E946}",
                             "Choosing the tiles",
                             "Click the pencil at the bottom of Quick Settings to add or take away tiles. Drag a tile to move it.",
+                            Note,
+                        )],
+                    },
+                ]
+            }
+            6 => {
+                let on = self.cfg.now_playing;
+                vec![
+                    Section {
+                        header: Some("Now playing"),
+                        rows: vec![
+                            row("now_playing", "\u{E8D6}", "Show what's playing", "The song from any music app (Spotify, a browser, Apple Music…) on the left of the dock", Toggle),
+                            Row { enabled: on, ..row("now_playing_art", "\u{EB9F}", "Album art", "The cover next to the song", Toggle) },
+                            Row { enabled: on, ..row("now_playing_controls", "\u{E768}", "Play buttons", "Previous, play/pause and next", Toggle) },
+                            Row { enabled: on, ..row("now_playing_bar", "\u{E9D2}", "Progress bar", "A thin bar showing how far through the song it is", Toggle) },
+                            Row { enabled: on, ..row("now_playing_paused", "\u{E769}", "Keep it when paused", "Off: it goes away when the music stops", Toggle) },
+                        ],
+                    },
+                    Section {
+                        header: Some("Tips"),
+                        rows: vec![row(
+                            "widgets_tips",
+                            "\u{E946}",
+                            "Using Now playing",
+                            "Click the song to go to the app that's playing it. It works with any app that shows in Windows' own media controls.",
                             Note,
                         )],
                     },

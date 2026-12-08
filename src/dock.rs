@@ -2569,6 +2569,13 @@ pub struct MusicArea {
     /// Resting left edge and the glass's width, as last given to the compositor.
     ql: f32,
     qw: f32,
+    /// The bar showing how far through the song it is: its box (clipped round) and the fill
+    /// inside, stretched by the compositor as the song plays.
+    bar_box: ContainerVisual,
+    fill: SpriteVisual,
+    bar: Option<[f32; 4]>,
+    /// The fill's colour (white, or black on light glass).
+    fill_ink: bool,
 }
 
 /// The now-playing island's left edge, resting blended into magnified by the hover amount.
@@ -2607,6 +2614,7 @@ impl Dock {
                     mu.now = now;
                 }
                 self.redraw_music();
+                self.music_progress();
             }
         }
     }
@@ -2625,9 +2633,23 @@ impl Dock {
         sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
         sprite.SetSize(v2(1.0, m.plate_h))?;
         bind(&c, &sprite, "Offset", &offset, &[("g", &g)])?;
+        let bar_box = c.CreateContainerVisual()?;
+        let fill = c.CreateSpriteVisual()?;
+        bar_box.Children()?.InsertAtTop(&fill)?;
+        bar_box.SetIsVisible(false)?;
+        sprite.Children()?.InsertAtTop(&bar_box)?;
         if let Some(label) = &self.label {
             self.gfx.root.Children()?.InsertBelow(&island, label)?;
             self.gfx.root.Children()?.InsertBelow(&sprite, label)?;
+        }
+        // Comes in softly.
+        if self.cfg.dock_ms() > 0 {
+            let fade = c.CreateScalarKeyFrameAnimation()?;
+            fade.InsertKeyFrame(0.0, 0.0)?;
+            fade.InsertKeyFrame(1.0, 1.0)?;
+            fade.SetDuration(ms(self.cfg.dock_ms().max(180)))?;
+            island.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
+            sprite.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
         }
         self.music = Some(MusicArea {
             island,
@@ -2641,6 +2663,10 @@ impl Dock {
             pressed: None,
             ql: f32::NAN,
             qw: f32::NAN,
+            bar_box,
+            fill,
+            bar: None,
+            fill_ink: false,
         });
         Ok(())
     }
@@ -2657,7 +2683,8 @@ impl Dock {
         let c = self.gfx.compositor.clone();
         let Some(mu) = self.music.as_mut() else { return };
         let n = &mu.now;
-        let key = format!("{}|{show_art}|{controls}|{ink}|{s}|{}|{:?}|{:?}", n.key(), m.plate_h, mu.hover, mu.pressed);
+        let bar = self.cfg.now_playing_bar && n.length >= 1.0;
+        let key = format!("{}|{show_art}|{controls}|{bar}|{ink}|{s}|{}|{:?}|{:?}", n.key(), m.plate_h, mu.hover, mu.pressed);
         if key == mu.drawn {
             return;
         }
@@ -2669,14 +2696,35 @@ impl Dock {
             show_art,
             controls,
             enabled: [n.can_prev, n.can_toggle, n.can_next],
+            bar,
             hover: mu.hover,
             pressed: mu.pressed,
             ink,
         };
-        let Ok((w, zones)) = self.gfx.draw_music(&mu.surface, &look, m.plate_h, s) else { return };
+        let Ok(place) = self.gfx.draw_music(&mu.surface, &look, m.plate_h, s) else { return };
+        let w = place.w;
         mu.drawn = key;
         let _ = mu.sprite.SetSize(v2(w.ceil(), m.plate_h));
-        mu.zones = zones;
+        mu.zones = place.zones;
+        // Where the bar goes (its fill is moved along in `music_progress`).
+        if mu.bar != place.bar || mu.fill_ink != ink {
+            mu.bar = place.bar;
+            mu.fill_ink = ink;
+            let _ = (|| -> Result<()> {
+                let Some(b) = place.bar else { return mu.bar_box.SetIsVisible(false) };
+                let size = v2(b[2] - b[0], b[3] - b[1]);
+                mu.bar_box.SetOffset(v3(b[0], b[1], 0.0))?;
+                mu.bar_box.SetSize(size)?;
+                let round = c.CreateRoundedRectangleGeometry()?;
+                round.SetSize(size)?;
+                round.SetCornerRadius(v2(size.Y / 2.0, size.Y / 2.0))?;
+                mu.bar_box.SetClip(&c.CreateGeometricClipWithGeometry(&round)?)?;
+                mu.fill.SetSize(size)?;
+                let v = if ink { 0 } else { 255 };
+                mu.fill.SetBrush(&c.CreateColorBrushWithColor(color((v, v, v, 235)))?)?;
+                mu.bar_box.SetIsVisible(true)
+            })();
+        }
         if let Some(g) = self.g.as_ref() {
             if mu.qw.is_nan() {
                 snap(g, "QW", &mut mu.qw, w);
@@ -2687,6 +2735,26 @@ impl Dock {
         if (w - mu.width).abs() > 0.5 {
             mu.width = w;
             self.relayout_islands();
+        }
+    }
+
+    /// Puts the bar's fill where the song is and, while it plays, lets the compositor move it
+    /// along to the end by itself (nothing to do here every second).
+    fn music_progress(&self) {
+        let c = &self.gfx.compositor;
+        let Some(mu) = self.music.as_ref() else { return };
+        let Some((at, left)) = mu.now.progress().filter(|_| mu.bar.is_some()) else { return };
+        let name = HSTRING::from("Scale.X");
+        let _ = mu.fill.StopAnimation(&name);
+        let _ = mu.fill.SetScale(v3(at, 1.0, 1.0));
+        if mu.now.playing && left > 0.05 {
+            let _ = (|| -> Result<()> {
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                a.InsertKeyFrame(0.0, at)?;
+                a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &c.CreateLinearEasingFunction()?)?;
+                a.SetDuration(windows::Foundation::TimeSpan { Duration: (left as f64 * 10_000_000.0) as i64 })?;
+                mu.fill.StartAnimation(&name, &a)
+            })();
         }
     }
 
