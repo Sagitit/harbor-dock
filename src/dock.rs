@@ -478,6 +478,7 @@ impl Dock {
         let border_col = self.cfg.glass().border;
         // The whole dock slides down/up as one piece for auto-hide.
         self.tucked = false;
+        crate::widgets::set_dock_shown(true);
         if self.stowed {
             self.stowed = false;
             self.sync_liquid();
@@ -1352,6 +1353,7 @@ impl Dock {
         }
         let m = self.metrics();
         self.tucked = true;
+        crate::widgets::set_dock_shown(false);
         self.reveal_slide = false;
         let rest = self.rest_offset();
         let _ = self.gfx.root.SetOffset(v3(rest.X, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
@@ -1381,6 +1383,7 @@ impl Dock {
             return;
         }
         self.tucked = false;
+        crate::widgets::set_dock_shown(true);
         self.stowed = false;
         self.sync_liquid();
         self.set_rest_region();

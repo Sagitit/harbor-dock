@@ -2,6 +2,8 @@
 //! resources, stocks, notifications), each in its own glass island beside the apps.
 
 pub mod music;
+pub mod paint;
+pub mod resources;
 pub mod slot;
 
 use crate::config::Config;
@@ -60,10 +62,23 @@ pub trait Widget {
     fn on_release(&mut self, _u: f32) {}
 }
 
+static DOCK_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the dock is showing (widgets that read things in the background pause while it's
+/// tucked away).
+pub fn dock_shown() -> bool {
+    DOCK_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_dock_shown(shown: bool) {
+    DOCK_SHOWN.store(shown, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A new widget of this kind.
 pub fn make(id: WidgetId) -> Option<Box<dyn Widget>> {
     match id {
         WidgetId::Music => Some(Box::new(music::MusicWidget::default())),
+        WidgetId::Resources => Some(Box::new(resources::ResourcesWidget::default())),
         _ => None,
     }
 }

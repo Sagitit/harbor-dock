@@ -1,0 +1,125 @@
+//! Drawing shared by the widgets: text, icons, small bars and the hover pill, in the dock's
+//! ink (white, or black on light glass), sized with the dock.
+
+use super::Ctx;
+use windows::Graphics::SizeInt32;
+use windows::UI::Composition::CompositionDrawingSurface;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
+use windows::core::*;
+
+/// Text faces: the dock's bold and regular text, and the Windows icon font.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Face {
+    Bold,
+    Text,
+    Icon,
+}
+
+fn format(dwrite: &IDWriteFactory, face: Face, size: f32) -> Result<IDWriteTextFormat> {
+    let (family, weight) = match face {
+        Face::Bold => (w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD),
+        Face::Text => (w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_NORMAL),
+        Face::Icon => (w!("Segoe Fluent Icons"), DWRITE_FONT_WEIGHT_NORMAL),
+    };
+    unsafe {
+        let f = dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        Ok(f)
+    }
+}
+
+/// How wide `t` is (pixels) at `size` pixels (already scaled).
+pub fn measure(ctx: &Ctx, t: &str, face: Face, size: f32) -> f32 {
+    let dwrite = ctx.gfx.dwrite();
+    let Ok(f) = format(&dwrite, face, size) else { return 0.0 };
+    let wide: Vec<u16> = t.encode_utf16().collect();
+    unsafe {
+        let Ok(layout) = dwrite.CreateTextLayout(&wide, &f, 10_000.0, 1_000.0) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = layout.GetMetrics(&mut m);
+        m.widthIncludingTrailingWhitespace
+    }
+}
+
+/// A widget's picture being drawn. Positions are the widget's own pixels.
+pub struct Paint<'a> {
+    pub d: &'a ID2D1DeviceContext,
+    dwrite: IDWriteFactory,
+    ox: f32,
+    oy: f32,
+    pub s: f32,
+    pub h: f32,
+    ink: f32,
+}
+
+impl Paint<'_> {
+    fn brush(&self, c: (f32, f32, f32), a: f32) -> Result<ID2D1SolidColorBrush> {
+        unsafe { self.d.CreateSolidColorBrush(&D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a }, None) }
+    }
+
+    /// The ink (white, or black on light glass).
+    pub fn ink(&self) -> (f32, f32, f32) {
+        (self.ink, self.ink, self.ink)
+    }
+
+    /// Text from `x`, centred on `mid` top to bottom, clipped at `right`. Returns its width.
+    pub fn text(&self, t: &str, x: f32, mid: f32, right: f32, face: Face, size: f32, colour: (f32, f32, f32), a: f32) -> Result<f32> {
+        let f = format(&self.dwrite, face, size)?;
+        let wide: Vec<u16> = t.encode_utf16().collect();
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(&wide, &f, (right - x).max(1.0), size * 2.0)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m)?;
+            let clip = D2D_RECT_F { left: self.ox + x, top: self.oy, right: self.ox + right, bottom: self.oy + self.h };
+            self.d.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            self.d.DrawTextLayout(D2D_POINT_2F { x: self.ox + x, y: self.oy + mid - size }, &layout, &self.brush(colour, a)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.d.PopAxisAlignedClip();
+            Ok(m.widthIncludingTrailingWhitespace)
+        }
+    }
+
+    /// A rounded box.
+    pub fn round(&self, l: f32, t: f32, r: f32, b: f32, radius: f32, colour: (f32, f32, f32), a: f32) -> Result<()> {
+        let rect = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: self.ox + l, top: self.oy + t, right: self.ox + r, bottom: self.oy + b }, radiusX: radius, radiusY: radius };
+        unsafe { self.d.FillRoundedRectangle(&rect, &self.brush(colour, a)?) };
+        Ok(())
+    }
+
+    /// A thin bar from `x`, `w` wide, filled `frac` of the way (its fill in `colour`).
+    pub fn bar(&self, x: f32, top: f32, w: f32, frac: f32, colour: (f32, f32, f32)) -> Result<()> {
+        let bh = (3.0 * self.s).round().max(2.0);
+        self.round(x, top, x + w, top + bh, bh / 2.0, self.ink(), 0.22)?;
+        let fw = (w * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { bh } else { 0.0 });
+        if fw > 0.0 {
+            self.round(x, top, x + fw, top + bh, bh / 2.0, colour, 0.95)?;
+        }
+        Ok(())
+    }
+
+    /// The soft pill behind a part under the mouse (lighter while held down).
+    pub fn hover(&self, l: f32, r: f32, pressed: bool) -> Result<()> {
+        let m = 7.0 * self.s;
+        self.round(l, m, r, self.h - m, 10.0 * self.s, self.ink(), if pressed { 0.05 } else { 0.09 })
+    }
+}
+
+/// Draws a widget `w` wide (sizing its surface), clear first; `f` paints it.
+pub fn paint(ctx: &Ctx, surface: &CompositionDrawingSurface, w: f32, f: impl FnOnce(&Paint) -> Result<()>) -> Result<()> {
+    unsafe {
+        surface.Resize(SizeInt32 { Width: w.ceil().max(1.0) as i32, Height: ctx.h.ceil() as i32 })?;
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        let mut off = POINT::default();
+        let (d, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
+        d.SetDpi(96.0, 96.0);
+        d.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        let p = Paint { d: &d, dwrite: ctx.gfx.dwrite(), ox: off.x as f32, oy: off.y as f32, s: ctx.s, h: ctx.h, ink: if ctx.light { 0.0 } else { 1.0 } };
+        let result = f(&p);
+        drawing.end()?;
+        result
+    }
+}

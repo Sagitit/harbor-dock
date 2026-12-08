@@ -110,6 +110,11 @@ pub fn start(notify: HWND) {
     });
 }
 
+/// Something a widget shows changed (from another thread): the docks draw their widgets again.
+pub fn poke() {
+    notify();
+}
+
 fn notify() {
     let h = NOTIFY.load(Ordering::Relaxed);
     if h != 0 {
