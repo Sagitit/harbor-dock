@@ -41,6 +41,9 @@ pub const TIMER_REVEAL: usize = 14;
 pub const TIMER_STOW: usize = 15;
 /// Dock timer: the mouse has rested on the clock or a tray icon long enough for its label.
 pub const TIMER_TIP: usize = 16;
+/// Dock timer: "the mouse left" came while the dock was busy (a slow app starting, a menu): check
+/// again rather than lose it (the dock would stay as if the mouse were on it).
+pub const TIMER_LEAVE: usize = 17;
 /// The longest a return waits for the glass's first new picture.
 const REVEAL_WAIT_MS: u32 = 80;
 
@@ -1561,6 +1564,24 @@ impl Dock {
         let m = self.metrics();
         let tallest = self.layout.scales.iter().cloned().fold(1.0f32, f32::max);
         m.win_h - m.pad - m.base * tallest - 6.0 * m.s
+    }
+
+    /// A "mouse left" that came while the dock was busy: if the mouse really is off the dock,
+    /// it left; if it came back meanwhile, keep listening for it to leave.
+    pub fn on_leave_timer(&mut self) {
+        if !self.hovering {
+            return;
+        }
+        let mut pt = POINT::default();
+        let over = unsafe { GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == self.hwnd };
+        if over {
+            unsafe {
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        } else {
+            self.on_mouse_leave();
+        }
     }
 
     pub fn on_mouse_leave(&mut self) {

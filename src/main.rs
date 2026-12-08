@@ -181,7 +181,15 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let (x, y) = lparam_point(lp);
             with_dock(hwnd, |d| d.on_mouse_move(x, y))
         }
-        WM_MOUSELEAVE => with_dock(hwnd, |d| d.on_mouse_leave()),
+        WM_MOUSELEAVE => {
+            // Busy (a menu open, an app starting): check again shortly rather than lose it.
+            if !with_dock(hwnd, |d| d.on_mouse_leave()) {
+                unsafe {
+                    SetTimer(hwnd, crate::dock::TIMER_LEAVE, 50, None);
+                }
+            }
+            true
+        }
         crate::liquid::WM_APP_LIQUID => {
             // The pop-ups' copies first: the dock may be busy (a menu of its own is open).
             crate::liquid::on_message(hwnd);
@@ -226,6 +234,15 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 TIMER_STATUS => with_dock(hwnd, |d| d.on_status_timer()),
                 TIMER_TIP => with_dock(hwnd, |d| d.on_tip_timer()),
                 // While the dock is busy (its menu open), these must not be lost: try again shortly.
+                crate::dock::TIMER_LEAVE => {
+                    // (Still busy: the next try.)
+                    if !with_dock(hwnd, |d| d.on_leave_timer()) {
+                        unsafe {
+                            SetTimer(hwnd, id, 50, None);
+                        }
+                    }
+                    true
+                }
                 TIMER_REVEAL | TIMER_STOW => {
                     let done = with_dock(hwnd, |d| if id == TIMER_REVEAL { d.finish_reveal() } else { d.on_stow_timer() });
                     if !done && DOCKS.with(|d| d.try_borrow_mut().is_err()) {

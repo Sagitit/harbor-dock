@@ -405,13 +405,22 @@ pub fn system_program(name: &str) -> String {
     format!(r"{dir}\{name}")
 }
 
+/// Opens a program, file or link. On a thread of its own: Windows can take a while to start
+/// some apps (Steam…) and handles messages meanwhile, which the dock, busy waiting, would miss
+/// (it then thought the mouse was still on it).
 pub fn launch(path: &str, args: &str) {
-    unsafe {
-        let file = HSTRING::from(path);
-        let params = HSTRING::from(args);
+    let (path, args) = (path.to_string(), args.to_string());
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let file = HSTRING::from(path.as_str());
+        let params = HSTRING::from(args.as_str());
         let params_ptr = if args.is_empty() { PCWSTR::null() } else { PCWSTR(params.as_ptr()) };
         ShellExecuteW(HWND::default(), w!("open"), &file, params_ptr, PCWSTR::null(), SW_SHOWNORMAL);
-    }
+        if com {
+            CoUninitialize();
+        }
+    });
 }
 
 /// Brings to the front a window of the app `id`: a program's file name ("Spotify.exe") or a
