@@ -347,13 +347,14 @@ fn uninstall_plainly(later: &Arc<Mutex<Option<PathBuf>>>) -> Choice {
 /// Takes Harbor Dock away. Some(the program) if it's this very copy, still to be deleted.
 fn uninstall_work(delete_settings: bool) -> std::result::Result<Option<PathBuf>, String> {
     one_at_a_time();
-    if stop_running().is_err() {
-        return Err(STILL_RUNNING.into());
-    }
-    // Starting with Windows first: the service (if it was chosen) needs the Windows prompt, and
-    // if that's turned down, everything stays, to try again.
+    // Starting with Windows first, while the dock still runs: the service (if it was chosen)
+    // needs the Windows prompt, and if that's turned down, everything stays as it is (the dock
+    // too), to try again.
     if !crate::startup::remove_all() {
         return Err("Harbor Dock starts with Windows as a service, and that couldn't be taken away (the Windows prompt was turned down?). Nothing was uninstalled: try again and choose Yes in the prompt.".into());
+    }
+    if stop_running().is_err() {
+        return Err(STILL_RUNNING.into());
     }
     // Then its files: if they can't go, it stays listed in Settings > Apps to try again.
     let delete_later = remove_files().map_err(|e| e.to_string())?;
