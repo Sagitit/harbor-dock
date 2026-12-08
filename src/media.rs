@@ -1,0 +1,227 @@
+//! What's playing: the song, the artist, the album art and whether it's playing, from whichever
+//! app Windows says is playing (Spotify, a browser, Apple Music, VLC…), and its play/pause,
+//! next and previous buttons. The same source as Windows' own media controls.
+//!
+//! Nothing is asked over and over: Windows tells us when the playing app, the song or play/pause
+//! changes (on threads of its own), the new state is kept here, and the dock is told to show it.
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::Graphics::Imaging::*;
+use windows::Media::Control::*;
+use windows::Storage::Streams::IRandomAccessStream;
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::*;
+
+/// Posted to the controller window when what's playing changed.
+pub const WM_APP_MEDIA: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 29;
+
+/// Album art: BGRA pixels (premultiplied), width, height.
+pub type Art = Arc<(Vec<u8>, u32, u32)>;
+
+#[derive(Clone, Default)]
+pub struct Now {
+    pub title: String,
+    pub artist: String,
+    /// The app playing it (as Windows names it: "Spotify.exe", a Store app's ID…).
+    pub app: String,
+    pub playing: bool,
+    pub can_prev: bool,
+    pub can_next: bool,
+    pub can_toggle: bool,
+    pub art: Option<Art>,
+}
+
+impl Now {
+    /// What the dock draws, as text (it's drawn again only when this changes).
+    pub fn key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}{}{}|{}",
+            self.title,
+            self.artist,
+            self.playing,
+            self.can_prev,
+            self.can_next,
+            self.can_toggle,
+            self.art.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize)
+        )
+    }
+}
+
+static NOW: Mutex<Option<Now>> = Mutex::new(None);
+static NOTIFY: AtomicIsize = AtomicIsize::new(0);
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// Windows' list of playing apps, and the one we're listening to (with its two event tokens).
+static MANAGER: Mutex<Option<GlobalSystemMediaTransportControlsSessionManager>> = Mutex::new(None);
+static WATCHED: Mutex<Option<(GlobalSystemMediaTransportControlsSession, EventRegistrationToken, EventRegistrationToken)>> = Mutex::new(None);
+/// One look at a time (Windows' events come on several threads).
+static LOOKING: Mutex<()> = Mutex::new(());
+/// The art last read, and which song it's for (read again only when the song changes).
+static ART: Mutex<Option<(String, Art)>> = Mutex::new(None);
+
+/// What's playing now, if anything.
+pub fn current() -> Option<Now> {
+    NOW.lock().ok().and_then(|n| n.clone())
+}
+
+/// Starts listening (once); `notify` gets `WM_APP_MEDIA` when something changes.
+pub fn start(notify: HWND) {
+    NOTIFY.store(notify.0 as isize, Ordering::Relaxed);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let _ = (|| -> Result<()> {
+            let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
+            manager.CurrentSessionChanged(&TypedEventHandler::new(|_, _| {
+                look();
+                Ok(())
+            }))?;
+            manager.SessionsChanged(&TypedEventHandler::new(|_, _| {
+                look();
+                Ok(())
+            }))?;
+            if let Ok(mut m) = MANAGER.lock() {
+                *m = Some(manager);
+            }
+            look();
+            Ok(())
+        })();
+    });
+}
+
+fn notify() {
+    let h = NOTIFY.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_APP_MEDIA, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Reads what's playing now and tells the dock.
+fn look() {
+    let Ok(_one) = LOOKING.lock() else { return };
+    let manager = MANAGER.lock().ok().and_then(|m| m.clone());
+    let session = manager.as_ref().and_then(|m| m.GetCurrentSession().ok());
+    watch(session.as_ref());
+    let now = session.and_then(|s| read(&s).ok());
+    if let Ok(mut n) = NOW.lock() {
+        *n = now;
+    }
+    notify();
+}
+
+/// Listens to `session`'s song and play/pause changes (and no longer to the one before).
+fn watch(session: Option<&GlobalSystemMediaTransportControlsSession>) {
+    let Ok(mut w) = WATCHED.lock() else { return };
+    let id = |s: &GlobalSystemMediaTransportControlsSession| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    if let (Some(old), Some(new)) = (w.as_ref(), session) {
+        if old.0 == *new || id(&old.0) == id(new) {
+            return;
+        }
+    }
+    if let Some((old, a, b)) = w.take() {
+        let _ = old.RemoveMediaPropertiesChanged(a);
+        let _ = old.RemovePlaybackInfoChanged(b);
+    }
+    let Some(s) = session else { return };
+    let a = s.MediaPropertiesChanged(&TypedEventHandler::new(|_, _| {
+        // Off this thread: Windows waits for its event to be handled.
+        std::thread::spawn(look);
+        Ok(())
+    }));
+    let b = s.PlaybackInfoChanged(&TypedEventHandler::new(|_, _| {
+        std::thread::spawn(look);
+        Ok(())
+    }));
+    if let (Ok(a), Ok(b)) = (a, b) {
+        *w = Some((s.clone(), a, b));
+    }
+}
+
+fn read(s: &GlobalSystemMediaTransportControlsSession) -> Result<Now> {
+    let props = s.TryGetMediaPropertiesAsync()?.get()?;
+    let info = s.GetPlaybackInfo()?;
+    let controls = info.Controls()?;
+    let title = props.Title()?.to_string();
+    let artist = props.Artist()?.to_string();
+    let app = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    // The art: read again only for another song (and tried again while there's none: apps
+    // often give it a moment after the title).
+    let song = format!("{app}|{title}|{artist}");
+    let known = ART.lock().ok().and_then(|a| a.as_ref().filter(|(k, _)| *k == song).map(|(_, art)| art.clone()));
+    let art = known.or_else(|| {
+        let art = props.Thumbnail().ok().and_then(|t| decode(&t).ok()).map(Arc::new)?;
+        if let Ok(mut a) = ART.lock() {
+            *a = Some((song.clone(), art.clone()));
+        }
+        Some(art)
+    });
+    Ok(Now {
+        title,
+        artist,
+        app,
+        playing: info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+        can_prev: controls.IsPreviousEnabled().unwrap_or(false),
+        can_next: controls.IsNextEnabled().unwrap_or(false),
+        can_toggle: controls.IsPlayPauseToggleEnabled().unwrap_or(false) || controls.IsPlayEnabled().unwrap_or(false) || controls.IsPauseEnabled().unwrap_or(false),
+        art,
+    })
+}
+
+/// The album art as small BGRA pixels (at most 160 px a side; it's drawn small).
+fn decode(thumb: &windows::Storage::Streams::IRandomAccessStreamReference) -> Result<(Vec<u8>, u32, u32)> {
+    let stream: IRandomAccessStream = thumb.OpenReadAsync()?.get()?.cast()?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
+    let (w, h) = (decoder.PixelWidth()?, decoder.PixelHeight()?);
+    if w == 0 || h == 0 {
+        return Err(Error::from(E_FAIL));
+    }
+    let k = (160.0 / w.max(h) as f32).min(1.0);
+    let (tw, th) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
+    let transform = BitmapTransform::new()?;
+    transform.SetScaledWidth(tw)?;
+    transform.SetScaledHeight(th)?;
+    transform.SetInterpolationMode(BitmapInterpolationMode::Fant)?;
+    let data = decoder
+        .GetPixelDataTransformedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied, &transform, ExifOrientationMode::RespectExifOrientation, ColorManagementMode::DoNotColorManage)?
+        .get()?;
+    let px = data.DetachPixelData()?.to_vec();
+    if px.len() < (tw * th * 4) as usize {
+        return Err(Error::from(E_FAIL));
+    }
+    Ok((px, tw, th))
+}
+
+#[derive(Clone, Copy)]
+pub enum Button {
+    Previous,
+    PlayPause,
+    Next,
+}
+
+/// Presses one of the playing app's buttons (off the dock's thread: it waits for the app).
+pub fn press(b: Button) {
+    std::thread::spawn(move || {
+        let Some(s) = MANAGER.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.GetCurrentSession().ok())) else { return };
+        let _ = match b {
+            Button::Previous => s.TrySkipPreviousAsync().and_then(|a| a.get()),
+            Button::PlayPause => s.TryTogglePlayPauseAsync().and_then(|a| a.get()),
+            Button::Next => s.TrySkipNextAsync().and_then(|a| a.get()),
+        };
+    });
+}
+
+/// Brings the playing app to the front (or, a Store app with no window open, opens it).
+pub fn open_player() {
+    let Some(now) = current() else { return };
+    if now.app.is_empty() || crate::apps::focus_app(&now.app) {
+        return;
+    }
+    if !now.app.to_ascii_lowercase().ends_with(".exe") {
+        crate::apps::launch(&format!("shell:AppsFolder\\{}", now.app), "");
+    }
+}

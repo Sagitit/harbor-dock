@@ -414,6 +414,22 @@ pub fn launch(path: &str, args: &str) {
     }
 }
 
+/// Brings to the front a window of the app `id`: a program's file name ("Spotify.exe") or a
+/// Store app's ID, as Windows' media controls name apps. False if it has none open.
+pub fn focus_app(id: &str) -> bool {
+    let id = id.to_lowercase();
+    let found = WindowScanner::default().scan().into_iter().find(|w| {
+        w.aumid.as_deref() == Some(id.as_str()) || std::path::Path::new(&w.exe).file_name().is_some_and(|f| f.to_string_lossy() == id)
+    });
+    match found {
+        Some(w) => {
+            activate(w.hwnd);
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn activate(hwnd: HWND) {
     unsafe {
         if IsIconic(hwnd).as_bool() {

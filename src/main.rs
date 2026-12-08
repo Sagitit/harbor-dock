@@ -22,6 +22,7 @@ mod update;
 mod preview;
 mod minanim;
 mod premin;
+mod media;
 mod menu;
 mod jumplist;
 mod tiles;
@@ -529,6 +530,11 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetTimer(hwnd, TIMER_REBUILD, 400, None);
             DefWindowProcW(hwnd, msg, wp, lp)
         },
+        media::WM_APP_MEDIA => {
+            // The song, or play/pause, changed (or the app playing it).
+            for_each_dock(|d| d.media_changed());
+            LRESULT(0)
+        }
         startup::WM_APP_STARTUP_CHANGED => {
             // Starting with Windows was changed (or couldn't be): show how it is now.
             settings::config_changed();
@@ -894,6 +900,7 @@ fn main() {
         )
         .unwrap_or_else(|e| fatal(&format!("Could not start Harbor Dock.\n\n{e}")));
         CONTROLLER_HWND.store(ctl.0 as isize, Ordering::Relaxed);
+        media::start(ctl);
 
         let engine = gfx::Engine::new().unwrap_or_else(|e| fatal(&format!("Graphics setup failed.\n\n{e}")));
         minanim::prepare(&engine);

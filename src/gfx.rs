@@ -903,6 +903,154 @@ impl Gfx {
 
 }
 
+/// What the now-playing island shows.
+pub struct MusicLook<'a> {
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub playing: bool,
+    /// The album art (None: a music note instead), or no picture at all (`show_art` off).
+    pub art: Option<&'a (Vec<u8>, u32, u32)>,
+    pub show_art: bool,
+    /// The buttons, and which of them work: previous, play/pause, next.
+    pub controls: bool,
+    pub enabled: [bool; 3],
+    /// Zone under the mouse / held down: 0 the song, 1-3 the buttons.
+    pub hover: Option<usize>,
+    pub pressed: Option<usize>,
+    /// Light glass: draw dark instead of white.
+    pub ink: bool,
+}
+
+impl Gfx {
+    /// The now-playing island: its width and each zone's [left, right] (0 the song, then the
+    /// previous, play/pause and next buttons).
+    pub fn music_layout(&self, look: &MusicLook, h: f32, s: f32) -> (f32, Vec<[f32; 2]>) {
+        let art = if look.show_art { (h - 18.0 * s).round().max(16.0 * s) } else { 0.0 };
+        let measure = |t: &str, size: f32| self.text_size(t, w!("Segoe UI Variable Text"), size * s).map_or(0.0, |m| m.0);
+        let text_w = measure(look.title, 12.5).max(measure(look.artist, 11.5)).ceil().clamp(48.0 * s, 170.0 * s);
+        let mut x = 8.0 * s;
+        let song_w = if art > 0.0 { art + 9.0 * s } else { 4.0 * s } + text_w + 8.0 * s;
+        let mut zones = vec![[x, x + song_w]];
+        x += song_w;
+        if look.controls {
+            for _ in 0..3 {
+                let bw = 30.0 * s;
+                zones.push([x, x + bw]);
+                x += bw;
+            }
+        }
+        (x + 6.0 * s, zones)
+    }
+
+    pub fn draw_music(&self, surface: &CompositionDrawingSurface, look: &MusicLook, h: f32, s: f32) -> Result<(f32, Vec<[f32; 2]>)> {
+        let (w, zones) = self.music_layout(look, h, s);
+        unsafe {
+            surface.Resize(SizeInt32 { Width: w.ceil() as i32, Height: h.ceil() as i32 })?;
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut off = POINT::default();
+            let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let result = (|| -> Result<()> {
+                let (ox, oy) = (off.x as f32, off.y as f32);
+                let v = if look.ink { 0.0 } else { 1.0 };
+                let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: v, g: v, b: v, a }, None);
+                // Hover highlight, like the clock's.
+                let pill_h = (h - 14.0 * s).min(44.0 * s);
+                let pill_top = (h - pill_h) / 2.0;
+                if let Some(z) = look.hover.and_then(|i| zones.get(i)).filter(|_| look.hover.is_some_and(|i| i == 0 || look.enabled[i - 1])) {
+                    let a = if look.pressed == look.hover { 0.045 } else { 0.08 };
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: ox + z[0] + 1.0 * s, top: oy + pill_top, right: ox + z[1] - 1.0 * s, bottom: oy + pill_top + pill_h },
+                            radiusX: 6.0 * s,
+                            radiusY: 6.0 * s,
+                        },
+                        &brush(a)?,
+                    );
+                }
+                let format = |family: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT, centre: bool| -> Result<IDWriteTextFormat> {
+                    let f = self.engine.dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+                    f.SetTextAlignment(if centre { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
+                    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    if !centre {
+                        // Too long: cut with "…".
+                        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                        let sign = self.engine.dwrite.CreateEllipsisTrimmingSign(&f)?;
+                        f.SetTrimming(&trim, &sign)?;
+                    }
+                    Ok(f)
+                };
+                let song = zones[0];
+                let mut tx = song[0] + 4.0 * s;
+                // The album art (or a note), with rounded corners.
+                if look.show_art {
+                    let a = (h - 18.0 * s).round().max(16.0 * s);
+                    let r = D2D_RECT_F { left: ox + song[0] + 4.0 * s, top: oy + ((h - a) / 2.0).round(), right: ox + song[0] + 4.0 * s + a, bottom: oy + ((h - a) / 2.0).round() + a };
+                    let round = D2D1_ROUNDED_RECT { rect: r, radiusX: 5.0 * s, radiusY: 5.0 * s };
+                    let drawn = look.art.is_some_and(|(px, iw, ih)| {
+                        let props = D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                            colorContext: ManuallyDrop::new(None),
+                        };
+                        let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) else { return false };
+                        // Filled, cropped to a square from the middle.
+                        let side = (*iw).min(*ih) as f32;
+                        let k = a / side;
+                        let (cx, cy) = ((*iw as f32 - side) / 2.0, (*ih as f32 - side) / 2.0);
+                        let Ok(b) = ctx.CreateBitmapBrush(&bmp, None, None) else { return false };
+                        b.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                        b.SetTransform(&(Matrix3x2::translation(-cx, -cy) * Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 } * Matrix3x2::translation(r.left, r.top)));
+                        ctx.FillRoundedRectangle(&round, &b);
+                        true
+                    });
+                    if !drawn {
+                        ctx.FillRoundedRectangle(&round, &brush(0.12)?);
+                        let note = format(w!("Segoe Fluent Icons"), (a * 0.45).round(), DWRITE_FONT_WEIGHT_NORMAL, true)?;
+                        let g: Vec<u16> = "\u{E8D6}".encode_utf16().collect();
+                        ctx.DrawText(&g, &note, &r, &brush(0.8)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                    tx = song[0] + 4.0 * s + a + 9.0 * s;
+                }
+                // The song and the artist, one above the other.
+                let right = ox + song[1] - 6.0 * s;
+                let mid = oy + h / 2.0;
+                let title_f = format(w!("Segoe UI Variable Text"), 12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+                let artist_f = format(w!("Segoe UI Variable Text"), 11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+                let both = !look.artist.is_empty();
+                let title_box = if both { D2D_RECT_F { left: ox + tx, top: mid - 17.0 * s, right, bottom: mid + 1.0 * s } } else { D2D_RECT_F { left: ox + tx, top: oy, right, bottom: oy + h } };
+                let t: Vec<u16> = look.title.encode_utf16().collect();
+                ctx.DrawText(&t, &title_f, &title_box, &brush(0.96)?, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                if both {
+                    let t: Vec<u16> = look.artist.encode_utf16().collect();
+                    let r = D2D_RECT_F { left: ox + tx, top: mid, right, bottom: mid + 17.0 * s };
+                    ctx.DrawText(&t, &artist_f, &r, &brush(0.62)?, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                }
+                // Previous, play/pause, next.
+                if look.controls {
+                    let icons = format(w!("Segoe Fluent Icons"), 14.0 * s, DWRITE_FONT_WEIGHT_NORMAL, true)?;
+                    let play = if look.playing { "\u{E769}" } else { "\u{E768}" };
+                    for (i, glyph) in ["\u{E892}", play, "\u{E893}"].iter().enumerate() {
+                        let Some(z) = zones.get(i + 1) else { continue };
+                        let g: Vec<u16> = glyph.encode_utf16().collect();
+                        let a = if look.enabled[i] { 0.96 } else { 0.3 };
+                        let r = D2D_RECT_F { left: ox + z[0], top: oy, right: ox + z[1], bottom: oy + h };
+                        ctx.DrawText(&g, &icons, &r, &brush(a)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                }
+                Ok(())
+            })();
+            drawing.end()?;
+            result?;
+        }
+        Ok((w, zones))
+    }
+}
+
 /// Width of one network/sound/battery glyph slot, and the system zone's padding, in DIPs.
 const SYS_SLOT: f32 = 22.0;
 const SYS_PAD: f32 = 10.0;

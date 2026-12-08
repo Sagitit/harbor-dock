@@ -500,6 +500,10 @@ impl Settings {
             "startup" => self.startup,
             "status_area" => c.status_area,
             "clock_seconds" => c.clock_seconds,
+            "now_playing" => c.now_playing,
+            "now_playing_art" => c.now_playing_art,
+            "now_playing_controls" => c.now_playing_controls,
+            "now_playing_paused" => c.now_playing_paused,
             "preview_title_bold" => c.preview_title_bold,
             "hide_taskbar" => c.hide_taskbar,
             "magic_lamp" => c.magic_lamp,
@@ -529,6 +533,10 @@ impl Settings {
             "window_previews" => c.window_previews = v,
             "status_area" => c.status_area = v,
             "clock_seconds" => c.clock_seconds = v,
+            "now_playing" => c.now_playing = v,
+            "now_playing_art" => c.now_playing_art = v,
+            "now_playing_controls" => c.now_playing_controls = v,
+            "now_playing_paused" => c.now_playing_paused = v,
             "preview_title_bold" => c.preview_title_bold = v,
             "hide_taskbar" => c.hide_taskbar = v,
             "magic_lamp" => c.magic_lamp = v,
@@ -799,6 +807,10 @@ impl Settings {
             2 => {
                 c.status_area = d.status_area;
                 c.clock_seconds = d.clock_seconds;
+                c.now_playing = d.now_playing;
+                c.now_playing_art = d.now_playing_art;
+                c.now_playing_controls = d.now_playing_controls;
+                c.now_playing_paused = d.now_playing_paused;
                 c.tip_delay_ms = d.tip_delay_ms;
                 c.hide_taskbar = d.hide_taskbar;
             }
@@ -1002,6 +1014,15 @@ impl Settings {
                         row("clock_seconds", "\u{E916}", "Show seconds", "The clock shows seconds too", Toggle),
                         row("tip_delay_ms", "\u{E823}", "Label delay", "How long to rest the mouse on the clock or a tray icon before its label shows", Slider { min: 0.0, max: 2000.0, step: 50.0, unit: " ms", decimals: 0 }),
                         row("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "It comes back when you quit Harbor Dock", Toggle),
+                    ],
+                },
+                Section {
+                    header: Some("Now playing"),
+                    rows: vec![
+                        row("now_playing", "\u{E8D6}", "Show what's playing", "The song from any music app (Spotify, a browser, Apple Music…) on the left of the dock, with play, pause, next and previous", Toggle),
+                        row("now_playing_art", "\u{EB9F}", "Album art", "Show the cover next to the song", Toggle),
+                        row("now_playing_controls", "\u{E768}", "Play buttons", "Previous, play/pause and next", Toggle),
+                        row("now_playing_paused", "\u{E769}", "Keep it when paused", "Off: it goes away when the music stops", Toggle),
                     ],
                 },
                 Section {
