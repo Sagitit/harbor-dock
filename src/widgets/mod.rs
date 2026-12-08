@@ -5,6 +5,7 @@ pub mod music;
 pub mod paint;
 pub mod resources;
 pub mod slot;
+pub mod weather;
 
 use crate::config::Config;
 use crate::gfx::Gfx;
@@ -79,6 +80,7 @@ pub fn make(id: WidgetId) -> Option<Box<dyn Widget>> {
     match id {
         WidgetId::Music => Some(Box::new(music::MusicWidget::default())),
         WidgetId::Resources => Some(Box::new(resources::ResourcesWidget::default())),
+        WidgetId::Weather => Some(Box::new(weather::WeatherWidget::default())),
         _ => None,
     }
 }

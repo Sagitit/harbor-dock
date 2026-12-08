@@ -17,6 +17,8 @@ pub enum Face {
     Bold,
     Text,
     Icon,
+    /// Colour pictures (the weather).
+    Emoji,
 }
 
 fn format(dwrite: &IDWriteFactory, face: Face, size: f32) -> Result<IDWriteTextFormat> {
@@ -24,6 +26,7 @@ fn format(dwrite: &IDWriteFactory, face: Face, size: f32) -> Result<IDWriteTextF
         Face::Bold => (w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD),
         Face::Text => (w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_NORMAL),
         Face::Icon => (w!("Segoe Fluent Icons"), DWRITE_FONT_WEIGHT_NORMAL),
+        Face::Emoji => (w!("Segoe UI Emoji"), DWRITE_FONT_WEIGHT_NORMAL),
     };
     unsafe {
         let f = dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
@@ -77,7 +80,7 @@ impl Paint<'_> {
             layout.GetMetrics(&mut m)?;
             let clip = D2D_RECT_F { left: self.ox + x, top: self.oy, right: self.ox + right, bottom: self.oy + self.h };
             self.d.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-            self.d.DrawTextLayout(D2D_POINT_2F { x: self.ox + x, y: self.oy + mid - size }, &layout, &self.brush(colour, a)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.d.DrawTextLayout(D2D_POINT_2F { x: self.ox + x, y: self.oy + mid - size }, &layout, &self.brush(colour, a)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             self.d.PopAxisAlignedClip();
             Ok(m.widthIncludingTrailingWhitespace)
         }

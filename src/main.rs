@@ -23,6 +23,7 @@ mod preview;
 mod minanim;
 mod premin;
 mod media;
+mod net;
 mod menu;
 mod jumplist;
 mod tiles;
