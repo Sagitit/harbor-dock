@@ -103,8 +103,13 @@ enum Kind {
     Slider { min: f32, max: f32, step: f32, unit: &'static str, decimals: usize },
     Choice(Vec<(String, String)>),
     Button(&'static str),
+    /// A one-line text box (what it shows while empty).
+    Text(&'static str),
     Note,
 }
+
+/// A widget width slider at its left end: "Auto" (fits what it shows).
+const WIDTH_AUTO: f32 = 90.0;
 
 #[derive(Clone)]
 struct Row {
@@ -324,6 +329,8 @@ struct Settings {
     /// The settings file as it was before this drag's quick saves (it becomes the backup).
     committed: Option<String>,
     tracking: bool,
+    /// The text box being typed in: its setting and what's in it so far.
+    editing: Option<(&'static str, crate::textedit::TextEdit)>,
 }
 
 thread_local! {
@@ -497,6 +504,7 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             unsynced: false,
             committed: None,
             tracking: false,
+            editing: None,
         })
     }
 }
@@ -529,6 +537,17 @@ impl Settings {
             "now_playing_bar" => c.now_playing_bar,
             "steady_blur" => c.steady_blur,
             "now_playing_paused" => c.now_playing_paused,
+            "now_playing_app_icon" => c.now_playing_app_icon,
+            "weather" => c.weather,
+            "weather_fahrenheit" => c.weather_fahrenheit,
+            "resources" => c.resources,
+            "resources_cpu" => c.resources_cpu,
+            "resources_memory" => c.resources_memory,
+            "resources_gpu" => c.resources_gpu,
+            "resources_network" => c.resources_network,
+            "stocks" => c.stocks,
+            "notices" => c.notices,
+            "notices_text" => c.notices_text,
             "preview_title_bold" => c.preview_title_bold,
             "hide_taskbar" => c.hide_taskbar,
             "magic_lamp" => c.magic_lamp,
@@ -564,6 +583,17 @@ impl Settings {
             "now_playing_bar" => c.now_playing_bar = v,
             "steady_blur" => c.steady_blur = v,
             "now_playing_paused" => c.now_playing_paused = v,
+            "now_playing_app_icon" => c.now_playing_app_icon = v,
+            "weather" => c.weather = v,
+            "weather_fahrenheit" => c.weather_fahrenheit = v,
+            "resources" => c.resources = v,
+            "resources_cpu" => c.resources_cpu = v,
+            "resources_memory" => c.resources_memory = v,
+            "resources_gpu" => c.resources_gpu = v,
+            "resources_network" => c.resources_network = v,
+            "stocks" => c.stocks = v,
+            "notices" => c.notices = v,
+            "notices_text" => c.notices_text = v,
             "preview_title_bold" => c.preview_title_bold = v,
             "hide_taskbar" => c.hide_taskbar = v,
             "magic_lamp" => c.magic_lamp = v,
@@ -613,6 +643,7 @@ impl Settings {
             "preview_speed" => c.preview_speed,
             "padding" => c.padding,
             "background_opacity" => (crate::config::parse_color(&c.background_color, (0, 0, 0, 0x66)).3 as f32 * 100.0 / 255.0).round(),
+            k if k.starts_with("width:") => c.widget_widths.get(&k[6..]).copied().unwrap_or(WIDTH_AUTO).max(WIDTH_AUTO),
             _ => 0.0,
         }
     }
@@ -620,6 +651,14 @@ impl Settings {
     fn set_num(&mut self, key: &str, v: f32) {
         let c = &mut self.cfg;
         match key {
+            // A widget's width (dock pixels at 100%); at the left end, back to fitting what it shows.
+            k if k.starts_with("width:") => {
+                if v <= WIDTH_AUTO {
+                    c.widget_widths.remove(&k[6..]);
+                } else {
+                    c.widget_widths.insert(k[6..].to_string(), v);
+                }
+            }
             "icon_size" => c.icon_size = v,
             "preview_title_size" => c.preview_title_size = v,
             "liquid_blur" => c.liquid_blur = v,
@@ -649,6 +688,24 @@ impl Settings {
             }
             _ => {}
         }
+    }
+
+    fn get_text(&self, key: &str) -> String {
+        match key {
+            "weather_city" => self.cfg.weather_city.clone(),
+            "stocks_symbols" => self.cfg.stocks_symbols.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn set_text(&mut self, key: &str, v: &str) {
+        let v = v.trim().to_string();
+        match key {
+            "weather_city" => self.cfg.weather_city = v,
+            "stocks_symbols" => self.cfg.stocks_symbols = v,
+            _ => return,
+        }
+        self.save(false);
     }
 
     fn get_choice(&self, key: &str) -> String {
@@ -866,6 +923,22 @@ impl Settings {
                 c.now_playing_controls = d.now_playing_controls;
                 c.now_playing_bar = d.now_playing_bar;
                 c.now_playing_paused = d.now_playing_paused;
+                c.now_playing_app_icon = d.now_playing_app_icon;
+                c.weather = d.weather;
+                c.weather_city = d.weather_city.clone();
+                c.weather_fahrenheit = d.weather_fahrenheit;
+                c.resources = d.resources;
+                c.resources_cpu = d.resources_cpu;
+                c.resources_memory = d.resources_memory;
+                c.resources_gpu = d.resources_gpu;
+                c.resources_network = d.resources_network;
+                c.stocks = d.stocks;
+                c.stocks_symbols = d.stocks_symbols.clone();
+                c.notices = d.notices;
+                c.notices_text = d.notices_text;
+                c.widget_widths = d.widget_widths.clone();
+                c.widget_order = d.widget_order.clone();
+                self.editing = None;
             }
             _ => return,
         }
@@ -1134,27 +1207,76 @@ impl Settings {
                 ]
             }
             6 => {
-                let on = self.cfg.now_playing;
+                let c = &self.cfg;
+                let width = |key: &'static str| row(key, "\u{E9A6}", "Width", "Or drag its outer edge on the dock. All the way left: Auto (fits what it shows)", Slider { min: WIDTH_AUTO, max: 520.0, step: 10.0, unit: " px", decimals: 0 });
+                let sub = |on: bool, r: Row| Row { enabled: on, ..r };
                 vec![
                     Section {
                         header: Some("Now playing"),
                         rows: vec![
-                            row("now_playing", "\u{E8D6}", "Show what's playing", "The song from any music app (Spotify, a browser, Apple Music…) on the left of the dock", Toggle),
-                            Row { enabled: on, ..row("now_playing_art", "\u{EB9F}", "Album art", "The cover next to the song", Toggle) },
-                            Row { enabled: on, ..row("now_playing_controls", "\u{E768}", "Play buttons", "Previous, play/pause and next", Toggle) },
-                            Row { enabled: on, ..row("now_playing_bar", "\u{E9D2}", "Progress bar", "A thin bar showing how far through the song it is", Toggle) },
-                            Row { enabled: on, ..row("now_playing_paused", "\u{E769}", "Keep it when paused", "Off: it goes away when the music stops", Toggle) },
+                            row("now_playing", "\u{E8D6}", "Show what's playing", "The song from any music app (Spotify, a browser, Apple Music…) on the dock", Toggle),
+                            sub(c.now_playing, row("now_playing_art", "\u{EB9F}", "Album art", "The cover next to the song", Toggle)),
+                            sub(c.now_playing, row("now_playing_app_icon", "\u{ECAA}", "App logo", "A small logo of the app that's playing, on the cover", Toggle)),
+                            sub(c.now_playing, row("now_playing_controls", "\u{E768}", "Play buttons", "Previous, play/pause and next", Toggle)),
+                            sub(c.now_playing, row("now_playing_bar", "\u{E9D2}", "Progress bar", "A thin bar showing how far through the song it is", Toggle)),
+                            sub(c.now_playing, row("now_playing_paused", "\u{E769}", "Keep it when paused", "Off: it goes away when the music stops", Toggle)),
+                            sub(c.now_playing, width("width:music")),
+                        ],
+                    },
+                    Section {
+                        header: Some("Weather"),
+                        rows: vec![
+                            row("weather", "\u{E9CA}", "Show the weather", "The temperature and sky where you are", Toggle),
+                            sub(c.weather, row("weather_city", "\u{E707}", "City", "Where to show the weather for", Text("Type a city, like London"))),
+                            sub(c.weather, row("weather_fahrenheit", "\u{E9CA}", "Fahrenheit", "Off: Celsius", Toggle)),
+                            sub(c.weather, width("width:weather")),
+                        ],
+                    },
+                    Section {
+                        header: Some("Resources"),
+                        rows: vec![
+                            row("resources", "\u{E9D9}", "Show resources", "How busy your PC is", Toggle),
+                            sub(c.resources, row("resources_cpu", "\u{E950}", "Processor", "CPU use", Toggle)),
+                            sub(c.resources, row("resources_memory", "\u{E964}", "Memory", "How much memory is in use", Toggle)),
+                            sub(c.resources, row("resources_gpu", "\u{E7F4}", "Graphics", "GPU use", Toggle)),
+                            sub(c.resources, row("resources_network", "\u{E839}", "Network", "Download and upload speed", Toggle)),
+                            sub(c.resources, width("width:resources")),
+                        ],
+                    },
+                    Section {
+                        header: Some("Stocks"),
+                        rows: vec![
+                            row("stocks", "\u{E9D2}", "Show stocks", "Prices and how much they moved today", Toggle),
+                            sub(c.stocks, row("stocks_symbols", "\u{E8EC}", "Symbols", "Separated by commas", Text("AAPL, MSFT"))),
+                            sub(c.stocks, width("width:stocks")),
+                        ],
+                    },
+                    Section {
+                        header: Some("Notifications"),
+                        rows: vec![
+                            row("notices", "\u{EA8F}", "Show notifications", "How many you have, and from which apps", Toggle),
+                            sub(c.notices, row("notices_text", "\u{E8BD}", "Show the newest one", "Its text on the dock (off: only the app and the count)", Toggle)),
+                            sub(c.notices, width("width:notifications")),
                         ],
                     },
                     Section {
                         header: Some("Tips"),
-                        rows: vec![row(
-                            "widgets_tips",
-                            "\u{E946}",
-                            "Using Now playing",
-                            "Click the song to go to the app that's playing it. It works with any app that shows in Windows' own media controls.",
-                            Note,
-                        )],
+                        rows: vec![
+                            row(
+                                "widgets_tips",
+                                "\u{E946}",
+                                "Moving and sizing widgets",
+                                "Drag a widget on the dock to move it to either side of the apps. Drag its outer edge to make it wider or narrower. Right-click it for its options.",
+                                Note,
+                            ),
+                            row(
+                                "widgets_tips2",
+                                "\u{E946}",
+                                "Using Now playing",
+                                "Click the song to go to the app that's playing it. It works with any app that shows in Windows' own media controls.",
+                                Note,
+                            ),
+                        ],
                     },
                 ]
             }
@@ -1264,6 +1386,7 @@ impl Settings {
                     Kind::Slider { .. } => 300.0,
                     Kind::Choice(_) => 240.0,
                     Kind::Button(_) => 140.0,
+                    Kind::Text(_) => 240.0,
                     Kind::Note => 0.0,
                 } * s;
                 let text_w = card_w - 58.0 * s - 16.0 * s - ctl_w - if ctl_w > 0.0 { 24.0 * s } else { 0.0 };
@@ -1277,6 +1400,7 @@ impl Settings {
                     Kind::Toggle => rect(xr - 110.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
                     Kind::Slider { .. } => rect(xr - 200.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
                     Kind::Choice(_) => rect(xr - 240.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
+                    Kind::Text(_) => rect(xr - 240.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
                     Kind::Button(_) => rect(xr - 120.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
                     Kind::Note => rect(0.0, 0.0, 0.0, 0.0),
                 };
@@ -1367,8 +1491,130 @@ impl Settings {
         self.glows.iter().find(|g| g.0 == hit).map_or(if self.hover == Some(hit) { 1.0 } else { 0.0 }, |g| g.1)
     }
 
+    /// How wide `t` is on one line.
+    fn text_width(&self, t: &str, f: &IDWriteTextFormat) -> f32 {
+        unsafe {
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide(t), f, 10_000.0, 100.0) else { return 0.0 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = layout.GetMetrics(&mut m);
+            m.widthIncludingTrailingWhitespace
+        }
+    }
+
+    /// Text box `i`: where its text starts (window pixels, as drawn now) and how far it's
+    /// scrolled left (so the caret stays in view).
+    fn text_view(&self, i: usize) -> (f32, f32) {
+        let s = self.s;
+        let p = &self.placed[i];
+        let (entrance_y, _) = self.entrance(i + 1);
+        let ctl = shifted(&p.ctl, -self.scroll + entrance_y);
+        let (left, room) = (ctl.left + 10.0 * s, ctl.right - ctl.left - 22.0 * s);
+        let shift = match (&self.editing, self.fonts.as_ref()) {
+            (Some((key, t)), Some(f)) if *key == p.row.key => (self.text_width(&t.before(t.caret()), &f.body) - room).max(0.0),
+            _ => 0.0,
+        };
+        (left, shift)
+    }
+
+    /// Typing finished (Enter, a click elsewhere, the window losing focus): keep what's typed.
+    fn commit_text(&mut self) {
+        if let Some((key, t)) = self.editing.take() {
+            self.set_text(key, &t.text());
+            self.draw();
+        }
+    }
+
+    /// A click in text box `i` at `x`: start typing there, the caret where it was clicked.
+    fn click_text(&mut self, i: usize, x: f32) {
+        let key = self.placed[i].row.key;
+        if self.editing.as_ref().map(|e| e.0) != Some(key) {
+            self.commit_text();
+            self.editing = Some((key, crate::textedit::TextEdit::new(&self.get_text(key))));
+            unsafe {
+                let _ = SetFocus(self.hwnd);
+            }
+        }
+        let (left, shift) = self.text_view(i);
+        let Some(f) = self.fonts.as_ref() else { return };
+        let Some((_, t)) = self.editing.as_ref() else { return };
+        let n = t.text().chars().count();
+        let at = (0..=n).min_by(|&a, &b| {
+            let da = (left - shift + self.text_width(&t.before(a), &f.body) - x).abs();
+            let db = (left - shift + self.text_width(&t.before(b), &f.body) - x).abs();
+            da.total_cmp(&db)
+        });
+        let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        if let (Some(at), Some((_, t))) = (at, self.editing.as_mut()) {
+            t.place(at, extend);
+        }
+    }
+
+    /// A typed character (WM_CHAR) while a text box has the caret. False if none has it.
+    fn on_char(&mut self, c: u32) -> bool {
+        let hwnd = self.hwnd;
+        let Some((_, t)) = self.editing.as_mut() else { return false };
+        match c {
+            0x08 => t.backspace(),
+            0x0D => {
+                self.commit_text();
+                return true;
+            }
+            0x1B => {
+                // Esc: leave it as it was.
+                self.editing = None;
+            }
+            0x01 => t.select_all(),
+            0x03 => {
+                let s = t.selected();
+                if !s.is_empty() {
+                    crate::textedit::set_clipboard(hwnd, &s);
+                }
+            }
+            0x18 => {
+                let s = t.cut();
+                if !s.is_empty() {
+                    crate::textedit::set_clipboard(hwnd, &s);
+                }
+            }
+            0x16 => {
+                if let Some(s) = crate::textedit::clipboard_text() {
+                    t.insert(&s);
+                }
+            }
+            c if c >= 0x20 => {
+                if let Some(ch) = char::from_u32(c) {
+                    t.insert(&ch.to_string());
+                }
+            }
+            _ => return true,
+        }
+        self.draw();
+        true
+    }
+
+    /// A key (WM_KEYDOWN) while a text box has the caret: arrows, Home, End, Delete.
+    fn on_key(&mut self, vk: u16) -> bool {
+        let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let Some((_, t)) = self.editing.as_mut() else { return false };
+        match VIRTUAL_KEY(vk) {
+            VK_LEFT => t.left(extend),
+            VK_RIGHT => t.right(extend),
+            VK_HOME => t.home(extend),
+            VK_END => t.end(extend),
+            VK_DELETE => t.delete(),
+            _ => return false,
+        }
+        self.draw();
+        true
+    }
+
     fn on_down(&mut self, x: f32, y: f32) {
         self.pressed = self.hit(x, y);
+        match self.pressed {
+            Some(Hit::Row(i)) if matches!(self.placed[i].row.kind, Kind::Text(_)) => self.click_text(i, x),
+            _ => self.commit_text(),
+        }
         if let Some(Hit::Row(i)) = self.pressed {
             if matches!(self.placed[i].row.kind, Kind::Slider { .. }) {
                 self.dragging = Some(i);
@@ -1679,7 +1925,7 @@ impl Settings {
                         }
                         Kind::Slider { min, max, unit, decimals, .. } => {
                             let v = self.get_num(p.row.key);
-                            let label = format!("{v:.prec$}{unit}", prec = *decimals);
+                            let label = if p.row.key.starts_with("width:") && v <= WIDTH_AUTO { "Auto".to_string() } else { format!("{v:.prec$}{unit}", prec = *decimals) };
                             text(&label, &f.body, rect(ctl.left - 100.0 * s, ctl.top, ctl.left - 12.0 * s, ctl.bottom), pal.text2, a, trail, true)?;
                             let (x0, x1) = (ctl.left + 10.0 * s, ctl.right - 10.0 * s);
                             let frac = ((v - min) / (max - min)).clamp(0.0, 1.0);
@@ -1716,6 +1962,41 @@ impl Settings {
                             // The chevron dips while pressed, as if the list is about to drop.
                             let dip = if pressed { 2.0 * s } else { 0.0 };
                             text("\u{E70D}", &f.chevron, rect(ctl.right - 36.0 * s, ctl.top + dip, ctl.right - 8.0 * s, ctl.bottom + dip), pal.text2, a, centre, true)?;
+                        }
+                        Kind::Text(placeholder) => {
+                            let editing = self.editing.as_ref().filter(|e| e.0 == p.row.key).map(|e| &e.1);
+                            fill_rr(ctl, 4.0 * s, pal.ctl, a)?;
+                            if editing.is_none() {
+                                fill_rr(ctl, 4.0 * s, pal.subtle, g * 0.6 * a)?;
+                            }
+                            stroke_rr(ctl, 4.0 * s, pal.ctl_stroke, a)?;
+                            // Typing in it: an accent line along the bottom, like Windows' own boxes.
+                            if editing.is_some() {
+                                fill_rr(rect(ctl.left + 1.0 * s, ctl.bottom - 2.0 * s, ctl.right - 1.0 * s, ctl.bottom), 1.0 * s, pal.accent, a)?;
+                            }
+                            let (_, shift) = self.text_view(i);
+                            let inner = rect(ctl.left + 8.0 * s, ctl.top + 2.0 * s, ctl.right - 8.0 * s, ctl.bottom - 2.0 * s);
+                            ctx.PushAxisAlignedClip(&inner, D2D1_ANTIALIAS_MODE_ALIASED);
+                            let fmt = &f.body;
+                            let x0 = ctl.left + 10.0 * s - shift;
+                            let value = editing.map_or_else(|| self.get_text(p.row.key), |t| t.text());
+                            if let Some(t) = editing {
+                                let (sa, sb) = t.selection();
+                                if sa != sb {
+                                    let (xa, xb) = (x0 + self.text_width(&t.before(sa), fmt), x0 + self.text_width(&t.before(sb), fmt));
+                                    fill_rr(rect(xa, cy - 10.0 * s, xb, cy + 10.0 * s), 2.0 * s, pal.accent, 0.45 * a)?;
+                                }
+                            }
+                            let (shown, colour) = if value.is_empty() && editing.is_none() { (placeholder.to_string(), pal.text2) } else { (value, pal.text) };
+                            fmt.SetTextAlignment(lead)?;
+                            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                            ctx.DrawText(&wide(&shown), fmt, &rect(x0, ctl.top, x0 + 10_000.0, ctl.bottom), &brush(colour, a)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                            if let Some(t) = editing {
+                                let cx = (x0 + self.text_width(&t.before(t.caret()), fmt)).round();
+                                fill_rr(rect(cx, cy - 9.0 * s, cx + (1.5 * s).max(1.0), cy + 9.0 * s), 0.0, pal.text, a)?;
+                            }
+                            ctx.PopAxisAlignedClip();
                         }
                         Kind::Button(label) => {
                             if pressed {
@@ -1816,6 +2097,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            WM_CHAR => {
+                if with(|s| s.on_char(wp.0 as u32)) == Some(true) {
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_KEYDOWN => {
+                if with(|s| s.on_key(wp.0 as u16)) == Some(true) {
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            // Another window took the keyboard: keep what was typed.
+            WM_KILLFOCUS => {
+                with(|s| s.commit_text());
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
                 with(|s| s.on_wheel(delta));
@@ -1868,6 +2166,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_DESTROY => {
+                with(|s| s.commit_text());
                 crate::refresh_soon();
                 let old = WIN.with(|w| w.try_borrow_mut().ok().and_then(|mut w| w.take()));
                 drop(old);

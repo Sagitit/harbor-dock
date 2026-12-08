@@ -48,6 +48,7 @@ mod traymenu;
 mod snapshot;
 mod startup;
 mod taskbar;
+mod textedit;
 
 use dock::*;
 use std::cell::RefCell;
