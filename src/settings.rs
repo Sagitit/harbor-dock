@@ -363,6 +363,7 @@ pub fn open(engine: &Rc<Engine>) {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
+    crate::refresh_soon();
 }
 
 /// The config file changed (from here, the dock's menu, or an editor): show the new values.
@@ -1771,6 +1772,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     s.resize();
                     s.draw();
                 });
+                // Minimized or back: the dock shows it.
+                crate::refresh_soon();
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -1846,6 +1849,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_DESTROY => {
+                crate::refresh_soon();
                 let old = WIN.with(|w| w.try_borrow_mut().ok().and_then(|mut w| w.take()));
                 drop(old);
                 LRESULT(0)

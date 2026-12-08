@@ -776,7 +776,7 @@ unsafe fn on_icon_message(b: &[u8]) -> (bool, bool) {
                 }
                 if flags & NIF_ICON != 0 {
                     if let Some(h) = field(20) {
-                        t.image = unsafe { icon_pixels(HICON(handle(h) as *mut _)) }.map(Rc::new);
+                        t.image = unsafe { icon_pixels(HICON(handle(h) as *mut _), &t.exe) }.map(Rc::new);
                     }
                 }
                 if flags & NIF_TIP != 0 {
@@ -844,12 +844,16 @@ unsafe fn icon_rect_answer(b: &[u8]) -> Option<LRESULT> {
 
 /// The icon's picture as premultiplied BGRA. An icon smaller than the dock shows it is reloaded
 /// from the app's own file at the right size when it can be (so it stays sharp).
-unsafe fn icon_pixels(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {
+unsafe fn icon_pixels(icon: HICON, exe: &str) -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
         let got = icon_raw(icon)?;
         let want = (18.0 * windows::Win32::UI::HiDpi::GetDpiForSystem().max(96) as f32 / 96.0).round() as i32;
         if (got.1 as f32) >= want as f32 * 0.8 {
             return Some(got);
+        }
+        // The same picture in the app's own file, at full size (most apps' icons are there).
+        if let Some(sharp) = from_exe(exe, &got, want) {
+            return Some(sharp);
         }
         let Ok(big) = CopyImage(HANDLE(icon.0), IMAGE_ICON, want, want, LR_COPYFROMRESOURCE) else { return Some(got) };
         let big = HICON(big.0);
@@ -857,6 +861,83 @@ unsafe fn icon_pixels(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {
         let _ = DestroyIcon(big);
         better.or(Some(got))
     }
+}
+
+thread_local! {
+    /// Sharp copies found in apps' files: (file, small picture's fingerprint) → the copy.
+    static SHARP: RefCell<HashMap<(String, u64), Option<(Vec<u8>, u32, u32)>>> = RefCell::new(HashMap::new());
+}
+
+/// Looks for `small` among the icons in the app's file `exe`; if one matches, returns that
+/// icon at `want` pixels. A status icon the app drew itself (a badge, a level) won't match, so
+/// it's left as the app sent it.
+unsafe fn from_exe(exe: &str, small: &(Vec<u8>, u32, u32), want: i32) -> Option<(Vec<u8>, u32, u32)> {
+    if exe.is_empty() || small.1 != small.2 {
+        return None;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    small.0.hash(&mut h);
+    let key = (exe.to_ascii_lowercase(), h.finish());
+    if let Some(found) = SHARP.with(|s| s.borrow().get(&key).cloned()) {
+        return found;
+    }
+    let found = unsafe { search_exe(exe, small, want) };
+    SHARP.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() > 256 {
+            s.clear();
+        }
+        s.insert(key, found.clone());
+    });
+    found
+}
+
+unsafe fn search_exe(exe: &str, small: &(Vec<u8>, u32, u32), want: i32) -> Option<(Vec<u8>, u32, u32)> {
+    unsafe {
+        let mut path_buf = [0u16; 260];
+        for (d, s) in path_buf.iter_mut().zip(exe.encode_utf16()) {
+            *d = s;
+        }
+        let total = PrivateExtractIconsW(&path_buf, 0, 0, 0, None, None, 0) as usize;
+        let n = total.min(24);
+        if n == 0 {
+            return None;
+        }
+        let side = small.1 as i32;
+        let mut icons = vec![HICON::default(); n];
+        let got = PrivateExtractIconsW(&path_buf, 0, side, side, Some(&mut icons), None, 0) as usize;
+        let mut index = None;
+        for (i, ic) in icons.iter().take(got.min(n)).enumerate() {
+            if index.is_none() && !ic.is_invalid() {
+                if let Some(cand) = icon_raw(*ic) {
+                    if cand.1 == small.1 && cand.2 == small.2 && close(&cand.0, &small.0) {
+                        index = Some(i);
+                    }
+                }
+            }
+            if !ic.is_invalid() {
+                let _ = DestroyIcon(*ic);
+            }
+        }
+        let i = index?;
+        let mut one = [HICON::default()];
+        if PrivateExtractIconsW(&path_buf, i as i32, want, want, Some(&mut one), None, 0) == 0 || one[0].is_invalid() {
+            return None;
+        }
+        let big = icon_raw(one[0]);
+        let _ = DestroyIcon(one[0]);
+        big.filter(|b| b.1 as i32 == want)
+    }
+}
+
+/// Two pictures look the same (small differences from how they were drawn are allowed).
+fn close(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let diff: u64 = a.iter().zip(b).map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64).sum();
+    diff / (a.len() as u64) < 6
 }
 
 unsafe fn icon_raw(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {

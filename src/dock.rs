@@ -1527,6 +1527,9 @@ impl Dock {
     // ---------------------------------------------------------------- mouse
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if self.music_seek_move(x) {
+            return;
+        }
         if self.tray_drag_move(x, y) {
             return;
         }
@@ -2612,6 +2615,8 @@ pub struct MusicArea {
     /// Resting left edge and the glass's width, as last given to the compositor.
     ql: f32,
     qw: f32,
+    /// Where in the song the bar is being dragged to (0 to 1), while it is.
+    seeking: Option<f32>,
     /// The bar showing how far through the song it is: its box (clipped round) and the fill
     /// inside, stretched by the compositor as the song plays.
     bar_box: ContainerVisual,
@@ -2710,6 +2715,7 @@ impl Dock {
             fill,
             bar: None,
             fill_ink: false,
+            seeking: None,
         });
         Ok(())
     }
@@ -2785,7 +2791,7 @@ impl Dock {
     /// along to the end by itself (nothing to do here every second).
     fn music_progress(&self) {
         let c = &self.gfx.compositor;
-        let Some(mu) = self.music.as_ref() else { return };
+        let Some(mu) = self.music.as_ref().filter(|mu| mu.seeking.is_none()) else { return };
         let Some((at, left)) = mu.now.progress().filter(|_| mu.bar.is_some()) else { return };
         let name = HSTRING::from("Scale.X");
         let _ = mu.fill.StopAnimation(&name);
@@ -2799,6 +2805,50 @@ impl Dock {
                 mu.fill.StartAnimation(&name, &a)
             })();
         }
+    }
+
+    /// Where along the bar (0 to 1) the point is, if it's on the bar (with some room around
+    /// it: the bar is thin) and the song's length is known.
+    fn music_bar_at(&self, x: f32, y: f32) -> Option<f32> {
+        let mu = self.music.as_ref()?;
+        let b = mu.bar?;
+        if mu.now.length < 1.0 || !mu.now.can_seek {
+            return None;
+        }
+        let m = self.metrics();
+        let top = m.win_h - m.plate_h;
+        let room = 6.0 * m.s;
+        let u = x - self.layout.music_left;
+        if u < b[0] - room || u > b[2] + room || y < top + b[1] - room || y > top + b[3] + room {
+            return None;
+        }
+        self.music_seek_fraction(x)
+    }
+
+    /// How far along the bar x is (0 to 1), wherever the mouse is up or down.
+    fn music_seek_fraction(&self, x: f32) -> Option<f32> {
+        let b = self.music.as_ref()?.bar?;
+        Some(((x - self.layout.music_left - b[0]) / (b[2] - b[0]).max(1.0)).clamp(0.0, 1.0))
+    }
+
+    /// The mouse moved while dragging along the bar. True while it's being dragged.
+    fn music_seek_move(&mut self, x: f32) -> bool {
+        if self.music.as_ref().is_none_or(|mu| mu.seeking.is_none()) {
+            return false;
+        }
+        let Some(at) = self.music_seek_fraction(x) else { return true };
+        if let Some(mu) = self.music.as_mut() {
+            mu.seeking = Some(at);
+        }
+        self.music_show_seek(at);
+        true
+    }
+
+    /// Holds the bar's fill at `at` (0 to 1) while it's being dragged.
+    fn music_show_seek(&self, at: f32) {
+        let Some(mu) = self.music.as_ref() else { return };
+        let _ = mu.fill.StopAnimation(&HSTRING::from("Scale.X"));
+        let _ = mu.fill.SetScale(v3(at, 1.0, 1.0));
     }
 
     /// An island came, went or changed width: lay the dock out again around it.
@@ -2838,6 +2888,16 @@ impl Dock {
 
     /// Left button pressed on the island: show it pressed. False if not on it.
     fn music_press(&mut self, x: f32, y: f32) -> bool {
+        if let Some(at) = self.music_bar_at(x, y) {
+            if let Some(mu) = self.music.as_mut() {
+                mu.seeking = Some(at);
+            }
+            self.music_show_seek(at);
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            return true;
+        }
         let Some(zone) = self.music_zone(x, y) else { return false };
         if let Some(mu) = self.music.as_mut() {
             mu.pressed = Some(zone);
@@ -2848,6 +2908,20 @@ impl Dock {
 
     /// Left button released: a click if it's still on the zone it was pressed on.
     fn music_release(&mut self, x: f32, y: f32) -> bool {
+        if let Some(at) = self.music.as_mut().and_then(|mu| mu.seeking.take()) {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let at = self.music_seek_fraction(x).unwrap_or(at);
+            if let Some(mu) = self.music.as_mut() {
+                // Jump there now; the app confirms (or corrects) it a moment later.
+                mu.now.position = at as f64 * mu.now.length;
+                mu.now.at = Some(std::time::Instant::now());
+                crate::media::seek(mu.now.position);
+            }
+            self.music_progress();
+            return true;
+        }
         let Some(pressed) = self.music.as_mut().and_then(|mu| mu.pressed.take()) else { return false };
         self.redraw_music();
         if self.music_zone(x, y) != Some(pressed) {

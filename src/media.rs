@@ -30,6 +30,8 @@ pub struct Now {
     pub playing: bool,
     pub can_prev: bool,
     pub can_next: bool,
+    /// The app says it can jump to another point in the song (the bar can be dragged).
+    pub can_seek: bool,
     pub can_toggle: bool,
     pub art: Option<Art>,
     /// Where the song was (seconds) at `at`, and how long it is (0: the app doesn't say).
@@ -252,6 +254,7 @@ fn read(s: &GlobalSystemMediaTransportControlsSession) -> Result<Now> {
         playing,
         can_prev: controls.IsPreviousEnabled().unwrap_or(false),
         can_next: controls.IsNextEnabled().unwrap_or(false),
+        can_seek: controls.IsPlaybackPositionEnabled().unwrap_or(false),
         can_toggle: controls.IsPlayPauseToggleEnabled().unwrap_or(false) || controls.IsPlayEnabled().unwrap_or(false) || controls.IsPauseEnabled().unwrap_or(false),
         art,
         position,
@@ -323,6 +326,21 @@ pub fn press(b: Button) {
             Button::PlayPause => s.TryTogglePlayPauseAsync().and_then(|a| a.get()),
             Button::Next => s.TrySkipNextAsync().and_then(|a| a.get()),
         };
+    });
+}
+
+/// Jumps the playing song to `seconds` in (off the dock's thread: it waits for the app).
+pub fn seek(seconds: f64) {
+    std::thread::spawn(move || {
+        let Some(s) = MANAGER.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.GetCurrentSession().ok())) else { return };
+        // The app counts from where its timeline starts, in 100 ns steps.
+        let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
+        let _ = s.TryChangePlaybackPositionAsync(start + (seconds * 10_000_000.0) as i64).and_then(|a| a.get());
+        // Read where the song really is, so the bar goes back if the app didn't move it.
+        for wait in [500, 1500] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            look();
+        }
     });
 }
 

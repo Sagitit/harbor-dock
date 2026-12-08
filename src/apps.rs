@@ -277,7 +277,9 @@ fn is_app_window(hwnd: HWND, own_pid: u32) -> bool {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == own_pid {
+        // Harbor Dock's own windows are part of the dock, except Settings: it's a window like
+        // any app's, so it shows on the dock while open (the Windows taskbar may be hidden).
+        if pid == own_pid && class_name(hwnd) != "HarborDockSettings" {
             return false;
         }
         !matches!(

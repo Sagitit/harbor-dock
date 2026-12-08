@@ -111,6 +111,17 @@ fn controller() -> HWND {
     HWND(CONTROLLER_HWND.load(Ordering::Relaxed) as *mut _)
 }
 
+/// Has the docks look again at which apps are open soon (Harbor Dock's own windows, like
+/// Settings, don't raise the window events that usually do it).
+pub fn refresh_soon() {
+    let c = controller();
+    if !c.is_invalid() {
+        unsafe {
+            let _ = SetTimer(c, TIMER_REFRESH, 120, None);
+        }
+    }
+}
+
 /// Posted to the controller by the minimize-button watcher (from its own thread): the minimize
 /// button of the window in WPARAM is held down, and no cover is waiting over it.
 pub const WM_APP_PREMIN_PRESSED: u32 = WM_APP + 23;
