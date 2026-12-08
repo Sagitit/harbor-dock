@@ -72,6 +72,93 @@ pub fn order(cfg: &Config) -> Vec<(Strip, WidgetId)> {
     out
 }
 
+/// A widget to lay out: the width it wants and the narrowest it can be drawn (screen pixels).
+#[derive(Clone, Copy, Debug)]
+pub struct StripItem {
+    pub id: WidgetId,
+    pub want: f32,
+    pub min: f32,
+}
+
+/// A widget laid out: `x` is how far its apps-side edge is from the apps (growing outward).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed {
+    pub id: WidgetId,
+    pub x: f32,
+    pub w: f32,
+}
+
+/// A saved width (100%-scale pixels) on a display at scale `s`.
+pub fn px(saved: f32, s: f32) -> f32 {
+    (saved * s).round()
+}
+
+/// Lays out both sides of widgets around the apps (centred on a `screen_w` wide screen) with
+/// the clock and tray (`tray_w`, 0 for none) after the right side. When it doesn't all fit:
+/// first the whole row slides along, then the widest widgets get narrower (down to their
+/// narrowest), then widgets at the outer end of the longer side are left out. Returns both
+/// sides and how far the apps move from the centre (negative: left).
+pub fn fit(left: &[StripItem], right: &[StripItem], apps_w: f32, tray_w: f32, gap: f32, screen_w: f32) -> (Vec<Placed>, Vec<Placed>, f32) {
+    let tray = if tray_w > 0.0 { gap + tray_w } else { 0.0 };
+    let side = |items: &[StripItem], w: &dyn Fn(&StripItem) -> f32| items.iter().map(|i| w(i) + gap).sum::<f32>();
+    let (mut left, mut right) = (left.to_vec(), right.to_vec());
+    // Leave widgets out until even their narrowest fits.
+    loop {
+        let narrowest = side(&left, &|i| i.min) + apps_w + side(&right, &|i| i.min) + tray;
+        if narrowest <= screen_w || (left.is_empty() && right.is_empty()) {
+            break;
+        }
+        if side(&left, &|i| i.min) >= side(&right, &|i| i.min) && !left.is_empty() {
+            left.pop();
+        } else {
+            right.pop();
+        }
+    }
+    // Narrow the widest ones together, a level at a time, until the row fits.
+    let mut widths: Vec<f32> = left.iter().chain(&right).map(|i| i.want.max(i.min)).collect();
+    let mins: Vec<f32> = left.iter().chain(&right).map(|i| i.min).collect();
+    let total = |w: &[f32]| w.iter().map(|w| w + gap).sum::<f32>() + apps_w + tray;
+    let mut excess = total(&widths) - screen_w;
+    while excess > 0.01 {
+        let open: Vec<usize> = (0..widths.len()).filter(|&k| widths[k] > mins[k] + 0.01).collect();
+        let Some(top) = open.iter().map(|&k| widths[k]).reduce(f32::max) else { break };
+        let group: Vec<usize> = open.iter().copied().filter(|&k| widths[k] >= top - 0.01).collect();
+        let next = open.iter().map(|&k| widths[k]).filter(|&w| w < top - 0.01).reduce(f32::max).unwrap_or(f32::NEG_INFINITY);
+        let floor = group.iter().map(|&k| mins[k]).reduce(f32::max).unwrap_or(top);
+        let step = (top - next).min(top - floor).min(excess / group.len() as f32);
+        for &k in &group {
+            widths[k] -= step;
+        }
+        excess -= step * group.len() as f32;
+    }
+    let place = |items: &[StripItem], widths: &[f32]| {
+        let mut x = gap;
+        items
+            .iter()
+            .zip(widths)
+            .map(|(i, &w)| {
+                let p = Placed { id: i.id, x, w };
+                x += w + gap;
+                p
+            })
+            .collect::<Vec<_>>()
+    };
+    let placed_l = place(&left, &widths[..left.len()]);
+    let placed_r = place(&right, &widths[left.len()..]);
+    // Slide the row back onto the screen.
+    let l_w: f32 = placed_l.iter().map(|p| p.w + gap).sum();
+    let r_w: f32 = placed_r.iter().map(|p| p.w + gap).sum::<f32>() + tray;
+    let (left_edge, right_edge) = (screen_w / 2.0 - apps_w / 2.0 - l_w, screen_w / 2.0 + apps_w / 2.0 + r_w);
+    let shift = if left_edge < 0.0 {
+        -left_edge
+    } else if right_edge > screen_w {
+        screen_w - right_edge
+    } else {
+        0.0
+    };
+    (placed_l, placed_r, shift)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +181,45 @@ mod tests {
         let mut c = Config::default();
         c.stocks = true;
         assert_eq!(order(&c), vec![(Strip::Left, WidgetId::Music), (Strip::Left, WidgetId::Stocks)]);
+    }
+
+    fn item(id: WidgetId, want: f32, min: f32) -> StripItem {
+        StripItem { id, want, min }
+    }
+
+    #[test]
+    fn fit_everything_fits_centred() {
+        let (l, r, shift) = fit(&[item(WidgetId::Music, 100.0, 50.0)], &[item(WidgetId::Weather, 80.0, 50.0)], 400.0, 150.0, 10.0, 2000.0);
+        assert_eq!(shift, 0.0);
+        assert_eq!((l[0].x, l[0].w, r[0].w), (10.0, 100.0, 80.0));
+    }
+
+    #[test]
+    fn fit_shifts_before_shrinking() {
+        let (l, _, shift) = fit(&[item(WidgetId::Music, 600.0, 100.0)], &[], 400.0, 0.0, 10.0, 1400.0);
+        assert_eq!(shift, 110.0);
+        assert_eq!(l[0].w, 600.0);
+    }
+
+    #[test]
+    fn fit_shrinks_to_min() {
+        let left = [item(WidgetId::Music, 500.0, 100.0), item(WidgetId::Weather, 300.0, 100.0)];
+        let (l, _, _) = fit(&left, &[], 400.0, 0.0, 10.0, 1000.0);
+        assert_eq!((l[0].w, l[1].w), (290.0, 290.0));
+    }
+
+    #[test]
+    fn fit_hides_outer_last() {
+        let left = [item(WidgetId::Music, 200.0, 150.0), item(WidgetId::Weather, 200.0, 150.0)];
+        let (l, r, _) = fit(&left, &[item(WidgetId::Stocks, 200.0, 150.0)], 400.0, 0.0, 10.0, 750.0);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].id, WidgetId::Music);
+        assert_eq!((l[0].w, r[0].w), (165.0, 165.0));
+    }
+
+    #[test]
+    fn widths_scale_with_dpi() {
+        assert_eq!(px(100.0, 1.25), 125.0);
     }
 
     #[test]
