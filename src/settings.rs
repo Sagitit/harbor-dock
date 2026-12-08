@@ -48,9 +48,11 @@ const PAGES: [(&str, &str); 8] = [
 ];
 
 /// Dock background presets: id, name, colour, blur.
-pub(crate) const BACKGROUNDS: [(&str, &str, &str, bool); 6] = [
+pub(crate) const BACKGROUNDS: [(&str, &str, &str, bool); 8] = [
     ("system", "Follow Windows", "system", true),
     ("liquid", "Liquid glass", "liquid", true),
+    ("acrylic", "Acrylic", "acrylic", true),
+    ("mica", "Mica", "mica", false),
     ("dark", "Dark glass", "#1C1C1E66", true),
     ("light", "Light glass", "#F2F2F799", true),
     ("clear", "Clear glass", "#FFFFFF14", true),
@@ -505,6 +507,7 @@ impl Settings {
             "now_playing_art" => c.now_playing_art,
             "now_playing_controls" => c.now_playing_controls,
             "now_playing_bar" => c.now_playing_bar,
+            "steady_blur" => c.steady_blur,
             "now_playing_paused" => c.now_playing_paused,
             "preview_title_bold" => c.preview_title_bold,
             "hide_taskbar" => c.hide_taskbar,
@@ -539,6 +542,7 @@ impl Settings {
             "now_playing_art" => c.now_playing_art = v,
             "now_playing_controls" => c.now_playing_controls = v,
             "now_playing_bar" => c.now_playing_bar = v,
+            "steady_blur" => c.steady_blur = v,
             "now_playing_paused" => c.now_playing_paused = v,
             "preview_title_bold" => c.preview_title_bold = v,
             "hide_taskbar" => c.hide_taskbar = v,
@@ -784,6 +788,7 @@ impl Settings {
                 c.indicator_color = d.indicator_color;
                 c.background_color = d.background_color;
                 c.background_blur = d.background_blur;
+                c.steady_blur = d.steady_blur;
                 c.border_color = d.border_color;
                 c.corner_radius = d.corner_radius;
                 c.spacing = d.spacing;
@@ -917,7 +922,11 @@ impl Settings {
                                 enabled: self.get_choice("indicator_style") != "none",
                                 ..row("indicator_color", "\u{E790}", "Mark colour", "", Choice(choices(&MARK_COLORS, &self.get_choice("indicator_color"))))
                             },
-                            row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock. Liquid glass bends it, and doesn't show in screenshots", Choice(backgrounds)),
+                            row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock. Acrylic is frosted like Windows' menus, Mica shows your wallpaper softly. Liquid glass bends what's behind it", Choice(backgrounds)),
+                            Row {
+                                enabled: self.cfg.background_blur && self.get_choice("background") != "liquid",
+                                ..row("steady_blur", "\u{E7B3}", "Steady blur", "Harbor Dock draws the blur itself, so it never flickers to see-through. The dock won't show in screenshots", Toggle)
+                            },
                             Row {
                                 enabled: self.cfg.background_color.trim().starts_with('#'),
                                 ..row(

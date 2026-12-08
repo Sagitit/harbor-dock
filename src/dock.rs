@@ -44,6 +44,11 @@ pub const TIMER_TIP: usize = 16;
 /// Dock timer: "the mouse left" came while the dock was busy (a slow app starting, a menu): check
 /// again rather than lose it (the dock would stay as if the mouse were on it).
 pub const TIMER_LEAVE: usize = 17;
+/// Steady blur's strength and colour boost, matched to Windows' own blur.
+const STEADY_BLUR: f32 = 20.0;
+const STEADY_VIVID: f32 = 1.25;
+/// Acrylic's blur, stronger than glass.
+const ACRYLIC_BLUR: f32 = 30.0;
 /// The longest a return waits for the glass's first new picture.
 const REVEAL_WAIT_MS: u32 = 80;
 
@@ -184,6 +189,10 @@ pub struct Dock {
     g: Option<CompositionPropertySet>,
     /// Liquid glass's live copy of the screen behind the dock (only while that theme is on).
     liquid: Option<crate::liquid::Liquid>,
+    /// Mica's blurred wallpaper, sized and placed like the display behind the dock window.
+    mica: Option<ContainerVisual>,
+    /// Acrylic's fine grain, as big as the dock window.
+    grain: Option<CompositionSurfaceBrush>,
     h: f32,
     pl: f32,
     pr: f32,
@@ -270,6 +279,8 @@ impl Dock {
             label_anims: None,
             g: None,
             liquid: None,
+            mica: None,
+            grain: None,
             h: 0.0,
             pl: 0.0,
             pr: 0.0,
@@ -385,20 +396,31 @@ impl Dock {
         let c = self.gfx.compositor.clone();
         let root = self.gfx.root.clone();
         root.Children()?.RemoveAll()?;
-        // Liquid glass captures the screen behind the dock; the other looks don't need to.
-        if self.cfg.glass().liquid {
+        // Liquid glass and steady blur capture the screen behind the dock; the other looks
+        // use Windows' blur.
+        if self.self_blur() {
             if self.liquid.is_none() {
                 self.liquid = crate::liquid::Liquid::new(&c, self.hwnd, m.s)
                     .inspect_err(|e| crate::health::log(&format!("liquid glass couldn't start: {}", e.message())))
                     .ok();
             }
+            let look = self.cfg.glass();
+            let (blur, vivid) = if look.liquid {
+                (self.cfg.liquid_blur, self.cfg.liquid_vivid)
+            } else if look.grain {
+                (ACRYLIC_BLUR, STEADY_VIVID)
+            } else {
+                (STEADY_BLUR, STEADY_VIVID)
+            };
             if let Some(l) = self.liquid.as_mut() {
-                l.set_look(self.cfg.liquid_blur, self.cfg.liquid_vivid);
+                l.set_look(blur, vivid);
                 l.redraw();
             }
         } else {
             self.liquid = None;
         }
+        self.mica = if self.cfg.glass().mica { self.make_mica().inspect_err(|e| crate::health::log(&format!("mica couldn't start: {}", e.message()))).ok() } else { None };
+        self.grain = if self.cfg.glass().grain { self.make_grain().ok() } else { None };
         self.items.clear();
         self.label_for = None;
         self.hovering = false;
@@ -1145,9 +1167,9 @@ impl Dock {
         let Some(label) = self.label.clone() else { return };
         // The previews show the app's windows with their titles, so the name label steps aside.
         let m = self.metrics();
-        // A panel opened from the dock (calendar, hidden icons, Quick Settings…) is what you're
+        // A panel or menu opened from the dock (calendar, hidden icons, a tray icon's menu…) is what you're
         // looking at now: no labels behind it.
-        let panel_open = crate::calendar::is_open() || crate::overflow::is_open() || crate::quick::is_open();
+        let panel_open = crate::calendar::is_open() || crate::overflow::is_open() || crate::quick::is_open() || crate::menu::is_open();
         let active = self.hovering && !self.preview_visible() && !panel_open;
         // (identity, text, centre x, top of what it labels)
         let target = if !active {
@@ -2994,6 +3016,10 @@ impl Dock {
         let look = self.cfg.glass();
         if look.liquid && self.liquid.is_some() {
             self.liquid_lens(&plate, &mask, r, m.s)?;
+        } else if let (true, Some(mica)) = (look.mica, self.mica.as_ref()) {
+            self.copy_body(&plate, &mask, &mica.cast()?)?;
+        } else if look.blur && self.liquid.is_some() {
+            self.steady_body(&plate, &mask)?;
         } else if look.blur {
             if let Ok(backdrop) = c.CreateHostBackdropBrush() {
                 let blur = c.CreateSpriteVisual()?;
@@ -3024,6 +3050,15 @@ impl Dock {
         tint.SetBrush(&tint_brush)?;
         tint.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         plate.Children()?.InsertAtTop(&tint)?;
+        if let Some(grain) = self.grain.as_ref() {
+            let specks = c.CreateSpriteVisual()?;
+            let shaped = c.CreateMaskBrush()?;
+            shaped.SetSource(grain)?;
+            shaped.SetMask(&mask)?;
+            specks.SetBrush(&shaped)?;
+            specks.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+            plate.Children()?.InsertAtTop(&specks)?;
+        }
         if look.liquid {
             self.liquid_shine(&plate, &mask, r, m.s)?;
             return Ok(plate);
@@ -3073,6 +3108,95 @@ impl Dock {
         let body = c.CreateSpriteVisual()?;
         let shaped = c.CreateMaskBrush()?;
         shaped.SetSource(&lens)?;
+        shaped.SetMask(mask)?;
+        body.SetBrush(&shaped)?;
+        body.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        plate.Children()?.InsertAtTop(&body)?;
+        Ok(())
+    }
+
+    /// True when the dock draws its blur from its own copy of the screen: liquid glass, or
+    /// any blurred look with steady blur on (Windows' blur flickers on some graphics cards).
+    fn self_blur(&self) -> bool {
+        let look = self.cfg.glass();
+        look.liquid || (look.blur && self.cfg.steady_blur)
+    }
+
+    /// Mica's picture: the display's wallpaper, blurred, placed where the display sits
+    /// relative to the dock window.
+    fn make_mica(&self) -> Result<ContainerVisual> {
+        let c = &self.gfx.compositor;
+        let (mon, win) = unsafe {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let mut wr = RECT::default();
+            GetWindowRect(self.hwnd, &mut wr)?;
+            (mi.rcMonitor, wr)
+        };
+        let pic = crate::mica::picture(mon).ok_or_else(|| Error::from(E_FAIL))?;
+        let surface = self.gfx.image_surface(&pic.pixels, pic.w, pic.h)?;
+        let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        let sprite = c.CreateSpriteVisual()?;
+        sprite.SetBrush(&brush)?;
+        sprite.SetSize(v2((mon.right - mon.left) as f32, (mon.bottom - mon.top) as f32))?;
+        sprite.SetOffset(v3((mon.left - win.left) as f32, (mon.top - win.top) as f32, 0.0))?;
+        let holder = c.CreateContainerVisual()?;
+        holder.SetSize(v2((win.right - win.left) as f32, (win.bottom - win.top) as f32))?;
+        holder.Children()?.InsertAtTop(&sprite)?;
+        Ok(holder)
+    }
+
+    /// Acrylic's grain: faint random specks over the whole dock window.
+    fn make_grain(&self) -> Result<CompositionSurfaceBrush> {
+        let c = &self.gfx.compositor;
+        let mut wr = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut wr)? };
+        let (w, h) = ((wr.right - wr.left).max(1) as u32, (wr.bottom - wr.top).max(1) as u32);
+        let mut seed: u32 = 0x9E37_79B9;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let light = self.cfg.glass().light;
+        for p in px.chunks_exact_mut(4) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            // About 1% strength (barely there), premultiplied.
+            let a = (seed & 3) as u8;
+            let v = if light { 0 } else { a };
+            p.copy_from_slice(&[v, v, v, a]);
+        }
+        let surface = self.gfx.image_surface(&px, w, h)?;
+        let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        brush.SetHorizontalAlignmentRatio(0.0)?;
+        brush.SetVerticalAlignmentRatio(0.0)?;
+        Ok(brush)
+    }
+
+    /// Steady blur's body: the blurred copy of the screen behind this piece of glass, flat
+    /// (no bending), so it looks like Windows' blur but can't flicker.
+    fn steady_body(&self, plate: &ContainerVisual, mask: &CompositionBrush) -> Result<()> {
+        let Some(liquid) = self.liquid.as_ref() else { return Ok(()) };
+        self.copy_body(plate, mask, &liquid.visual.cast()?)
+    }
+
+    /// A piece of glass filled with the part of `source` (laid out like the dock window)
+    /// behind it, following the piece as it grows and slides.
+    fn copy_body(&self, plate: &ContainerVisual, mask: &CompositionBrush, source: &Visual) -> Result<()> {
+        let c = &self.gfx.compositor;
+        let patch = c.CreateVisualSurface()?;
+        patch.SetSourceVisual(source)?;
+        for (prop, expr) in [("SourceOffset", "Vector2(w.Offset.X + p.Offset.X, w.Offset.Y + p.Offset.Y)"), ("SourceSize", "p.Size")] {
+            let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+            ex.SetReferenceParameter(&HSTRING::from("p"), plate)?;
+            ex.SetReferenceParameter(&HSTRING::from("w"), &self.gfx.root)?;
+            patch.StartAnimation(&HSTRING::from(prop), &ex)?;
+        }
+        let picture = c.CreateSurfaceBrushWithSurface(&patch)?;
+        picture.SetStretch(CompositionStretch::Fill)?;
+        let body = c.CreateSpriteVisual()?;
+        let shaped = c.CreateMaskBrush()?;
+        shaped.SetSource(&picture)?;
         shaped.SetMask(mask)?;
         body.SetBrush(&shaped)?;
         body.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;

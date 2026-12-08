@@ -29,6 +29,7 @@ mod tiles;
 mod calendar;
 mod effects;
 mod liquid;
+mod mica;
 mod frames;
 mod notes;
 mod ghost;

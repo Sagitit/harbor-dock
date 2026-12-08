@@ -24,6 +24,9 @@ pub struct Config {
     pub bottom_margin: f32,
     /// Blur whatever is behind the dock (frosted glass look).
     pub background_blur: bool,
+    /// Draw the blur with Harbor Dock's own copy of the screen instead of Windows' blur, which
+    /// can flicker to see-through on some graphics cards. Hides the dock from screenshots.
+    pub steady_blur: bool,
     /// Dock background colour as #RRGGBBAA (AA = opacity, 00 to FF).
     pub background_color: String,
     /// Thin outline around the dock, #RRGGBBAA.
@@ -147,6 +150,7 @@ impl Default for Config {
             corner_radius: 20.0,
             bottom_margin: 8.0,
             background_blur: true,
+            steady_blur: true,
             background_color: "#1C1C1E66".into(),
             border_color: "#FFFFFF2E".into(),
             indicator_color: "#FFFFFFE0".into(),
@@ -483,6 +487,10 @@ pub struct Glass {
     pub blur: bool,
     /// Liquid glass: nearly clear, with a bright rim and a shine across the top.
     pub liquid: bool,
+    /// Acrylic: a strong blur with a grey tint and a fine grain, like Windows' menus.
+    pub grain: bool,
+    /// Mica: a heavily blurred copy of the desktop wallpaper, like Windows' apps.
+    pub mica: bool,
     /// A light glass: text and dots on it are drawn dark.
     pub light: bool,
 }
@@ -496,11 +504,15 @@ impl Config {
         let (tint, liquid) = match self.background_color.trim().to_lowercase().as_str() {
             "system" => (if crate::tiles::dark_mode() { DARK_GLASS } else { LIGHT_GLASS }, false),
             "liquid" => ((16, 16, 20, (self.liquid_dark * 2.55).round() as u8), true),
+            "acrylic" => (if crate::tiles::dark_mode() { (44, 44, 44, 190) } else { (249, 249, 249, 185) }, false),
+            "mica" => (if crate::tiles::dark_mode() { (32, 32, 32, 190) } else { (243, 243, 243, 140) }, false),
             c => (parse_color(c, DARK_GLASS), false),
         };
         let (r, g, b, a) = tint;
         let light = a >= 96 && 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 160.0;
-        Glass { tint, border, blur: self.background_blur || liquid, liquid, light }
+        let kind = self.background_color.trim().to_lowercase();
+        let (grain, mica) = (kind == "acrylic", kind == "mica");
+        Glass { tint, border, blur: (self.background_blur || liquid || grain) && !mica, liquid, grain, mica, light }
     }
 }
 
@@ -554,11 +566,14 @@ SETTINGS
   corner_radius      Roundness of the dock corners. 0 = square.
   bottom_margin      Gap between the dock and the bottom of the screen.
   background_blur    true = frosted glass, false = plain colour.
+  steady_blur        true = Harbor Dock draws the blur itself (no flicker, hidden from screenshots).
   background_color   Colour as #RRGGBBAA. The last two digits are opacity (00 clear, FF solid).
                      Dark glass: #1C1C1E66   Light glass: #F2F2F799   Solid black: #000000FF
                      Or a word: "system" (dark or light glass, following Windows) or "liquid".
                      Liquid glass copies the screen behind the dock live, so it bends what's
                      behind it; while it's on, the dock doesn't show in screenshots/recordings.
+                     "acrylic" = strong blur, grey tint and fine grain. "mica" = blurred wallpaper.
+                     Both follow Windows' dark or light mode.
   border_color       Outline colour (#RRGGBBAA). Use #00000000 for no outline.
   indicator_color    Colour of the mark under running apps, e.g. "#FFFFFFE0" (white),
                      "#0A84FFFF" (blue), "#30D158FF" (green), "#FF9F0AFF" (orange).
