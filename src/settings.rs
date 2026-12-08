@@ -642,6 +642,7 @@ impl Settings {
             "border" => {
                 if crate::config::parse_color(&c.border_color, (255, 255, 255, 0x2E)).3 == 0 { "none".into() } else { preset(&OUTLINES, &c.border_color) }
             }
+            "startup_mode" => crate::startup::mode(),
             "icon_theme" => match c.icon_theme.trim().to_ascii_lowercase().as_str() {
                 "light" => "light".into(),
                 "dark" => "dark".into(),
@@ -680,6 +681,11 @@ impl Settings {
             }
             "display" => self.cfg.display = v.into(),
             "icon_theme" => self.cfg.icon_theme = v.into(),
+            "startup_mode" => {
+                // Not in the settings file: it's how Windows starts the dock (see `startup`).
+                crate::startup::set_mode(v);
+                return;
+            }
             _ => return,
         }
         self.save(false);
@@ -950,7 +956,29 @@ impl Settings {
                             row("window_previews", "\u{E890}", "Window previews", "Rest the mouse on an open app to see each of its windows", Toggle),
                             row("preview_title_size", "\u{E8D2}", "Preview title size", "How big window names are over the previews", Slider { min: 9.0, max: 20.0, step: 1.0, unit: " pt", decimals: 0 }),
                             row("preview_title_bold", "\u{E8DD}", "Bold preview titles", "Window names over the previews in bold", Toggle),
+                        ],
+                    },
+                    Section {
+                        header: Some("Starting"),
+                        rows: vec![
                             row("startup", "\u{E7E8}", "Start with Windows", "Open Harbor Dock when you sign in", Toggle),
+                            Row {
+                                enabled: self.startup,
+                                ..row(
+                                    "startup_mode",
+                                    "\u{E945}",
+                                    "How it starts",
+                                    crate::startup::MODES.iter().find(|m| m.0 == crate::startup::mode()).map_or("", |m| m.3),
+                                    Choice(crate::startup::MODES.iter().map(|m| (m.0.to_string(), m.1.to_string())).collect()),
+                                )
+                            },
+                            row(
+                                "startup_tips",
+                                "\u{E946}",
+                                "About the ways to start",
+                                "Normal starts with your other startup apps. Early starts first, without their wait. Service starts the dock the moment you sign in, before anything else. Early and Service may show a Windows prompt asking for your OK.",
+                                Note,
+                            ),
                         ],
                     },
                     Section {

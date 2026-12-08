@@ -48,6 +48,8 @@ enum Target {
     Look(usize),
     Toggle(&'static str),
     Dot(usize),
+    /// A way of starting with Windows (its place in `startup::MODES`).
+    Mode(usize),
 }
 
 /// A setting card with a toggle switch: key, icon, title, description.
@@ -389,6 +391,7 @@ impl Setup {
                 Some(Target::Dot(i)) if i != self.page => self.go(i),
                 Some(Target::Skip) => finished = true,
                 Some(Target::Look(i)) => self.set_look(i),
+                Some(Target::Mode(i)) => crate::startup::set_mode(crate::startup::MODES[i].0),
                 Some(Target::Toggle(key)) => {
                     let was = self.get_bool(key);
                     if !self.knobs.iter().any(|k| k.0 == key) {
@@ -556,6 +559,40 @@ impl Setup {
                             p.toggle(card, self.get_bool(key), self.knob(key), hovered, pressed, a)?;
                             add(card, Target::Toggle(key));
                             y += 72.0 * s;
+                        }
+                        if self.page + 1 == PAGES {
+                            // How it starts with Windows: three buttons, the chosen one lit.
+                            let on = self.startup;
+                            let ca = a * if on { 1.0 } else { 0.45 };
+                            let card = rect(left, y, right, y + 68.0 * s);
+                            p.fill_rr(card, 4.0 * s, pal.card, a)?;
+                            p.stroke_rr(card, 4.0 * s, pal.card_stroke, a, s.max(1.0).round())?;
+                            p.text_c("\u{E945}", &f.card_icon, rect(card.left + 14.0 * s, card.top, card.left + 44.0 * s, card.bottom), pal.text, ca)?;
+                            let modes = &crate::startup::MODES;
+                            let chosen = crate::startup::mode();
+                            let (bw, gap) = (92.0 * s, 6.0 * s);
+                            let bx = card.right - 16.0 * s - 3.0 * bw - 2.0 * gap;
+                            let tr = bx - 12.0 * s;
+                            let desc = modes.iter().find(|m| m.0 == chosen).map_or("", |m| m.3);
+                            p.text("How it starts", &f.body, rect(card.left + 58.0 * s, card.top + 14.0 * s, tr, card.top + 34.0 * s), pal.text, ca, false)?;
+                            p.text(desc, &f.caption, rect(card.left + 58.0 * s, card.top + 34.0 * s, tr, card.bottom - 4.0 * s), pal.text2, ca, false)?;
+                            let cy = (card.top + card.bottom) / 2.0;
+                            for (i, m) in modes.iter().enumerate() {
+                                let b = rect(bx + i as f32 * (bw + gap), cy - 16.0 * s, bx + i as f32 * (bw + gap) + bw, cy + 16.0 * s);
+                                let hovered = on && self.hover == Some(Target::Mode(i));
+                                let pressed = on && self.pressed == Some(Target::Mode(i));
+                                if m.0 == chosen {
+                                    p.fill_rr(b, 4.0 * s, pal.accent, ca * if pressed { 0.8 } else if hovered { 0.9 } else { 1.0 })?;
+                                    p.text_c(m.2, &f.body, b, on_accent(self.dark), ca)?;
+                                } else {
+                                    p.fill_rr(b, 4.0 * s, if pressed { pal.ctl_press } else if hovered { pal.ctl_hover } else { pal.ctl }, ca)?;
+                                    p.stroke_rr(b, 4.0 * s, pal.ctl_stroke, ca, s.max(1.0).round())?;
+                                    p.text_c(m.2, &f.body, b, pal.text, ca)?;
+                                }
+                                if on {
+                                    add(b, Target::Mode(i));
+                                }
+                            }
                         }
                     }
                 }

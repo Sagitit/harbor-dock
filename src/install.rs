@@ -354,7 +354,7 @@ fn uninstall_work(delete_settings: bool) -> std::result::Result<Option<PathBuf>,
     let delete_later = remove_files().map_err(|e| e.to_string())?;
     // Whatever the running copy didn't put back on its way out.
     crate::taskbar::ensure_visible();
-    crate::dock::set_startup(false);
+    crate::startup::remove_all();
     crate::update::forget();
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let _ = std::fs::remove_file(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Harbor Dock.lnk"));

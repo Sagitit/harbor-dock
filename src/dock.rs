@@ -9,7 +9,6 @@ use std::rc::Rc;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Registry::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -110,8 +109,6 @@ pub fn wanted_displays(cfg: &Config, displays: &[Display]) -> Vec<HMONITOR> {
     }
 }
 
-const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = w!("HarborDock");
 
 pub struct Item {
     key: String,
@@ -2462,19 +2459,12 @@ fn glide(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32,
 }
 
 pub fn startup_enabled() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
+    crate::startup::enabled()
 }
 
+/// Turns starting with Windows on or off, the way chosen in Settings (see `startup`).
 pub fn set_startup(on: bool) {
-    unsafe {
-        if on {
-            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-            let data = apps::wide(&format!("\"{exe}\""));
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, REG_SZ.0, Some(data.as_ptr() as *const _), (data.len() * 2) as u32);
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
-        }
-    }
+    crate::startup::set(on);
 }
 
 /// Puts Harbor Dock in the Start menu (that's where Windows search finds apps), and keeps the
@@ -2485,9 +2475,7 @@ pub fn register_app() {
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     let Ok(exe) = std::env::current_exe() else { return };
     let exe_s = exe.display().to_string();
-    if startup_enabled() {
-        set_startup(true);
-    }
+    crate::startup::refresh();
     let Some(appdata) = std::env::var_os("APPDATA") else { return };
     let link_path = std::path::PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Harbor Dock.lnk");
     let link_h = HSTRING::from(link_path.display().to_string());

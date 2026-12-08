@@ -43,6 +43,7 @@ mod status;
 mod tray;
 mod traymenu;
 mod snapshot;
+mod startup;
 mod taskbar;
 
 use dock::*;
@@ -528,6 +529,12 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetTimer(hwnd, TIMER_REBUILD, 400, None);
             DefWindowProcW(hwnd, msg, wp, lp)
         },
+        startup::WM_APP_STARTUP_CHANGED => {
+            // Starting with Windows was changed (or couldn't be): show how it is now.
+            settings::config_changed();
+            setup::config_changed();
+            LRESULT(0)
+        }
         _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => unsafe {
             // Explorer restarted and brought a fresh taskbar: hide it again once it's settled.
             SetTimer(hwnd, TIMER_TASKBAR, 500, None);
@@ -807,6 +814,10 @@ fn fatal(msg: &str) -> ! {
 
 fn main() {
     unsafe {
+        // The service that starts the dock at sign-in, or setting it up (as administrator).
+        if let Some(code) = startup::handle_start() {
+            std::process::exit(code);
+        }
         // Installing, updating or uninstalling, when that's what this start is for.
         if !install::handle_start() {
             return;
@@ -831,6 +842,8 @@ fn main() {
             }
             return;
         }
+        // Started at sign-in: loaded now, shown as soon as Explorer's taskbar is there.
+        startup::wait_for_shell();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // Findable in Windows search (and the Start menu).

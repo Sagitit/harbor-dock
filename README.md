@@ -90,7 +90,7 @@ A settings window like Windows 11's own: the speed of every animation, Reduce mo
 
 1. Download **HarborDock.exe** from the [latest release](https://github.com/Sagitit/harbor-dock/releases/latest).
 2. Double-click it and choose **Install**. It goes in your own apps folder (no admin needed) and starts. Choose **Just run it** to run it without installing.
-3. Right-click the dock and choose **Start with Windows** to keep it.
+3. Right-click the dock and choose **Start with Windows** to keep it. In **Settings > Behaviour > How it starts** pick **Normal** (with your other startup apps), **Early** (before them, without their wait) or **Service** (a small Windows service starts the dock the moment you sign in, before anything else). Service asks for your OK in a Windows prompt.
 
 Once installed, Harbor Dock keeps itself up to date: new versions download in the background and go in when you're away from the PC (or the next time it starts). You can turn this off, or check right away, in **Settings > About**. To update by hand, download the new HarborDock.exe and choose **Update**. To uninstall, open **Settings > Apps > Installed apps**, find Harbor Dock and choose **Uninstall**.
 
