@@ -286,7 +286,8 @@ impl Setup {
             "bounce_on_launch" => c.bounce_on_launch = v,
             "startup" => {
                 crate::dock::set_startup(v);
-                self.startup = v;
+                // As it is now (unchanged if the last change is still being made).
+                self.startup = crate::dock::startup_enabled();
                 return;
             }
             _ => return,

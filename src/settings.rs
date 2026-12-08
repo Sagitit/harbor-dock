@@ -545,7 +545,8 @@ impl Settings {
             "qs_battery" => c.qs_battery = v,
             "startup" => {
                 crate::dock::set_startup(v);
-                self.startup = v;
+                // As it is now (unchanged if the last change is still being made).
+                self.startup = crate::dock::startup_enabled();
                 return;
             }
             _ => return,

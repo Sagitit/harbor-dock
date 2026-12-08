@@ -350,11 +350,15 @@ fn uninstall_work(delete_settings: bool) -> std::result::Result<Option<PathBuf>,
     if stop_running().is_err() {
         return Err(STILL_RUNNING.into());
     }
-    // Its files first: if they can't go, it stays listed in Settings > Apps to try again.
+    // Starting with Windows first: the service (if it was chosen) needs the Windows prompt, and
+    // if that's turned down, everything stays, to try again.
+    if !crate::startup::remove_all() {
+        return Err("Harbor Dock starts with Windows as a service, and that couldn't be taken away (the Windows prompt was turned down?). Nothing was uninstalled: try again and choose Yes in the prompt.".into());
+    }
+    // Then its files: if they can't go, it stays listed in Settings > Apps to try again.
     let delete_later = remove_files().map_err(|e| e.to_string())?;
     // Whatever the running copy didn't put back on its way out.
     crate::taskbar::ensure_visible();
-    crate::startup::remove_all();
     crate::update::forget();
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let _ = std::fs::remove_file(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Harbor Dock.lnk"));

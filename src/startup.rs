@@ -132,6 +132,14 @@ pub fn refresh() {
     if run_entry() {
         set_run_entry(true);
     }
+    if get_dword(HKEY_CURRENT_USER, OWN_KEY, w!("StartOn")) == 1 && stored_mode() == "early" {
+        // The early task too (in the background: it runs Task Scheduler's tool).
+        std::thread::spawn(|| {
+            if let (Some(sid), Ok(exe)) = (current_sid(), std::env::current_exe()) {
+                task_install(&sid, &exe.display().to_string());
+            }
+        });
+    }
 }
 
 /// Turns starting with Windows on or off, the chosen way.
@@ -168,56 +176,96 @@ fn change(on: bool, want: String) {
     std::thread::spawn(move || {
         let target = if admin_after { want.as_str() } else { "off" };
         let ok = apply_admin(target, was.as_str(), admin_before);
-        crate::health::log(&format!("startup: {} {want} (was {}{was}): {}", if on { "on," } else { "off," }, if was_on { "on, " } else { "off, " }, if ok { "done" } else { "not done" }));
-        if ok {
-            set_run_entry(on && want == "normal");
-            set_dword(HKEY_CURRENT_USER, OWN_KEY, w!("StartOn"), admin_after as u32);
-        } else {
-            // As it was.
-            set_sz(HKEY_CURRENT_USER, OWN_KEY, w!("StartMode"), &was);
+        // Whatever happened, show how it really is now (a half-done change may have taken the
+        // old way away).
+        let actual = admin_actual();
+        let mut fell_back = false;
+        match actual {
+            Some(m) => {
+                set_sz(HKEY_CURRENT_USER, OWN_KEY, w!("StartMode"), m);
+                set_dword(HKEY_CURRENT_USER, OWN_KEY, w!("StartOn"), 1);
+                set_run_entry(false);
+            }
+            None => {
+                set_dword(HKEY_CURRENT_USER, OWN_KEY, w!("StartOn"), 0);
+                if ok {
+                    set_run_entry(on && want == "normal");
+                } else if on {
+                    // It should start with Windows: the normal way, then, for now.
+                    set_run_entry(true);
+                    set_sz(HKEY_CURRENT_USER, OWN_KEY, w!("StartMode"), "normal");
+                    fell_back = true;
+                } else {
+                    set_run_entry(false);
+                    set_sz(HKEY_CURRENT_USER, OWN_KEY, w!("StartMode"), &was);
+                }
+            }
         }
+        crate::health::log(&format!(
+            "startup: {} {want} (was {}{was}): {}, now {}",
+            if on { "on," } else { "off," },
+            if was_on { "on, " } else { "off, " },
+            if ok { "done" } else { "not done" },
+            actual.unwrap_or(if run_entry() { "normal" } else { "off" })
+        ));
         if let Ok(mut p) = PENDING.lock() {
             *p = None;
         }
         notify();
         if !ok {
+            let text = if fell_back {
+                w!("Harbor Dock couldn't be set to start that way, so it will start the normal way for now.\n\nStarting as a service needs your OK in the Windows prompt (an administrator's, on some PCs).")
+            } else {
+                w!("Harbor Dock's way of starting wasn't changed.\n\nStarting as a service, or stopping it, needs your OK in the Windows prompt (an administrator's, on some PCs).")
+            };
             unsafe {
-                MessageBoxW(
-                    None,
-                    w!("Harbor Dock's way of starting wasn't changed.\n\nStarting early or as a service needs your OK in the Windows prompt (an administrator's, on some PCs)."),
-                    w!("Harbor Dock"),
-                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
-                );
+                MessageBoxW(None, text, w!("Harbor Dock"), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
             }
         }
     });
 }
 
-/// Sets up `target` ("early", "service" or "off") and takes away `was` if it was set up. Without
-/// a prompt where Windows allows it.
+/// The early or service way, if one is really set up for this user now.
+fn admin_actual() -> Option<&'static str> {
+    let sid = current_sid()?;
+    if service::registered(&sid) {
+        Some("service")
+    } else if task_exists(&sid) {
+        Some("early")
+    } else {
+        None
+    }
+}
+
+/// Sets up `target` ("early", "service" or "off") and takes away `was` if it was set up. Only
+/// the service needs an administrator (the Windows prompt); the early task is made by this
+/// copy itself, never by the administrator one (which mustn't read files others can change).
 fn apply_admin(target: &str, was: &str, was_set_up: bool) -> bool {
     let Some(sid) = current_sid() else { return false };
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-    let service_involved = target == "service" || (was_set_up && was == "service");
-    if !service_involved {
-        // Only the early task: Windows may let us do that ourselves.
-        let ok = if target == "early" { task_install(&sid, &exe) } else { task_remove(&sid) };
-        if ok {
-            return true;
-        }
+    if target == "service" {
+        // (It takes the early task away too.)
+        return run_elevated(&format!("--startup-admin service {sid} \"{exe}\""));
     }
-    run_elevated(&format!("--startup-admin {target} {sid} \"{exe}\""))
+    let service_set_up = (was_set_up && was == "service") || service::registered(&sid);
+    if service_set_up && !run_elevated(&format!("--startup-admin off {sid} \"{exe}\"")) {
+        return false;
+    }
+    if target == "early" { task_install(&sid, &exe) } else { task_remove(&sid) }
 }
 
-/// Takes away every way of starting (uninstalling). Waits for it.
-pub fn remove_all() {
+/// Takes away every way of starting (uninstalling). Waits for it. False if the service (or the
+/// task) is still there: the Windows prompt was turned down, say.
+pub fn remove_all() -> bool {
     set_run_entry(false);
-    if get_dword(HKEY_CURRENT_USER, OWN_KEY, w!("StartOn")) == 1 {
-        let was = stored_mode();
-        if apply_admin("off", &was, true) {
-            set_dword(HKEY_CURRENT_USER, OWN_KEY, w!("StartOn"), 0);
-        }
+    if let Some(was) = admin_actual() {
+        let _ = apply_admin("off", was, true);
     }
+    let gone = admin_actual().is_none();
+    if gone {
+        set_dword(HKEY_CURRENT_USER, OWN_KEY, w!("StartOn"), 0);
+    }
+    gone
 }
 
 fn notify() {
@@ -326,13 +374,16 @@ fn task_install(sid: &str, exe: &str) -> bool {
     ok
 }
 
+fn task_exists(sid: &str) -> bool {
+    schtasks(&["/Query", "/TN", &task_name(sid)])
+}
+
 /// Takes the task away. True if it's gone (or wasn't there).
 fn task_remove(sid: &str) -> bool {
-    let name = task_name(sid);
-    if !schtasks(&["/Query", "/TN", &name]) {
+    if !task_exists(sid) {
         return true;
     }
-    schtasks(&["/Delete", "/TN", &name, "/F"])
+    schtasks(&["/Delete", "/TN", &task_name(sid), "/F"])
 }
 
 // ---------------------------------------------------------------------- running as administrator
@@ -378,17 +429,27 @@ pub fn handle_start() -> Option<i32> {
     if !valid_sid(sid) || !Path::new(exe).is_file() {
         return Some(2);
     }
-    // Whatever was set up for this user goes first; then the new way, if any.
-    // (Not the service when it's wanted again: Windows can refuse to make a service again right
-    // after taking it away.)
-    let mut ok = task_remove(sid);
-    if target != "service" {
-        ok &= service::remove_user(sid);
+    // One change at a time, whoever's it is (another user may be changing theirs).
+    let lock = unsafe { CreateMutexW(None, false, w!("Global\\HarborDockStartupAdmin")) };
+    if let Ok(m) = &lock {
+        unsafe {
+            let _ = WaitForSingleObject(*m, 30_000);
+        }
     }
-    match target.as_str() {
-        "early" => ok &= task_install(sid, exe),
-        "service" => ok &= service::add_user(sid, exe),
-        _ => {}
+    // The early task goes (it's only ever made by the user's own copy, not here). Then the
+    // service: set up, or this user taken off it. (Not taken away and made again when it's
+    // wanted: Windows can refuse to make a service right after taking it away.)
+    let mut ok = task_remove(sid);
+    ok &= match target.as_str() {
+        "service" => service::add_user(sid, exe),
+        "off" => service::remove_user(sid),
+        _ => false,
+    };
+    if let Ok(m) = lock {
+        unsafe {
+            let _ = ReleaseMutex(m);
+            let _ = CloseHandle(m);
+        }
     }
     Some(if ok { 0 } else { 1 })
 }
@@ -422,10 +483,31 @@ mod service {
     static STATUS: AtomicIsize = AtomicIsize::new(0);
     static STOP: AtomicIsize = AtomicIsize::new(0);
 
-    /// The service's own copy of the program, where only administrators can change it.
-    fn service_exe() -> PathBuf {
-        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        pf.join("Harbor Dock").join("HarborDockService.exe")
+    /// The service's own copy of the program, in Program Files, where only administrators can
+    /// change it. Asked of Windows itself, not taken from the environment (a user can set that).
+    fn service_exe() -> Option<PathBuf> {
+        use windows::Win32::UI::Shell::*;
+        unsafe {
+            let p = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KNOWN_FOLDER_FLAG(0), None).ok()?;
+            let pf = p.to_string().ok();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            Some(PathBuf::from(pf?).join("Harbor Dock").join("HarborDockService.exe"))
+        }
+    }
+
+    /// Whether the service is there and starts the dock for `sid`. (Anyone may ask.)
+    pub fn registered(sid: &str) -> bool {
+        unsafe {
+            if get_sz(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY, PCWSTR(wide(sid).as_ptr())).is_none() {
+                return false;
+            }
+            let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else { return false };
+            let found = OpenServiceW(scm, SERVICE_NAME, SERVICE_QUERY_STATUS).map(|s| {
+                let _ = CloseServiceHandle(s);
+            });
+            let _ = CloseServiceHandle(scm);
+            found.is_ok()
+        }
     }
 
     pub fn run() {
@@ -465,19 +547,18 @@ mod service {
             };
             STOP.store(stop.0 as isize, Ordering::Relaxed);
             report(SERVICE_RUNNING);
-            // Signed in already, right after Windows started (signing in by itself, say): the
-            // sign-in may have come before the service was running.
-            if windows::Win32::System::SystemInformation::GetTickCount64() < 180_000 {
-                let mut list: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
-                let mut count = 0u32;
-                if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut list, &mut count).is_ok() {
-                    for s in std::slice::from_raw_parts(list, count as usize) {
-                        if s.State == WTSActive {
-                            launch(s.SessionId);
-                        }
+            // Signed in already (the sign-in may have come before the service was running):
+            // start it for them too. Where it's running already, the new copy just ends.
+            let mut list: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+            let mut count = 0u32;
+            if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut list, &mut count).is_ok() {
+                for s in std::slice::from_raw_parts(list, count as usize) {
+                    if s.State == WTSActive {
+                        let id = s.SessionId;
+                        std::thread::spawn(move || launch(id));
                     }
-                    WTSFreeMemory(list as *mut _);
                 }
+                WTSFreeMemory(list as *mut _);
             }
             let _ = WaitForSingleObject(stop, INFINITE);
             report(SERVICE_STOPPED);
@@ -508,16 +589,49 @@ mod service {
     }
 
     /// Starts Harbor Dock for whoever signed in to `session`, as them, if they chose this way.
+    /// Tries for a little while: right at sign-in, Windows may not be ready to start things yet.
     fn launch(session: u32) {
+        for _ in 0..10 {
+            match launch_once(session) {
+                Some(true) => return,
+                Some(false) => std::thread::sleep(std::time::Duration::from_secs(2)),
+                // Not for this user.
+                None => return,
+            }
+        }
+    }
+
+    /// Where `token`'s user has Harbor Dock: as recorded, or else (moved since: run without
+    /// installing first, then installed) the usual install place in their profile.
+    fn user_exe(token: HANDLE, sid: &str) -> Option<String> {
+        let recorded = get_sz(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY, PCWSTR(wide(sid).as_ptr()))?;
+        if Path::new(&recorded).is_file() {
+            return Some(recorded);
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        unsafe { windows::Win32::UI::Shell::GetUserProfileDirectoryW(token, PWSTR(buf.as_mut_ptr()), &mut len).ok()? };
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let p = PathBuf::from(String::from_utf16_lossy(&buf[..n])).join(r"AppData\Local\Programs\Harbor Dock\HarborDock.exe");
+        p.is_file().then(|| p.display().to_string())
+    }
+
+    /// Some(true) if started, Some(false) to try again, None if it's not for this user.
+    fn launch_once(session: u32) -> Option<bool> {
         unsafe {
             let mut token = HANDLE::default();
             if WTSQueryUserToken(session, &mut token).is_err() {
-                return;
+                return Some(false);
             }
-            let exe = token_sid(token).and_then(|sid| get_sz(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY, PCWSTR(wide(&sid).as_ptr())));
-            if let Some(exe) = exe.filter(|e| Path::new(e).is_file()) {
+            let result = (|| {
+                let sid = token_sid(token)?;
+                let exe = user_exe(token, &sid)?;
+                // Always with the user's own environment (never the service's: the dock finds
+                // its settings through it).
                 let mut env: *mut core::ffi::c_void = std::ptr::null_mut();
-                let have_env = windows::Win32::System::Environment::CreateEnvironmentBlock(&mut env, token, false).is_ok();
+                if windows::Win32::System::Environment::CreateEnvironmentBlock(&mut env, token, false).is_err() {
+                    return Some(false);
+                }
                 let mut desktop = wide("winsta0\\default");
                 let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desktop.as_mut_ptr()), ..Default::default() };
                 let mut pi = PROCESS_INFORMATION::default();
@@ -532,7 +646,7 @@ mod service {
                     None,
                     false,
                     CREATE_UNICODE_ENVIRONMENT,
-                    if have_env { Some(env as *const _) } else { None },
+                    Some(env as *const _),
                     dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
                     &si,
                     &mut pi,
@@ -541,11 +655,11 @@ mod service {
                     let _ = CloseHandle(pi.hThread);
                     let _ = CloseHandle(pi.hProcess);
                 }
-                if have_env {
-                    let _ = windows::Win32::System::Environment::DestroyEnvironmentBlock(env);
-                }
-            }
+                let _ = windows::Win32::System::Environment::DestroyEnvironmentBlock(env);
+                Some(ok.is_ok())
+            })();
             let _ = CloseHandle(token);
+            result
         }
     }
 
@@ -588,10 +702,22 @@ mod service {
             if let Some(s) = existing {
                 stop_and_wait(s);
             }
-            // The service's own copy of this program (a fresh one each time).
-            let target = service_exe();
-            let _ = std::fs::create_dir_all(target.parent().unwrap_or(Path::new(".")));
-            let Ok(me) = std::env::current_exe() else { return false };
+            // The service's own copy of this program (a fresh one each time). Never through a
+            // link or junction: the folder and the file must really be in Program Files.
+            let fail = |scm: SC_HANDLE, s: Option<SC_HANDLE>| {
+                if let Some(s) = s {
+                    let _ = CloseServiceHandle(s);
+                }
+                let _ = CloseServiceHandle(scm);
+                false
+            };
+            let (Some(target), Ok(me)) = (service_exe(), std::env::current_exe()) else { return fail(scm, existing) };
+            let dir = target.parent().unwrap_or(Path::new(".")).to_path_buf();
+            let _ = std::fs::create_dir_all(&dir);
+            let linked = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+            if linked(&dir) || linked(&target) || !dir.is_dir() {
+                return fail(scm, existing);
+            }
             let mut copied = false;
             for _ in 0..20 {
                 if std::fs::copy(&me, &target).is_ok() {
@@ -600,8 +726,8 @@ mod service {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
-            if !copied && !target.is_file() {
-                return false;
+            if !copied {
+                return fail(scm, existing);
             }
             let bin = wide(&format!("\"{}\" --service", target.display()));
             let svc = match existing {
@@ -665,22 +791,40 @@ mod service {
             if users_left() > 0 {
                 return true;
             }
-            let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS) else { return !service_exe().exists() };
+            let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS) else { return false };
+            let mut deleted = true;
             if let Ok(s) = OpenServiceW(scm, SERVICE_NAME, SERVICE_ALL_ACCESS) {
                 stop_and_wait(s);
-                let _ = DeleteService(s);
+                if let Err(e) = DeleteService(s) {
+                    // Already going (it goes once nothing has it open) is fine.
+                    deleted = e.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult();
+                }
                 let _ = CloseServiceHandle(s);
             }
             let _ = CloseServiceHandle(scm);
-            let target = service_exe();
-            for _ in 0..20 {
-                if !target.exists() || std::fs::remove_file(&target).is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
+            if !deleted {
+                return false;
             }
-            if let Some(dir) = target.parent() {
-                let _ = std::fs::remove_dir(dir);
+            if let Some(target) = service_exe() {
+                let mut removed = !target.exists();
+                for _ in 0..20 {
+                    if removed || std::fs::remove_file(&target).is_ok() {
+                        removed = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                if !removed {
+                    // Still in use: gone at the next restart (the service already is).
+                    let _ = windows::Win32::Storage::FileSystem::MoveFileExW(
+                        PCWSTR(wide(&target.display().to_string()).as_ptr()),
+                        PCWSTR::null(),
+                        windows::Win32::Storage::FileSystem::MOVEFILE_DELAY_UNTIL_REBOOT,
+                    );
+                }
+                if let Some(dir) = target.parent() {
+                    let _ = std::fs::remove_dir(dir);
+                }
             }
             let _ = RegDeleteKeyW(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY);
             true
