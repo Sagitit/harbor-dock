@@ -30,6 +30,7 @@ mod calendar;
 mod effects;
 mod liquid;
 mod mica;
+mod widgets;
 mod frames;
 mod notes;
 mod ghost;

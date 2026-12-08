@@ -98,6 +98,28 @@ pub struct Config {
     pub now_playing_bar: bool,
     /// Keep showing it while paused (off: only while something plays).
     pub now_playing_paused: bool,
+    /// The playing app's logo on the corner of the album art.
+    pub now_playing_app_icon: bool,
+    /// Where the widgets sit: "left:music", "right:weather"… (left or right of the apps).
+    pub widget_order: Vec<String>,
+    /// Widths the widgets were sized to (100%-scale pixels); a widget not listed fits its content.
+    pub widget_widths: std::collections::HashMap<String, f32>,
+    /// Weather widget: on, the city, and °F instead of °C.
+    pub weather: bool,
+    pub weather_city: String,
+    pub weather_fahrenheit: bool,
+    /// Resources widget: on, and what it shows.
+    pub resources: bool,
+    pub resources_cpu: bool,
+    pub resources_memory: bool,
+    pub resources_gpu: bool,
+    pub resources_network: bool,
+    /// Stocks widget: on, and the symbols it follows ("AAPL, MSFT").
+    pub stocks: bool,
+    pub stocks_symbols: String,
+    /// Notifications widget: on, and showing the newest notification's text.
+    pub notices: bool,
+    pub notices_text: bool,
     /// How long the mouse rests on the clock or a tray icon before its label shows, in ms.
     pub tip_delay_ms: u32,
     /// Icons drawn for "light" or "dark", or "auto" (whatever Windows uses).
@@ -184,6 +206,21 @@ impl Default for Config {
             now_playing_controls: true,
             now_playing_bar: true,
             now_playing_paused: true,
+            now_playing_app_icon: true,
+            widget_order: vec!["left:music".into()],
+            widget_widths: Default::default(),
+            weather: false,
+            weather_city: String::new(),
+            weather_fahrenheit: false,
+            resources: false,
+            resources_cpu: true,
+            resources_memory: true,
+            resources_gpu: false,
+            resources_network: false,
+            stocks: false,
+            stocks_symbols: "AAPL, MSFT".into(),
+            notices: false,
+            notices_text: false,
             tip_delay_ms: 500,
             icon_theme: "auto".into(),
             qs_brightness: true,
@@ -661,6 +698,19 @@ SETTINGS
   now_playing_bar    true/false (default true): a thin bar showing how far through the song it is.
   now_playing_paused true/false (default true): keep showing it while paused (false: only
                      while something plays).
+  now_playing_app_icon true/false (default true): the playing app's logo on the album art.
+  widget_order       Where the widgets sit and in what order, e.g. ["left:music", "right:weather"].
+                     left = left of the apps, right = right of them (before the clock).
+                     Easier: drag widgets on the dock.
+  widget_widths      Widths you sized widgets to, e.g. {"music": 260}. Leave a widget out to fit
+                     its content. Easier: drag a widget's outer edge.
+  weather            true/false (default false): weather widget. weather_city = your city,
+                     weather_fahrenheit = true for °F.
+  resources          true/false (default false): CPU and memory widget. resources_cpu,
+                     resources_memory, resources_gpu, resources_network choose what it shows.
+  stocks             true/false (default false): stocks widget. stocks_symbols = "AAPL, MSFT".
+  notices            true/false (default false): notifications widget. notices_text = true to
+                     show the newest notification's text.
   tip_delay_ms       How long to rest the mouse on the clock or a tray icon before its label
                      shows, in ms. 500 = default, 0 = straight away.
   qs_brightness      true/false: brightness sliders in Quick Settings (for screens that allow it).
