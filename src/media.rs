@@ -140,11 +140,40 @@ fn look() {
             }
         }
     }
+    let mut now = now;
     if let Ok(mut n) = NOW.lock() {
-        *n = now;
+        // Some apps (Zen, Firefox) go back to saying a song is 0 s long, e.g. after pause and
+        // play: keep what they said before for the same song, moved on to where it is now.
+        if let (Some(new), Some(old)) = (now.as_mut(), n.as_ref()) {
+            let same = new.app == old.app && new.title == old.title && new.artist == old.artist;
+            if same && new.length < 1.0 {
+                if let Some((at, _)) = old.progress() {
+                    new.length = old.length;
+                    new.position = at as f64 * old.length;
+                    new.at = Some(std::time::Instant::now());
+                }
+            }
+        }
+        n.clone_from(&now);
     }
     notify();
+    // Playing, but the app hasn't said how long the song is: ask again every 2 s until it does.
+    if now.as_ref().is_some_and(|n| n.playing && n.length < 1.0) && !ASKING.swap(true, Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            for _ in 0..300 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if !current().is_some_and(|n| n.playing && n.length < 1.0) {
+                    break;
+                }
+                look();
+            }
+            ASKING.store(false, Ordering::Relaxed);
+        });
+    }
 }
+
+/// Asking every 2 s for a song's length (see `look`).
+static ASKING: AtomicBool = AtomicBool::new(false);
 
 /// The song last seen (app, title, artist, playing), to notice a new one.
 static LAST_SONG: Mutex<Option<String>> = Mutex::new(None);
