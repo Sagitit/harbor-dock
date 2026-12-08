@@ -497,6 +497,83 @@ fn start_session(pool: &Direct3D11CaptureFramePool, item: &GraphicsCaptureItem) 
     Ok(session)
 }
 
+/// Keeps Windows' own blur behind the dock steady (the other glass looks, not liquid).
+///
+/// On some PCs Windows sometimes shows what's behind the dock in a way its blur can't see
+/// (hardware overlays), and the glass flickers between blurred and see-through, e.g. as a menu
+/// opens. While anything copies the screen Windows never does that, so this copies it too
+/// (small, and every picture is thrown away) while the dock shows. The dock isn't left out of
+/// screenshots for it.
+pub struct Keeper {
+    monitor: HMONITOR,
+    item: GraphicsCaptureItem,
+    device: IDirect3DDevice,
+    run: Option<(Direct3D11CaptureFramePool, GraphicsCaptureSession)>,
+}
+
+impl Keeper {
+    pub fn new(hwnd: HWND) -> Result<Keeper> {
+        unsafe {
+            let mut d3d = None;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)?;
+            let d3d: ID3D11Device = d3d.ok_or_else(|| Error::from(E_FAIL))?;
+            if let Ok(mt) = d3d.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            let dxgi: IDXGIDevice = d3d.cast()?;
+            let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let item = factory_interop()?.CreateForMonitor(monitor)?;
+            Ok(Keeper { monitor, item, device, run: None })
+        }
+    }
+
+    /// Copies the display `hwnd` is on.
+    pub fn on_display_of(&self, hwnd: HWND) -> bool {
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == self.monitor }
+    }
+
+    /// Copying while the dock shows; stopped while it's tucked away or hidden.
+    pub fn set_running(&mut self, on: bool) {
+        if !on {
+            if let Some((pool, session)) = self.run.take() {
+                let _ = session.Close();
+                let _ = pool.Close();
+            }
+            return;
+        }
+        if self.run.is_some() {
+            return;
+        }
+        let start = || -> Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
+            // A tiny picture: only the copying matters, not what's copied.
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, SizeInt32 { Width: 16, Height: 16 })?;
+            pool.FrameArrived(&TypedEventHandler::new(|p: &Option<Direct3D11CaptureFramePool>, _| {
+                if let Some(p) = p {
+                    while let Ok(frame) = p.TryGetNextFrame() {
+                        let _ = frame.Close();
+                    }
+                }
+                Ok(())
+            }))?;
+            match start_session(&pool, &self.item) {
+                Ok(session) => Ok((pool, session)),
+                Err(e) => {
+                    let _ = pool.Close();
+                    Err(e)
+                }
+            }
+        };
+        self.run = start().inspect_err(|e| crate::health::log(&format!("steady blur couldn't start: {}", e.message()))).ok();
+    }
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.set_running(false);
+    }
+}
+
 /// A pop-up showing liquid glass is open or about to open (it needs the capture running).
 pub fn popups_showing() -> bool {
     AREAS.with(|a| a.borrow().values().any(|a| a.wanted.get() || unsafe { IsWindowVisible(a.hwnd) }.as_bool()))
