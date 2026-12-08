@@ -73,8 +73,9 @@ static MANAGER: Mutex<Option<GlobalSystemMediaTransportControlsSessionManager>> 
 static WATCHED: Mutex<Option<(GlobalSystemMediaTransportControlsSession, [EventRegistrationToken; 3])>> = Mutex::new(None);
 /// One look at a time (Windows' events come on several threads).
 static LOOKING: Mutex<()> = Mutex::new(());
-/// The art last read, and which song it's for (read again only when the song changes).
-static ART: Mutex<Option<(String, Art)>> = Mutex::new(None);
+/// The art last read, which song it's for, and when that song was first seen (its art is read
+/// again for a few seconds after that, then kept).
+static ART: Mutex<Option<(String, Art, std::time::Instant)>> = Mutex::new(None);
 
 /// What's playing now, if anything.
 pub fn current() -> Option<Now> {
@@ -124,14 +125,14 @@ fn look() {
     watch(session.as_ref());
     let now = session.and_then(|s| read(&s).ok());
     // A new song (or play/pause): apps (browsers above all) often say how long it is and where it is a moment
-    // after its name, without saying they did. Look again shortly, twice.
+    // after its name, without saying they did. Look again shortly (0.4, 1.2 and 4.2 s on).
     let song = now.as_ref().map(|n| format!("{}|{}|{}|{}", n.app, n.title, n.artist, n.playing));
     if let Ok(mut last) = LAST_SONG.lock() {
         if *last != song {
             last.clone_from(&song);
             if song.is_some() {
                 std::thread::spawn(|| {
-                    for wait in [1200, 3000] {
+                    for wait in [400, 800, 3000] {
                         std::thread::sleep(std::time::Duration::from_millis(wait));
                         look();
                     }
@@ -191,17 +192,30 @@ fn read(s: &GlobalSystemMediaTransportControlsSession) -> Result<Now> {
     let app = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
     let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
     let (position, length) = timeline(s, playing).unwrap_or((0.0, 0.0));
-    // The art: read again only for another song (and tried again while there's none: apps
-    // often give it a moment after the title).
+    // The art. Apps often change the song's name first and its cover a moment later, so for a
+    // few seconds after a song starts it's read again each look; then it's kept.
     let song = format!("{app}|{title}|{artist}");
-    let known = ART.lock().ok().and_then(|a| a.as_ref().filter(|(k, _)| *k == song).map(|(_, art)| art.clone()));
-    let art = known.or_else(|| {
-        let art = props.Thumbnail().ok().and_then(|t| decode(&t).ok()).map(Arc::new)?;
-        if let Ok(mut a) = ART.lock() {
-            *a = Some((song.clone(), art.clone()));
+    let cached = ART.lock().ok().and_then(|a| a.as_ref().filter(|(k, _, _)| *k == song).map(|(_, art, seen)| (art.clone(), *seen)));
+    let settled = cached.as_ref().is_some_and(|(_, seen)| seen.elapsed().as_secs() >= 6);
+    let art = if settled {
+        cached.map(|(art, _)| art)
+    } else {
+        let seen = cached.as_ref().map_or_else(std::time::Instant::now, |(_, seen)| *seen);
+        match props.Thumbnail().ok().and_then(|t| decode(&t).ok()) {
+            Some(px) => {
+                // The same picture as before: keep it (nothing to draw again).
+                let art = match cached {
+                    Some((old, _)) if *old == px => old,
+                    _ => Arc::new(px),
+                };
+                if let Ok(mut a) = ART.lock() {
+                    *a = Some((song.clone(), art.clone(), seen));
+                }
+                Some(art)
+            }
+            None => cached.map(|(art, _)| art),
         }
-        Some(art)
-    });
+    };
     Ok(Now {
         title,
         artist,

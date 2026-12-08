@@ -967,7 +967,7 @@ impl Gfx {
         let bar = look.bar.then(|| {
             let bh = (3.0 * s).round().max(2.0);
             let bottom = if a > 0.0 { art_top + a - 1.0 * s } else { (h / 2.0 + 18.0 * s).round() };
-            let right = if look.controls { x - 8.0 * s } else { song_right - 2.0 * s };
+            let right = song_right - 6.0 * s;
             [tx, (bottom - bh).round(), right, (bottom - bh).round() + bh]
         });
         // The text and the buttons sit in the middle of what's above the bar.
@@ -994,18 +994,28 @@ impl Gfx {
                 let v = if look.ink { 0.0 } else { 1.0 };
                 let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: v, g: v, b: v, a }, None);
                 let mid = oy + place.mid;
+                // The buttons sit in the middle, top to bottom.
+                let bmid = oy + h / 2.0;
                 // Hover: a soft pill behind the song, a circle behind a button.
                 let works = |i: usize| i == 0 || look.enabled[i - 1];
                 if let Some(i) = look.hover.filter(|&i| works(i)) {
                     let a = if look.pressed == look.hover { 0.05 } else { 0.09 };
                     let z = zones[i];
                     let rect = if i == 0 {
-                        let pill_h = (h - 12.0 * s).min(46.0 * s);
-                        let top = oy + (h - pill_h) / 2.0;
-                        D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: ox + z[0], top, right: ox + z[1], bottom: top + pill_h }, radiusX: 8.0 * s, radiusY: 8.0 * s }
+                        // Around everything the song shows (art, text, bar), with an even margin.
+                        let m = 5.0 * s;
+                        let (top, bottom) = if place.art[2] > 0.0 {
+                            (place.art[1] - m, place.art[1] + place.art[2] + m)
+                        } else {
+                            (place.mid - 19.0 * s, place.bar.map_or(place.mid + 19.0 * s, |b| b[3] + m))
+                        };
+                        let (top, bottom) = (oy + top.max(3.0 * s), oy + bottom.min(h - 3.0 * s));
+                        let left = if place.art[2] > 0.0 { place.art[0] - m } else { z[0] };
+                        let r = 6.0 * s + m;
+                        D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: ox + left, top, right: ox + z[1], bottom }, radiusX: r, radiusY: r }
                     } else {
                         let (cx, r) = (ox + (z[0] + z[1]) / 2.0, 14.0 * s);
-                        D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - r, top: mid - r, right: cx + r, bottom: mid + r }, radiusX: r, radiusY: r }
+                        D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - r, top: bmid - r, right: cx + r, bottom: bmid + r }, radiusX: r, radiusY: r }
                     };
                     ctx.FillRoundedRectangle(&rect, &brush(a)?);
                 }
@@ -1084,16 +1094,16 @@ impl Gfx {
                         let ink = brush(if look.enabled[i] { 0.96 } else { 0.3 })?;
                         let cx = ox + (z[0] + z[1]) / 2.0;
                         let shapes: Vec<ID2D1PathGeometry> = match i {
-                            0 => vec![tri(cx, cx - 8.5 * s, mid, 5.8 * s)?, tri(cx + 8.5 * s, cx, mid, 5.8 * s)?],
-                            2 => vec![tri(cx - 8.5 * s, cx, mid, 5.8 * s)?, tri(cx, cx + 8.5 * s, mid, 5.8 * s)?],
+                            0 => vec![tri(cx, cx - 8.5 * s, bmid, 5.8 * s)?, tri(cx + 8.5 * s, cx, bmid, 5.8 * s)?],
+                            2 => vec![tri(cx - 8.5 * s, cx, bmid, 5.8 * s)?, tri(cx, cx + 8.5 * s, bmid, 5.8 * s)?],
                             _ if look.playing => {
                                 for dx in [-4.75 * s, 1.75 * s] {
-                                    let bar = D2D_RECT_F { left: cx + dx, top: mid - 7.0 * s, right: cx + dx + 3.5 * s, bottom: mid + 7.0 * s };
+                                    let bar = D2D_RECT_F { left: cx + dx, top: bmid - 7.0 * s, right: cx + dx + 3.5 * s, bottom: bmid + 7.0 * s };
                                     ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: 1.2 * s, radiusY: 1.2 * s }, &ink);
                                 }
                                 vec![]
                             }
-                            _ => vec![tri(cx - 4.5 * s, cx + 7.5 * s, mid, 7.5 * s)?],
+                            _ => vec![tri(cx - 4.5 * s, cx + 7.5 * s, bmid, 7.5 * s)?],
                         };
                         for g in shapes {
                             ctx.FillGeometry(&g, &ink, None::<&ID2D1Brush>);
