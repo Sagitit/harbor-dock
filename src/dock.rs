@@ -181,8 +181,6 @@ pub struct Dock {
     g: Option<CompositionPropertySet>,
     /// Liquid glass's live copy of the screen behind the dock (only while that theme is on).
     liquid: Option<crate::liquid::Liquid>,
-    /// Keeps Windows' blur steady behind the other glass looks (see `liquid::Keeper`).
-    keeper: Option<crate::liquid::Keeper>,
     h: f32,
     pl: f32,
     pr: f32,
@@ -269,7 +267,6 @@ impl Dock {
             label_anims: None,
             g: None,
             liquid: None,
-            keeper: None,
             h: 0.0,
             pl: 0.0,
             pr: 0.0,
@@ -399,18 +396,6 @@ impl Dock {
         } else {
             self.liquid = None;
         }
-        // The other glass looks use Windows' blur: keep it from flickering (Steady blur).
-        let look = self.cfg.glass();
-        if !look.liquid && look.blur && self.cfg.steady_blur {
-            // (A dock moved to another display copies that one.)
-            if self.keeper.as_ref().is_none_or(|k| !k.on_display_of(self.hwnd)) {
-                self.keeper = None;
-                self.keeper = crate::liquid::Keeper::new(self.hwnd).inspect_err(|e| crate::health::log(&format!("steady blur couldn't start: {}", e.message()))).ok();
-            }
-        } else {
-            self.keeper = None;
-        }
-        self.sync_liquid();
         self.items.clear();
         self.label_for = None;
         self.hovering = false;
@@ -3319,10 +3304,6 @@ impl Dock {
         let paused = (self.stowed || self.hidden) && !crate::liquid::popups_showing();
         if let Some(l) = self.liquid.as_mut() {
             l.set_paused(paused);
-        }
-        let showing = !(self.stowed || self.hidden);
-        if let Some(k) = self.keeper.as_mut() {
-            k.set_running(showing);
         }
     }
 

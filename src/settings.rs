@@ -510,7 +510,6 @@ impl Settings {
             "hide_taskbar" => c.hide_taskbar,
             "magic_lamp" => c.magic_lamp,
             "oled_care" => c.oled_care,
-            "steady_blur" => c.steady_blur,
             "auto_update" => c.auto_update,
             "bounce_on_launch" => c.bounce_on_launch,
             "only_this_display_apps" => c.only_this_display_apps,
@@ -545,7 +544,6 @@ impl Settings {
             "hide_taskbar" => c.hide_taskbar = v,
             "magic_lamp" => c.magic_lamp = v,
             "oled_care" => c.oled_care = v,
-            "steady_blur" => c.steady_blur = v,
             "auto_update" => c.auto_update = v,
             "bounce_on_launch" => c.bounce_on_launch = v,
             "only_this_display_apps" => c.only_this_display_apps = v,
@@ -786,7 +784,6 @@ impl Settings {
                 c.indicator_color = d.indicator_color;
                 c.background_color = d.background_color;
                 c.background_blur = d.background_blur;
-                c.steady_blur = d.steady_blur;
                 c.border_color = d.border_color;
                 c.corner_radius = d.corner_radius;
                 c.spacing = d.spacing;
@@ -921,10 +918,6 @@ impl Settings {
                                 ..row("indicator_color", "\u{E790}", "Mark colour", "", Choice(choices(&MARK_COLORS, &self.get_choice("indicator_color"))))
                             },
                             row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock. Liquid glass bends it, and doesn't show in screenshots", Choice(backgrounds)),
-                            Row {
-                                enabled: { let g = self.cfg.glass(); g.blur && !g.liquid },
-                                ..row("steady_blur", "\u{E7B3}", "Steady blur", "Stops the glass flickering to see-through on some PCs (e.g. as a menu opens)", Toggle)
-                            },
                             Row {
                                 enabled: self.cfg.background_color.trim().starts_with('#'),
                                 ..row(

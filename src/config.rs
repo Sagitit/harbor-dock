@@ -24,9 +24,6 @@ pub struct Config {
     pub bottom_margin: f32,
     /// Blur whatever is behind the dock (frosted glass look).
     pub background_blur: bool,
-    /// Keep the blur steady: on some PCs Windows' blur flickers to see-through (e.g. as a menu
-    /// opens). Copying the screen while the dock shows stops that. Not for liquid glass.
-    pub steady_blur: bool,
     /// Dock background colour as #RRGGBBAA (AA = opacity, 00 to FF).
     pub background_color: String,
     /// Thin outline around the dock, #RRGGBBAA.
@@ -150,7 +147,6 @@ impl Default for Config {
             corner_radius: 20.0,
             bottom_margin: 8.0,
             background_blur: true,
-            steady_blur: true,
             background_color: "#1C1C1E66".into(),
             border_color: "#FFFFFF2E".into(),
             indicator_color: "#FFFFFFE0".into(),
@@ -558,8 +554,6 @@ SETTINGS
   corner_radius      Roundness of the dock corners. 0 = square.
   bottom_margin      Gap between the dock and the bottom of the screen.
   background_blur    true = frosted glass, false = plain colour.
-  steady_blur        true/false (default true): keep the blur from flickering to see-through
-                     on PCs where it does (the dock copies the screen while it shows).
   background_color   Colour as #RRGGBBAA. The last two digits are opacity (00 clear, FF solid).
                      Dark glass: #1C1C1E66   Light glass: #F2F2F799   Solid black: #000000FF
                      Or a word: "system" (dark or light glass, following Windows) or "liquid".
