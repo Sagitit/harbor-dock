@@ -194,6 +194,15 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let (x, y) = lparam_point(lp);
             with_dock(hwnd, |d| d.on_mouse_move(x, y))
         }
+        // On a widget's edge: the left-right arrows (drag to make it wider or narrower).
+        WM_SETCURSOR if crate::dock::grip_cursor() && (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            unsafe {
+                if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+                    SetCursor(c);
+                }
+            }
+            return LRESULT(1);
+        }
         WM_MOUSELEAVE => {
             // Busy (a menu open, an app starting): check again shortly rather than lose it.
             if !with_dock(hwnd, |d| d.on_mouse_leave()) {

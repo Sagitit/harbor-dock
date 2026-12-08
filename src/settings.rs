@@ -339,6 +339,25 @@ fn with<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
     })
 }
 
+/// The Widgets page (for "Widget settings…" on a widget's menu).
+pub const WIDGETS_PAGE: usize = 6;
+
+/// Opens the settings window on page `page`.
+pub fn open_on(engine: &Rc<Engine>, page: usize) {
+    open(engine);
+    with(|s| {
+        if s.page != page && page < PAGES.len() {
+            s.page = page;
+            s.scroll = 0.0;
+            s.scroll_to = 0.0;
+            s.indicator = s.nav_rect(page).top + 10.0 * s.s;
+            s.enter_page();
+            s.start_anim();
+            s.draw();
+        }
+    });
+}
+
 /// Opens the settings window, or brings it to the front if it's already open.
 pub fn open(engine: &Rc<Engine>) {
     if let Some(h) = WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|s| s.hwnd))) {

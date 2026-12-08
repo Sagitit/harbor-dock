@@ -30,6 +30,9 @@ pub struct Ctx<'a> {
 pub struct Drawn {
     pub w: f32,
     pub zones: Vec<[f32; 2]>,
+    /// How narrow and how wide it can be made (resizing), its own pixels.
+    pub min: f32,
+    pub max: f32,
 }
 
 /// One kind of widget: what it shows and what it does. Its place on the dock, glass, hover
@@ -132,6 +135,11 @@ pub fn order(cfg: &Config) -> Vec<(Strip, WidgetId)> {
     out
 }
 
+/// The order as it's saved (`widget_order`): "left:music", "right:weather"…
+pub fn order_entries(order: &[(Strip, WidgetId)]) -> Vec<String> {
+    order.iter().map(|(strip, id)| format!("{}:{}", if *strip == Strip::Right { "right" } else { "left" }, id.key())).collect()
+}
+
 /// A widget to lay out: the width it wants and the narrowest it can be drawn (screen pixels).
 #[derive(Clone, Copy, Debug)]
 pub struct StripItem {
@@ -222,6 +230,17 @@ pub fn fit(left: &[StripItem], right: &[StripItem], apps_w: f32, tray_w: f32, ga
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn order_entries_round_trip() {
+        let mut c = Config::default();
+        c.weather = true;
+        c.stocks = true;
+        let want = vec![(Strip::Right, WidgetId::Weather), (Strip::Left, WidgetId::Music), (Strip::Right, WidgetId::Stocks)];
+        c.widget_order = order_entries(&want);
+        assert_eq!(c.widget_order[0], "right:weather");
+        assert_eq!(order(&c), want);
+    }
 
     #[test]
     fn order_default_is_music_left() {

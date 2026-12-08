@@ -917,6 +917,8 @@ pub struct MusicLook<'a> {
     /// The track of the bar showing how far through the song it is (its fill is the dock's,
     /// so it moves without drawing this again).
     pub bar: bool,
+    /// How wide it was made (None: as wide as the song needs).
+    pub width: Option<f32>,
     /// Zone under the mouse / held down: 0 the song, 1-3 the buttons.
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
@@ -927,6 +929,8 @@ pub struct MusicLook<'a> {
 /// Where everything on the now-playing island goes, in its own pixels.
 pub struct MusicPlace {
     pub w: f32,
+    /// The narrowest it can be drawn (just the picture and the buttons).
+    pub min: f32,
     /// Each zone's [left, right]: the song, then previous, play/pause and next.
     pub zones: Vec<[f32; 2]>,
     /// The album art's square: left, top, side (side 0: none).
@@ -948,10 +952,19 @@ impl Gfx {
             let f = if bold { w!("Segoe UI Variable Display") } else { w!("Segoe UI Variable Text") };
             self.text_size(t, f, size * s).map_or(0.0, |m| m.0)
         };
-        // Wide enough for most names, and never so narrow it looks squeezed.
-        let text_w = (measure(look.title, 12.5, true) + 4.0 * s).max(measure(look.artist, 11.5, false) + 2.0 * s).ceil().clamp(96.0 * s, 190.0 * s);
+        // Wide enough for most names, and never so narrow it looks squeezed; or as wide as
+        // it was made (narrow: just the picture and the buttons).
         let tx = if a > 0.0 { pad + 4.0 * s + a + 10.0 * s } else { pad + 8.0 * s };
-        let song_right = tx + text_w + 6.0 * s;
+        let buttons = if look.controls { 2.0 * s + 3.0 * 32.0 * s } else { 0.0 };
+        let text_w = match look.width {
+            Some(w) => {
+                let room = (w - tx - 6.0 * s - buttons - pad).floor();
+                if room < 40.0 * s { 0.0 } else { room }
+            }
+            None => (measure(look.title, 12.5, true) + 4.0 * s).max(measure(look.artist, 11.5, false) + 2.0 * s).ceil().clamp(96.0 * s, 190.0 * s),
+        };
+        let song_right = if text_w > 0.0 { tx + text_w + 6.0 * s } else if a > 0.0 { pad + 4.0 * s + a + 4.0 * s } else { pad + 8.0 * s };
+        let min = ((if a > 0.0 { pad + 4.0 * s + a + 4.0 * s } else { pad + 8.0 * s }) + buttons + pad).ceil();
         let mut zones = vec![[pad, song_right]];
         let mut x = song_right;
         if look.controls {
@@ -964,7 +977,7 @@ impl Gfx {
         }
         let w = (x + pad).ceil();
         // The bar along the bottom of the text and the buttons, level with the art's bottom.
-        let bar = look.bar.then(|| {
+        let bar = (look.bar && text_w > 0.0).then(|| {
             let bh = (3.0 * s).round().max(2.0);
             let bottom = if a > 0.0 { art_top + a - 1.0 * s } else { (h / 2.0 + 18.0 * s).round() };
             let right = song_right - 6.0 * s;
@@ -975,7 +988,7 @@ impl Gfx {
             Some(b) => ((if a > 0.0 { art_top } else { (h / 2.0 - 18.0 * s).round() }) + b[1] - 2.0 * s) / 2.0,
             None => h / 2.0,
         };
-        MusicPlace { w, zones, art: [pad + 4.0 * s, art_top, a], text: [tx, song_right - 6.0 * s], mid, bar }
+        MusicPlace { w, min, zones, art: [pad + 4.0 * s, art_top, a], text: [tx, song_right - 6.0 * s], mid, bar }
     }
 
     pub fn draw_music(&self, surface: &CompositionDrawingSurface, look: &MusicLook, h: f32, s: f32) -> Result<MusicPlace> {
@@ -1066,17 +1079,19 @@ impl Gfx {
                     ctx.DrawRoundedRectangle(&edge, &ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }, None)?, 1.0, None);
                 }
                 // The song and the artist, one above the other.
-                let (left, right) = (ox + place.text[0], ox + place.text[1]);
-                let title_f = format(w!("Segoe UI Variable Display"), 12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
-                let artist_f = format(w!("Segoe UI Variable Text"), 11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, false)?;
-                let both = !look.artist.is_empty();
-                let title_box = if both { D2D_RECT_F { left, top: mid - 17.0 * s, right, bottom: mid + 0.5 * s } } else { D2D_RECT_F { left, top: mid - 10.0 * s, right, bottom: mid + 10.0 * s } };
-                let t: Vec<u16> = look.title.encode_utf16().collect();
-                ctx.DrawText(&t, &title_f, &title_box, &brush(0.96)?, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                if both {
-                    let t: Vec<u16> = look.artist.encode_utf16().collect();
-                    let r = D2D_RECT_F { left, top: mid + 0.5 * s, right, bottom: mid + 17.0 * s };
-                    ctx.DrawText(&t, &artist_f, &r, &brush(0.62)?, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                if place.text[1] > place.text[0] {
+                    let (left, right) = (ox + place.text[0], ox + place.text[1]);
+                    let title_f = format(w!("Segoe UI Variable Display"), 12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+                    let artist_f = format(w!("Segoe UI Variable Text"), 11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+                    let both = !look.artist.is_empty();
+                    let title_box = if both { D2D_RECT_F { left, top: mid - 17.0 * s, right, bottom: mid + 0.5 * s } } else { D2D_RECT_F { left, top: mid - 10.0 * s, right, bottom: mid + 10.0 * s } };
+                    let t: Vec<u16> = look.title.encode_utf16().collect();
+                    ctx.DrawText(&t, &title_f, &title_box, &brush(0.96)?, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    if both {
+                        let t: Vec<u16> = look.artist.encode_utf16().collect();
+                        let r = D2D_RECT_F { left, top: mid + 0.5 * s, right, bottom: mid + 17.0 * s };
+                        ctx.DrawText(&t, &artist_f, &r, &brush(0.62)?, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    }
                 }
                 // Previous, play/pause, next: solid, softly rounded shapes.
                 if look.controls {

@@ -251,8 +251,8 @@ pub struct Dock {
     widgets: Vec<crate::widgets::slot::WidgetSlot>,
     /// Numbers for new widget slots' live values.
     slot_seq: u32,
-    /// A widget held down: which, and whether it took the drag itself (a slider).
-    widget_held: Option<(usize, bool)>,
+    /// A widget held down, and what the mouse is doing with it.
+    widget_held: Option<Held>,
     sys: crate::status::State,
 }
 
@@ -1175,6 +1175,7 @@ impl Dock {
                 set(&g, &w.mag_name(), mag_l);
             }
         }
+        self.pin_moving();
         if let Some(st) = self.status.as_mut() {
             if st.tl.is_nan() {
                 snap(&g, "TL", &mut st.tl, rest.status_left.round());
@@ -1210,7 +1211,8 @@ impl Dock {
         // A panel or menu opened from the dock (calendar, hidden icons, a tray icon's menu…) is what you're
         // looking at now: no labels behind it.
         let panel_open = crate::calendar::is_open() || crate::overflow::is_open() || crate::quick::is_open() || crate::menu::is_open();
-        let active = self.hovering && !self.preview_visible() && !panel_open;
+        let busy = matches!(self.widget_held, Some(Held::Move { .. } | Held::Resize { .. }));
+        let active = self.hovering && !self.preview_visible() && !panel_open && !busy;
         // (identity, text, centre x, top of what it labels)
         let target = if !active {
             None
@@ -1566,7 +1568,7 @@ impl Dock {
     // ---------------------------------------------------------------- mouse
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
-        if self.widget_drag_move(x) {
+        if self.widget_drag_move(x, y) {
             return;
         }
         if self.tray_drag_move(x, y) {
@@ -1917,6 +1919,7 @@ impl Dock {
 
     /// Capture lost mid-drag (e.g. Alt+Tab): put everything back.
     pub fn cancel_drag(&mut self) {
+        self.widget_lost_mouse();
         if let Some((_, _, true)) = self.status.as_mut().and_then(|s| s.tray_drag.take()) {
             if let Some(st) = self.status.as_mut() {
                 st.tray_gap = None;
@@ -2031,6 +2034,9 @@ impl Dock {
 
     pub fn on_click(&mut self, x: f32, y: f32, button: u32) {
         let hit = self.hit(x, y);
+        if hit.is_none() && button == WM_RBUTTONUP && self.widget_menu(x, y) {
+            return;
+        }
         if hit.is_none() && button == WM_RBUTTONUP && self.status_click(x, y, true) {
             return;
         }
@@ -2638,6 +2644,30 @@ pub fn register_app() {
 
 // -------------------------------------------------------------------- widgets
 
+/// A widget held down with the left button.
+#[derive(Clone)]
+enum Held {
+    /// Pressed on part of it; not moved yet (a click, or a move after 6 px).
+    Press { i: usize, x0: f32, dx: f32 },
+    /// A slider in it has the drag.
+    Slider(usize),
+    /// Being moved: its slot, the mouse's distance from its left edge, where its left edge
+    /// is now, and the order before (to put back).
+    Move { n: u32, dx: f32, left: f32, before: Vec<(crate::widgets::Strip, crate::widgets::WidgetId)> },
+    /// Being made wider or narrower: which, and the mouse x and its width at the start.
+    Resize { i: usize, x0: f32, w0: f32 },
+}
+
+thread_local! {
+    /// The mouse is on a widget's edge (or resizing one): the left-right arrows.
+    static GRIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the dock's pointer should be the left-right arrows (WM_SETCURSOR).
+pub fn grip_cursor() -> bool {
+    GRIP.with(|g| g.get())
+}
+
 /// What a widget is drawn with: sized with the dock, like the clock.
 fn widget_ctx<'a>(gfx: &'a Gfx, cfg: &'a Config, m: &Metrics, c: &'a Compositor, hover: Option<usize>, pressed: Option<usize>, width: Option<f32>) -> crate::widgets::Ctx<'a> {
     let k = ((cfg.icon_size + 2.0 * cfg.padding) / (52.0 + 2.0 * 9.0)).clamp(0.6, 1.4);
@@ -2648,6 +2678,15 @@ impl Dock {
     /// What the widgets show changed (or the settings did): bring the ones that should show,
     /// in their places, and take the rest away.
     pub fn widgets_changed(&mut self) {
+        // Mid-move or mid-resize: only what they show changes now; the rest when let go.
+        if matches!(self.widget_held, Some(Held::Move { .. } | Held::Resize { .. })) {
+            for i in 0..self.widgets.len() {
+                self.widgets[i].widget.update(&self.cfg);
+                self.redraw_widget(i);
+            }
+            self.pin_moving();
+            return;
+        }
         let order = crate::widgets::order(&self.cfg);
         let mut old = std::mem::take(&mut self.widgets);
         let mut changed = false;
@@ -2733,7 +2772,7 @@ impl Dock {
             sprite,
             surface,
             drawn: String::new(),
-            state: crate::widgets::slot::SlotState { drag_dx: None, w: 0.0 },
+            state: crate::widgets::slot::SlotState { drag_dx: None, w: 0.0, min: 0.0, max: 0.0 },
             zones: Vec::new(),
             hover: None,
             pressed: None,
@@ -2765,6 +2804,8 @@ impl Dock {
                 slot.drawn = key;
                 let _ = slot.sprite.SetSize(v2(drawn.w.ceil(), ctx.h));
                 slot.zones = drawn.zones;
+                slot.state.min = drawn.min;
+                slot.state.max = drawn.max;
                 grew = (drawn.w - slot.state.w).abs() > 0.5;
                 slot.state.redrawn(drawn.w);
                 if let Some(g) = self.g.as_ref() {
@@ -2824,22 +2865,27 @@ impl Dock {
         }
     }
 
-    /// Left button pressed on a widget: show it pressed, or let it take the drag (a slider).
-    /// False if not on one.
+    /// Left button pressed on a widget: by its outer edge, resize it; on a slider, let the
+    /// widget take the drag; anywhere else, show the part pressed (a click, or a move once the
+    /// mouse goes 6 px). False if not on one.
     fn widget_press(&mut self, x: f32, y: f32) -> bool {
         let Some((i, zone)) = self.widget_at(x, y) else { return false };
         let m = self.metrics();
         let c = self.gfx.compositor.clone();
         let s = widget_ctx(&self.gfx, &self.cfg, &m, &c, None, None, None).s;
         let left = self.layout.widget_left[i];
-        if self.widgets[i].widget.on_press(x - left, y - (m.win_h - m.plate_h), s) {
-            self.widget_held = Some((i, true));
-            unsafe {
-                SetCapture(self.hwnd);
-            }
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+        if self.on_grip(x, y) == Some(i) {
+            self.widget_held = Some(Held::Resize { i, x0: x, w0: self.widgets[i].state.w });
             return true;
         }
-        self.widget_held = Some((i, false));
+        if self.widgets[i].widget.on_press(x - left, y - (m.win_h - m.plate_h), s) {
+            self.widget_held = Some(Held::Slider(i));
+            return true;
+        }
+        self.widget_held = Some(Held::Press { i, x0: x, dx: x - left });
         self.widgets[i].pressed = zone;
         if self.redraw_widget(i) {
             self.relayout_islands();
@@ -2847,36 +2893,274 @@ impl Dock {
         true
     }
 
-    /// The mouse moved while a widget took the drag. True while it has it.
-    fn widget_drag_move(&mut self, x: f32) -> bool {
-        let Some((i, true)) = self.widget_held else { return false };
-        let left = self.layout.widget_left.get(i).copied().unwrap_or(0.0);
-        if let Some(w) = self.widgets.get_mut(i) {
-            w.widget.on_drag(x - left);
+    /// The widget whose outer edge (the one away from the apps) is under (x, y), give or take
+    /// 6 px: dragging it there makes the widget wider or narrower.
+    fn on_grip(&self, x: f32, y: f32) -> Option<usize> {
+        let m = self.metrics();
+        if !self.hovering || y < m.win_h - m.plate_h || y > m.win_h {
+            return None;
+        }
+        let reach = 6.0 * m.s;
+        self.widgets.iter().enumerate().find_map(|(i, w)| {
+            let left = *self.layout.widget_left.get(i)?;
+            if left.is_nan() || w.state.max <= w.state.min {
+                return None;
+            }
+            let edge = if w.strip == crate::widgets::Strip::Left { left } else { left + w.state.w };
+            ((x - edge).abs() <= reach).then_some(i)
+        })
+    }
+
+    /// The mouse moved with a widget held. True while the widget has the mouse (moving,
+    /// resizing, or its slider).
+    fn widget_drag_move(&mut self, x: f32, y: f32) -> bool {
+        let m = self.metrics();
+        match self.widget_held.clone() {
+            None => {
+                GRIP.with(|g| g.set(self.on_grip(x, y).is_some()));
+                false
+            }
+            Some(Held::Slider(i)) => {
+                let left = self.layout.widget_left.get(i).copied().unwrap_or(0.0);
+                if let Some(w) = self.widgets.get_mut(i) {
+                    w.widget.on_drag(x - left);
+                }
+                true
+            }
+            Some(Held::Press { i, x0, dx }) => {
+                if (x - x0).abs() < 6.0 * m.s || i >= self.widgets.len() {
+                    return false;
+                }
+                // Picked up: it lifts and follows the mouse.
+                let before: Vec<_> = self.widgets.iter().map(|w| (w.strip, w.widget.id())).collect();
+                self.widgets[i].pressed = None;
+                self.widgets[i].hover = None;
+                self.redraw_widget(i);
+                self.lift_widget(i, true);
+                if let Some(l) = &self.label {
+                    let _ = l.SetOpacity(0.0);
+                }
+                self.widget_held = Some(Held::Move { n: self.widgets[i].n, dx, left: x - dx, before });
+                self.widget_move_to(x);
+                true
+            }
+            Some(Held::Move { .. }) => {
+                if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000 != 0 {
+                    self.cancel_widget_move();
+                    return true;
+                }
+                self.widget_move_to(x);
+                true
+            }
+            Some(Held::Resize { i, x0, w0 }) => {
+                GRIP.with(|g| g.set(true));
+                let Some(w) = self.widgets.get(i) else { return true };
+                let width = crate::widgets::slot::resize_width(w0, x - x0, w.strip == crate::widgets::Strip::Left, w.state.min, w.state.max);
+                let key = w.widget.id().key().to_string();
+                self.cfg.widget_widths.insert(key, width / m.s);
+                if self.redraw_widget(i) {
+                    self.relayout_islands();
+                }
+                true
+            }
+        }
+    }
+
+    /// The widget being moved goes with the mouse; the others make room where it would land.
+    fn widget_move_to(&mut self, x: f32) {
+        let Some(Held::Move { n, dx, before, .. }) = self.widget_held.clone() else { return };
+        let left = x - dx;
+        self.widget_held = Some(Held::Move { n, dx, left, before });
+        let Some(i) = self.widgets.iter().position(|w| w.n == n) else { return };
+        let centres = |strip: crate::widgets::Strip| -> Vec<f32> {
+            self.widgets
+                .iter()
+                .enumerate()
+                .filter(|(k, w)| *k != i && w.strip == strip)
+                .filter_map(|(k, w)| self.layout.widget_left.get(k).filter(|l| !l.is_nan()).map(|l| l + w.state.w / 2.0))
+                .collect()
+        };
+        let (strip, at) = crate::widgets::slot::drop_target(
+            &centres(crate::widgets::Strip::Left),
+            &centres(crate::widgets::Strip::Right),
+            self.rest.left,
+            self.rest.right,
+            left + self.widgets[i].state.w / 2.0,
+        );
+        // Where it would go in the whole list: after the `at`th of its new side.
+        let slot = self.widgets.remove(i);
+        let same: Vec<usize> = (0..self.widgets.len()).filter(|&k| self.widgets[k].strip == strip).collect();
+        let to = match same.get(at) {
+            Some(&k) => k,
+            None => same.last().map_or(self.widgets.len(), |&k| k + 1),
+        };
+        let moved = to != i || slot.strip != strip;
+        self.widgets.insert(to, slot);
+        self.widgets[to].strip = strip;
+        if moved {
+            self.relayout_islands();
+        } else {
+            self.pin_moving();
+        }
+    }
+
+    /// Keeps the widget being moved under the mouse (the layout would put it in its place).
+    fn pin_moving(&mut self) {
+        let Some(Held::Move { n, left, .. }) = self.widget_held else { return };
+        let Some(g) = self.g.clone() else { return };
+        if let Some(w) = self.widgets.iter_mut().find(|w| w.n == n) {
+            let _ = w.island.SetIsVisible(true);
+            let _ = w.sprite.SetIsVisible(true);
+            snap(&g, &w.left_name(), &mut w.rest_l, left.round());
+            set(&g, &w.mag_name(), left.round());
+        }
+    }
+
+    /// Lifts a widget a little (picked up) or puts it back down.
+    fn lift_widget(&mut self, i: usize, up: bool) {
+        let m = self.metrics();
+        let Some(w) = self.widgets.get(i) else { return };
+        let k = if up { 1.04 } else { 1.0 };
+        let centre = v3(w.state.w / 2.0, m.plate_h / 2.0, 0.0);
+        for v in [w.island.cast::<Visual>(), w.sprite.cast::<Visual>()].into_iter().flatten() {
+            let _ = v.SetCenterPoint(centre);
+            let _ = v.SetScale(v3(k, k, 1.0));
+        }
+    }
+
+    /// Puts the widgets back as they were before the move began.
+    fn cancel_widget_move(&mut self) {
+        let Some(Held::Move { n, before, .. }) = self.widget_held.take() else { return };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        self.reorder_widgets(&before);
+        if let Some(i) = self.widgets.iter().position(|w| w.n == n) {
+            self.lift_widget(i, false);
+        }
+        self.relayout_islands();
+        self.widgets_changed();
+    }
+
+    fn reorder_widgets(&mut self, order: &[(crate::widgets::Strip, crate::widgets::WidgetId)]) {
+        let mut old = std::mem::take(&mut self.widgets);
+        for (strip, id) in order {
+            if let Some(k) = old.iter().position(|w| w.widget.id() == *id) {
+                let mut w = old.remove(k);
+                w.strip = *strip;
+                self.widgets.push(w);
+            }
+        }
+        self.widgets.extend(old);
+    }
+
+    /// Left button released: a move or a resize ends (and is saved); a click if it's still on
+    /// the part it was pressed on.
+    fn widget_release(&mut self, x: f32, y: f32) -> bool {
+        let Some(held) = self.widget_held.take() else { return false };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        match held {
+            Held::Slider(i) => {
+                let left = self.layout.widget_left.get(i).copied().unwrap_or(0.0);
+                if let Some(w) = self.widgets.get_mut(i) {
+                    w.widget.on_release(x - left);
+                }
+            }
+            Held::Move { n, before, .. } => {
+                let m = self.metrics();
+                // Let go well away from the dock: nothing moves.
+                if y < m.win_h - 2.0 * m.plate_h || x < 0.0 || x > self.win_w {
+                    self.widget_held = Some(Held::Move { n, dx: 0.0, left: 0.0, before });
+                    self.cancel_widget_move();
+                    return true;
+                }
+                if let Some(i) = self.widgets.iter().position(|w| w.n == n) {
+                    self.lift_widget(i, false);
+                }
+                let order: Vec<_> = self.widgets.iter().map(|w| (w.strip, w.widget.id())).collect();
+                if order != before {
+                    // Widgets switched off keep their places for when they come back.
+                    let mut entries = crate::widgets::order_entries(&order);
+                    for e in &self.cfg.widget_order {
+                        let name = e.split_once(':').map_or(e.as_str(), |p| p.1);
+                        if !order.iter().any(|(_, id)| id.key() == name) {
+                            entries.push(e.clone());
+                        }
+                    }
+                    self.edit_config(|c| c.widget_order = entries);
+                }
+                self.relayout_islands();
+                self.widgets_changed();
+            }
+            Held::Resize { i, .. } => {
+                GRIP.with(|g| g.set(false));
+                if let Some(w) = self.widgets.get(i) {
+                    let key = w.widget.id().key().to_string();
+                    let width = self.cfg.widget_widths.get(&key).copied();
+                    self.edit_config(|c| {
+                        if let Some(v) = width {
+                            c.widget_widths.insert(key, v);
+                        }
+                    });
+                }
+                self.widgets_changed();
+            }
+            Held::Press { i, .. } => {
+                if i >= self.widgets.len() {
+                    return true;
+                }
+                let pressed = self.widgets[i].pressed.take();
+                if self.redraw_widget(i) {
+                    self.relayout_islands();
+                }
+                if let Some(zone) = pressed.filter(|&z| self.widget_at(x, y) == Some((i, Some(z)))) {
+                    self.widgets[i].widget.click(zone);
+                }
+            }
         }
         true
     }
 
-    /// Left button released: a click if it's still on the part it was pressed on.
-    fn widget_release(&mut self, x: f32, y: f32) -> bool {
-        let Some((i, took)) = self.widget_held.take() else { return false };
-        if i >= self.widgets.len() {
-            return true;
-        }
-        if took {
-            unsafe {
-                let _ = ReleaseCapture();
+    /// The mouse was taken away (another window, a menu): a move is undone, a resize kept.
+    fn widget_lost_mouse(&mut self) {
+        match self.widget_held {
+            Some(Held::Move { .. }) => self.cancel_widget_move(),
+            Some(Held::Resize { .. }) => {
+                let (x, y) = self.mouse;
+                self.widget_release(x, y);
             }
-            let left = self.layout.widget_left.get(i).copied().unwrap_or(0.0);
-            self.widgets[i].widget.on_release(x - left);
-            return true;
+            _ => {}
         }
-        let pressed = self.widgets[i].pressed.take();
-        if self.redraw_widget(i) {
-            self.relayout_islands();
+    }
+
+    /// Right-click on a widget: its menu. True if there was one under the mouse.
+    fn widget_menu(&mut self, x: f32, y: f32) -> bool {
+        let Some((i, _)) = self.widget_at(x, y) else { return false };
+        use crate::menu::Entry;
+        let id = self.widgets[i].widget.id();
+        let left = self.layout.widget_left[i];
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
         }
-        if let Some(zone) = pressed.filter(|&z| self.widget_at(x, y) == Some((i, Some(z)))) {
-            self.widgets[i].widget.click(zone);
+        let centre = wr.left + (left + self.widgets[i].state.w / 2.0) as i32;
+        let entries = vec![Entry::item(1, "Widget settings\u{2026}", Some('\u{E713}')), Entry::item(2, "Remove widget", Some('\u{E711}'))];
+        match self.run_menu(entries, Some(centre), None) {
+            Some(1) => crate::settings::open_on(&self.gfx.engine(), crate::settings::WIDGETS_PAGE),
+            Some(2) => {
+                if self.edit_config(|c| match id {
+                    crate::widgets::WidgetId::Music => c.now_playing = false,
+                    crate::widgets::WidgetId::Weather => c.weather = false,
+                    crate::widgets::WidgetId::Resources => c.resources = false,
+                    crate::widgets::WidgetId::Stocks => c.stocks = false,
+                    crate::widgets::WidgetId::Notices => c.notices = false,
+                }) {
+                    self.widgets_changed();
+                }
+            }
+            _ => {}
         }
         true
     }
