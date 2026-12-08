@@ -179,6 +179,22 @@ fn change(on: bool, want: String) {
         notify();
         return;
     }
+    if on && want == "service" && !crate::install::is_installed_copy() {
+        // The service runs with Windows' own rights and is copied from this program: only from
+        // the installed copy, in the user's own folder that nobody else can change, never from
+        // wherever a copy happens to be run.
+        drop(pending);
+        notify();
+        std::thread::spawn(|| unsafe {
+            MessageBoxW(
+                None,
+                w!("To start as a service, install Harbor Dock first (run HarborDock.exe and choose Install), then choose Service in Settings."),
+                w!("Harbor Dock"),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        });
+        return;
+    }
     set_sz(HKEY_CURRENT_USER, OWN_KEY, w!("StartMode"), &want);
     let admin_before = was_on && was != "normal";
     let admin_after = on && want != "normal";
@@ -420,9 +436,13 @@ fn task_remove(sid: &str) -> bool {
 /// where only administrators can change things, runs that copy, and deletes it after.
 fn run_admin(target: &str, sid: &str, exe: &str) -> bool {
     let (Some(dir), Ok(me), Some(sys)) = (service::service_dir(), std::env::current_exe(), system_dir()) else { return false };
+    if target == "service" && !crate::install::is_installed_copy() {
+        return false;
+    }
     let me = me.display().to_string();
     let d = dir.display().to_string();
-    let setup = dir.join("HarborDockSetup.exe").display().to_string();
+    // A name of its own per try (two at once mustn't share one).
+    let setup = dir.join(format!("HarborDockSetup-{}.exe", std::process::id())).display().to_string();
     // (Nothing cmd would read as more than a path.)
     if [&me, &d, exe, sid].iter().any(|s| s.contains(['"', '%', '^', '\r', '\n'])) {
         return false;
@@ -430,7 +450,7 @@ fn run_admin(target: &str, sid: &str, exe: &str) -> bool {
     let chain = format!(
         "(if not exist \"{d}\\\" mkdir \"{d}\") & copy /y /b \"{me}\" \"{setup}\" >nul && \"{setup}\" --startup-admin {target} {sid} \"{exe}\" && (del /f \"{setup}\" & rmdir \"{d}\" 2>nul & exit 0) || (del /f \"{setup}\" 2>nul & rmdir \"{d}\" 2>nul & exit 1)"
     );
-    run_elevated(&sys.join("cmd.exe"), &format!("/d /s /c \"{chain}\""))
+    run_elevated(&sys.join("cmd.exe"), &format!("/d /v:off /s /c \"{chain}\""))
 }
 
 /// Windows' System32 folder, as Windows reports it (not from the environment).
@@ -680,9 +700,8 @@ mod service {
     /// installing). Err to try again (not ready yet), Ok(None) if they didn't choose it.
     fn user_exe(token: HANDLE, sid: &str) -> Result<Option<String>> {
         let Some(recorded) = get_sz(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY, PCWSTR(wide(sid).as_ptr())) else { return Ok(None) };
-        let local = known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData, token).ok_or_else(|| Error::from(E_FAIL))?;
-        let installed = local.join(r"Programs\Harbor Dock\HarborDock.exe");
-        if installed.is_file() {
+        let installed = known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData, token).map(|l| l.join(r"Programs\Harbor Dock\HarborDock.exe"));
+        if let Some(installed) = installed.filter(|p| p.is_file()) {
             return Ok(Some(installed.display().to_string()));
         }
         if Path::new(&recorded).is_file() {
@@ -772,11 +791,40 @@ mod service {
     }
 
     /// Starts Harbor Dock (`exe`) when the user `sid` signs in, setting up the service if needed.
+    /// If that doesn't work out, it's as it was: this user not on it (unless they were), and the
+    /// service running again for anyone else on it.
     pub fn add_user(sid: &str, exe: &str) -> bool {
-        unsafe {
-            if !set_sz(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY, PCWSTR(wide(sid).as_ptr()), exe) {
-                return false;
+        let was_listed = user_listed(sid);
+        if !set_sz(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY, PCWSTR(wide(sid).as_ptr()), exe) {
+            return false;
+        }
+        let ok = set_up(exe);
+        if !ok {
+            if !was_listed {
+                let _ = remove_user(sid);
             }
+            if users_left() > 0 {
+                start_again();
+            }
+        }
+        ok
+    }
+
+    /// Starts the service if it's there and stopped (best effort).
+    fn start_again() {
+        unsafe {
+            let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else { return };
+            if let Ok(s) = OpenServiceW(scm, SERVICE_NAME, SERVICE_START) {
+                let _ = StartServiceW(s, None);
+                let _ = CloseServiceHandle(s);
+            }
+            let _ = CloseServiceHandle(scm);
+        }
+    }
+
+    /// Puts the service's copy in place and sets up and starts the service. True if it runs.
+    fn set_up(_exe: &str) -> bool {
+        unsafe {
             let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS) else { return false };
             let existing = OpenServiceW(scm, SERVICE_NAME, SERVICE_ALL_ACCESS).ok();
             if let Some(s) = existing {
@@ -858,26 +906,23 @@ mod service {
             };
             let _ = CloseServiceHandle(svc);
             let _ = CloseServiceHandle(scm);
-            if !started {
-                // A service that won't run mustn't count as set up (the dock would then not
-                // start at all): take this user off it again.
-                let _ = remove_user(sid);
-            }
+            // (A service that won't run mustn't count as set up: the dock would then not start
+            // at all. `add_user` puts it back as it was.)
             started
         }
     }
 
-    /// Stops starting Harbor Dock for `sid`; the service goes once nobody uses it.
+    /// Stops starting Harbor Dock for `sid`; the service goes once nobody uses it. The user
+    /// comes off the list last, so if the service can't be taken away, they're still on it and
+    /// a second try (uninstalling again, say) still sees it.
     pub fn remove_user(sid: &str) -> bool {
         unsafe {
             let name = wide(sid);
-            if get_sz(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY, PCWSTR(name.as_ptr())).is_some()
-                && RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY, PCWSTR(name.as_ptr())) != ERROR_SUCCESS
-            {
-                return false;
-            }
-            if users_left() > 0 {
-                return true;
+            let listed = user_listed(sid);
+            let take_off = || !listed || RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY, PCWSTR(name.as_ptr())) == ERROR_SUCCESS;
+            if users_left() > listed as u32 {
+                // Others still use it.
+                return take_off();
             }
             let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS) else { return false };
             let mut deleted = true;
@@ -919,8 +964,10 @@ mod service {
                     let _ = std::fs::remove_dir(dir);
                 }
             }
+            // Nobody's left on it: the list goes too.
+            let off = take_off();
             let _ = RegDeleteKeyW(HKEY_LOCAL_MACHINE, SERVICE_USERS_KEY);
-            true
+            off
         }
     }
 }
