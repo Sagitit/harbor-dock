@@ -123,11 +123,30 @@ fn look() {
     let session = manager.as_ref().and_then(|m| m.GetCurrentSession().ok());
     watch(session.as_ref());
     let now = session.and_then(|s| read(&s).ok());
+    // A new song (or play/pause): apps (browsers above all) often say how long it is and where it is a moment
+    // after its name, without saying they did. Look again shortly, twice.
+    let song = now.as_ref().map(|n| format!("{}|{}|{}|{}", n.app, n.title, n.artist, n.playing));
+    if let Ok(mut last) = LAST_SONG.lock() {
+        if *last != song {
+            last.clone_from(&song);
+            if song.is_some() {
+                std::thread::spawn(|| {
+                    for wait in [1200, 3000] {
+                        std::thread::sleep(std::time::Duration::from_millis(wait));
+                        look();
+                    }
+                });
+            }
+        }
+    }
     if let Ok(mut n) = NOW.lock() {
         *n = now;
     }
     notify();
 }
+
+/// The song last seen (app, title, artist, playing), to notice a new one.
+static LAST_SONG: Mutex<Option<String>> = Mutex::new(None);
 
 /// Listens to `session`'s song and play/pause changes (and no longer to the one before).
 fn watch(session: Option<&GlobalSystemMediaTransportControlsSession>) {
