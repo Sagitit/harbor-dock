@@ -36,6 +36,9 @@ A minimizing window bends into a funnel and pours into its dock icon, then pours
 ### 🕒 Clock, tray and calendar
 The clock and tray icons sit on their own glass island. The calendar rises out of the dock with your notifications on top: swipe one away or clear them all.
 
+### 🧩 Widgets on the dock
+Now playing (with the app's logo), weather, PC resources, stocks, notifications, your wireless devices' batteries (from BatteryHub) and Steam downloads, on glass beside the apps. Drag them to either side, and drag their edge to make them wider or narrower.
+
 ### 🎨 Six icon styles
 Flat, Liquid glass, Clay, Monochrome, Material You or Freeform, in light or dark, tinted with your accent colour or each app's own.
 
@@ -113,6 +116,7 @@ Once installed, Harbor Dock keeps itself up to date: new versions download in th
 | **Click** network or volume | Quick Settings. Scroll on them to change the volume. |
 | **Click** the **^** button | Hidden tray icons. Drag one onto the dock to keep it next to the clock. |
 | **Right-click** a tray icon | The app's own menu, as glass. |
+| **Drag** a widget | Moves it to either side of the apps. Drag its outer edge to resize it; right-click it for its options. |
 
 <details>
 <summary><b>Everything it can do</b></summary>
@@ -128,6 +132,8 @@ Once installed, Harbor Dock keeps itself up to date: new versions download in th
 **Quick Settings.** The network, volume and battery icons open the dock's own Quick Settings: buttons for Wi-Fi, Bluetooth, mute, HDR, dark mode, night light, screen snip, project, cast, accessibility and live captions (the pencil picks which ones show; right-click one for its settings page), sliders for brightness (one per screen, when the monitor allows it), volume and the microphone, and the battery. The arrow next to the volume or microphone slider picks which speakers or microphone to use. Click the pencil to add or take away tiles, and drag a tile to move it. Settings › Quick Settings picks which sliders show. Right-click the icons for settings.
 
 **Calendar and notifications.** The time and date open the dock's own calendar, which rises out of the dock with your notifications on top. Click a notification to open its app. Dismiss it with the × that appears on hover or by swiping it to the right, or use Clear all. The arrows, the mouse wheel or the arrow keys change the month, and the bell opens Windows' notification centre. Right-click the time for date/time settings, Task Manager and Show desktop. Panels close when you click their icon again or click elsewhere. Turn the whole island off with "Show clock and tray".
+
+**Widgets** (Settings › Widgets). Now playing shows the song, its cover with the playing app's logo, and the play buttons. **Weather** shows the temperature and sky for your city (from Open-Meteo, no account needed). **Resources** shows CPU, memory, graphics and network use; click it for Task Manager. **Stocks** shows prices and today's change for the symbols you choose (from Yahoo Finance), taking turns when they don't all fit. **Notifications** shows how many are waiting and the newest app's logo. **BatteryHub** shows the battery of each wireless keyboard, mouse or headset the BatteryHub app tracks. **Steam downloads** appears only while Steam downloads or updates a game, with its progress. Drag a widget to move it to either side of the apps, drag its outer edge to resize it, and right-click it to remove it or open its settings.
 
 **Auto-hide.** The dock slides off-screen once the mouse leaves it. Push the mouse to the bottom edge of the screen, under the dock, to bring it back. With **smart hide** (on by default) it only hides when a window is in its way, such as a maximized app. Turn that off with "Only hide when a window is in the way" to always hide.
 

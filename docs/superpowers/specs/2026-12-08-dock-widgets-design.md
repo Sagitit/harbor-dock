@@ -1,6 +1,6 @@
 # Dock widgets: weather, resources, stocks, notifications — movable and resizable
 
-Date: 2026-12-08. Status: draft, waiting for the owner's approval.
+Date: 2026-12-08. Status: built (2026-12-09).
 
 ## Why
 
