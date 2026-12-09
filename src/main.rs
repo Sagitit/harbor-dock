@@ -370,6 +370,15 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             // Nor while an icon or widget is being dragged: the drop is worked out from the dock as
             // it was when the drag began (which app is at which place).
+            // A drag whose button is no longer down is left over (its release went missing): it's
+            // called off rather than holding reloads back for good.
+            if matches!(id, TIMER_CONFIG | TIMER_REBUILD) && !main_button_down() {
+                for_each_dock(|d| {
+                    if d.dragging() {
+                        d.cancel_drag();
+                    }
+                });
+            }
             if matches!(id, TIMER_CONFIG | TIMER_REBUILD) && DOCKS.with(|d| d.try_borrow().is_ok_and(|docks| docks.iter().any(Dock::dragging))) {
                 unsafe { SetTimer(hwnd, id, 150, None) };
                 return LRESULT(0);
@@ -517,6 +526,13 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             DOCKS.with(|d| {
                 if let Ok(mut docks) = d.try_borrow_mut() {
+                    // No drag carries on under the menu (see `Dock::on_click`).
+                    if docks.iter().any(Dock::dragging) {
+                        unsafe {
+                            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                        }
+                        docks.iter_mut().for_each(Dock::cancel_drag);
+                    }
                     let i = docks.iter().position(|d| d.on_display(pt)).unwrap_or(0);
                     if let Some(dock) = docks.get_mut(i) {
                         dock.tray_menu();
@@ -1047,4 +1063,13 @@ fn main() {
         // makes Windows fault on the way out.
         let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
     }
+}
+
+/// The main mouse button (left, or right with the buttons swapped) is held down right now.
+fn main_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    // GetAsyncKeyState reads the physical buttons.
+    let key = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
+    (unsafe { GetAsyncKeyState(key.0 as i32) }) < 0
 }
