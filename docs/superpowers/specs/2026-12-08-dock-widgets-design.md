@@ -211,3 +211,24 @@ message (like `WM_APP_MEDIA` today); the dock then redraws only widgets whose ke
 - How the text box is implemented in the Settings window.
 - Exact refresh timing details and caching.
 - Splitting into commits/milestones (slot + now playing first is required).
+
+## Added later (owner's requests, 2026-12-09)
+
+### BatteryHub
+- Shows each wireless device BatteryHub tracks: a small device icon (keyboard / mouse /
+  headset, guessed from its name) and its battery %, with a lightning bolt while charging.
+  Low (20% or under) shows red. Hover label: each device's name and %.
+- Data: BatteryHub's own history file (`%LOCALAPPDATA%\WirelessBattery\battery_history.tsv`:
+  time, device id as UTF-32 hex, %, charging) — the latest line per device, only devices seen
+  in the last 3 hours; names from its `DeviceAliases` and hidden devices from `HiddenDevices`
+  (`HKCU\Software\WirelessBattery`). Read every 30 s. Click opens BatteryHub.
+- If BatteryHub isn't installed or has no devices: "No devices".
+- Settings: on/off, width.
+
+### Steam downloads
+- Only on the dock while Steam is downloading or updating a game: the game's name, % and a
+  progress bar (several at once: the one furthest along, "+2" after it). Goes away when done.
+- Data: Steam's library manifests (`steamapps\appmanifest_*.acf` in every library from
+  `libraryfolders.vdf`): `BytesDownloaded` / `BytesToDownload` while the update flag is set.
+  Read every 3 s while Steam runs. Click opens Steam's Downloads page (`steam://open/downloads`).
+- Settings: on/off, width.

@@ -206,3 +206,23 @@ with `WM_APP_MEDIA`.
 - [ ] Update `README.md` features list and `docs/superpowers/specs/...` status to "built".
 - [ ] Full manual pass on both displays, light and dark, Mica/Acrylic/Liquid/Dark glass.
 - [ ] Commit and push.
+
+### Task 12: BatteryHub widget
+
+**Files:**
+- Create: `src/widgets/battery.rs`; Modify: `src/widgets/mod.rs` (WidgetId::Battery "battery"), `src/config.rs` (`battery_hub: bool`), `src/settings.rs` (rows)
+
+- [ ] **Step 1: Failing tests:** `decode_id_reads_utf32_hex` ("0000007300000065..." → "semico:1A2C"), `latest_per_device` (last line per device wins, devices older than 3 h left out), `icon_from_name` (keyboard/headset/mouse guess).
+- [ ] **Step 2:** FAIL → implement; read every 30 s; draw icon + % per device (bolt when charging, red at ≤20%); tip with names; click opens BatteryHub.exe.
+- [ ] **Step 3:** PASS; manual: shows the keyboard and the Redragon device.
+- [ ] **Step 4:** Commit "Widgets: BatteryHub".
+
+### Task 13: Steam downloads widget
+
+**Files:**
+- Create: `src/widgets/steam.rs`; Modify: `src/widgets/mod.rs` (WidgetId::Steam "steam"), `src/config.rs` (`steam_downloads: bool`), `src/settings.rs` (rows)
+
+- [ ] **Step 1: Failing tests:** `parse_manifest_progress` (name, BytesDownloaded, BytesToDownload from an .acf), `library_paths_from_vdf`, `idle_manifest_is_not_downloading`.
+- [ ] **Step 2:** FAIL → implement; Steam path from `HKCU\Software\Valve\Steam\SteamPath`; read every 3 s while steam.exe runs; widget hidden (update → false) when nothing downloads; click → `steam://open/downloads`.
+- [ ] **Step 3:** PASS; manual if a download is running.
+- [ ] **Step 4:** Commit "Widgets: Steam downloads".
