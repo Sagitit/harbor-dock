@@ -26,8 +26,12 @@ use windows::core::*;
 
 // Layout, in DIPs.
 const PAD: f32 = 5.0;
+/// A roomy row (today's): the tests check the look keeps it.
+#[cfg(test)]
 const ROW_H: f32 = 34.0;
 const SEP_H: f32 = 9.0;
+/// A text box's row: tall enough in every look for letters that hang below the line.
+const FIELD_H: f32 = 34.0;
 const HEAD_H: f32 = 38.0;
 const LABEL_H: f32 = 26.0;
 const INSET: f32 = 5.0;
@@ -35,7 +39,6 @@ const GLYPH_W: f32 = 36.0;
 const TRAIL_W: f32 = 56.0;
 const INDENT: f32 = 16.0;
 const FONT: f32 = 13.0;
-const RADIUS: f32 = 8.0;
 const MIN_W: f32 = 220.0;
 const MAX_W: f32 = 420.0;
 
@@ -195,6 +198,19 @@ struct Placed {
 }
 
 /// A group unfolding or folding: quick at first, settling gently.
+/// How tall a row is: separators, headers, labels and rich rows keep their height; the rest
+/// follow the look.
+fn row_height(e: &Entry, look: &crate::look::MenuLook) -> f32 {
+    match e {
+        Entry::Separator => SEP_H,
+        Entry::Header(_) => HEAD_H,
+        Entry::Label(_) => LABEL_H,
+        Entry::Rich { .. } => RICH_H,
+        Entry::Field { .. } => FIELD_H,
+        _ => look.row_h,
+    }
+}
+
 fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
@@ -260,6 +276,8 @@ fn dropdown_vertical(anchor: RECT, top: i32, bottom: i32, gap: i32, desired: i32
 
 struct Menu {
     hwnd: HWND,
+    /// Sizes and colours (roomy Windows 11, or compact Apple), read when it opens.
+    look: crate::look::MenuLook,
     gfx: Gfx,
     panel: ContainerVisual,
     surface: CompositionDrawingSurface,
@@ -443,6 +461,7 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.s = s;
         m.from = from;
         m.entries = entries;
+        m.look = crate::look::menu_look(&crate::config::Config::load().0);
         m.unfolded = None;
         m.hover = None;
         m.pressed = None;
@@ -611,6 +630,7 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
         let dwrite = gfx.dwrite();
         Some(Menu {
             hwnd,
+            look: crate::look::menu_look(&crate::config::Config::load().0),
             gfx,
             round: crate::gfx::Rounded::new(&panel),
             panel,
@@ -692,13 +712,7 @@ impl Menu {
         let mut settled = PAD * 2.0;
         let mut tallest_group: f32 = 0.0;
         for (i, e) in self.entries.iter().enumerate() {
-            let h = match e {
-                Entry::Separator => SEP_H,
-                Entry::Header(_) => HEAD_H,
-                Entry::Label(_) => LABEL_H,
-                Entry::Rich { .. } => RICH_H,
-                _ => ROW_H,
-            };
+            let h = row_height(e, &self.look);
             rows.push(Row { at: (i, None), top: y, h });
             y += h;
             settled += h;
@@ -712,7 +726,8 @@ impl Menu {
                             widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_NORMAL) + INDENT);
                         }
                     }
-                    let sub_h = |sub: &Entry| if matches!(sub, Entry::Separator) { SEP_H } else { ROW_H };
+                    let look = self.look;
+                    let sub_h = |sub: &Entry| if matches!(sub, Entry::Separator) { SEP_H } else { look.row_h };
                     let all: f32 = entries.iter().map(sub_h).sum();
                     tallest_group = tallest_group.max(all);
                     if self.unfolded == Some(i) {
@@ -744,7 +759,7 @@ impl Menu {
         self.content_h = settled;
         // The window has room for the tallest group open (the open one's items already count).
         let open_h = self.unfolded.and_then(|i| match self.entries.get(i) {
-            Some(Entry::Group { entries, .. }) => Some(entries.iter().map(|e| if matches!(e, Entry::Separator) { SEP_H } else { ROW_H }).sum::<f32>()),
+            Some(Entry::Group { entries, .. }) => Some(entries.iter().map(|e| if matches!(e, Entry::Separator) { SEP_H } else { self.look.row_h }).sum::<f32>()),
             _ => None,
         });
         let room_h = settled - open_h.unwrap_or(0.0) + tallest_group;
@@ -795,7 +810,7 @@ impl Menu {
             self.region = (-1, -1, -1);
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-            let _ = self.round.fit(&self.gfx, &self.panel, RADIUS * s, self.s.max(1.0).round(), edge);
+            let _ = self.round.fit(&self.gfx, &self.panel, self.look.radius * s, self.s.max(1.0).round(), edge);
         }
         self.fit_height();
         true
@@ -973,7 +988,7 @@ impl Menu {
 
     fn scroll_wheel(&mut self, delta: i16, x: f32, y: f32) {
         let max_scroll = (self.placed(false).1 - self.h).max(0.0);
-        let scroll = (self.scroll - delta as f32 / 120.0 * ROW_H * 3.0).clamp(0.0, max_scroll);
+        let scroll = (self.scroll - delta as f32 / 120.0 * self.look.row_h * 3.0).clamp(0.0, max_scroll);
         if scroll != self.scroll {
             self.scroll = scroll;
             self.pressed = None;
@@ -1002,7 +1017,16 @@ impl Menu {
             let result = (|| -> Result<()> {
                 // How visible the row being drawn is (rows fade in as their group unfolds).
                 let fade = Cell::new(1.0f32);
-                let brush = |a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: ink.0, g: ink.1, b: ink.2, a: a * fade.get() }, None);
+                // The ink of the row being drawn: white on a filled (Apple) highlight.
+                let row_ink = Cell::new(ink);
+                let brush = |a: f32| {
+                    let k = row_ink.get();
+                    ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: k.0, g: k.1, b: k.2, a: a * fade.get() }, None)
+                };
+                let look = self.look;
+                let colour = |c: (f32, f32, f32)| D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: 1.0 };
+                let on_c = look.on.map_or(accent, colour);
+                let tick_c = look.tick.map_or(accent, colour);
                 let tinted = |c: D2D1_COLOR_F, a: f32| ctx.CreateSolidColorBrush(&D2D1_COLOR_F { a: c.a * a * fade.get(), ..c }, None);
                 let text = |txt: &str, r: D2D_RECT_F, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, b: &ID2D1Brush, font: PCWSTR| -> Result<()> {
                     let fmt = self.dwrite.CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))?;
@@ -1017,7 +1041,7 @@ impl Menu {
                 };
                 let ui = w!("Segoe UI Variable Text");
                 let icons = w!("Segoe Fluent Icons");
-                let on_accent_c = if dark { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } };
+                let on_accent_c = if look.on.is_some() { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else if dark { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } };
                 let w = self.w;
                 let origin = Matrix3x2::translation(off.x as f32, off.y as f32);
                 let (placed, _) = self.placed(false);
@@ -1040,12 +1064,24 @@ impl Menu {
                     let rect = |l: f32, r: f32| D2D_RECT_F { left: l * s, top: row.top * s, right: r * s, bottom: (row.top + row.h) * s };
                     let nested = row.at.1.is_some();
                     let lit = self.glow(row.at);
+                    row_ink.set(ink);
+                    let filled = look.hl_fill.filter(|_| lit > 0.0 && matches!(e, Entry::Item { enabled: true, .. } | Entry::Group { .. } | Entry::Rich { .. }));
+                    let on_fill = filled.is_some() && lit > 0.5;
                     if lit > 0.0 {
                         // The highlight fades in and out, and darkens while held down.
                         let held = self.pressed == Some(i) && self.hover == Some(i);
-                        let base = if dark { 0.08 } else { 0.06 } * if held { 1.8 } else { 1.0 };
-                        let hl = D2D1_ROUNDED_RECT { rect: rect(INSET, w - INSET), radiusX: 4.0 * s, radiusY: 4.0 * s };
-                        ctx.FillRoundedRectangle(&hl, &brush(base * lit)?);
+                        let hl = D2D1_ROUNDED_RECT { rect: rect(INSET, w - INSET), radiusX: look.hl_radius * s, radiusY: look.hl_radius * s };
+                        if let Some(f) = filled {
+                            // Apple: filled in blue, the row's text turning white.
+                            let k = if held { 0.85 } else { 1.0 };
+                            ctx.FillRoundedRectangle(&hl, &tinted(D2D1_COLOR_F { r: f.0 * k, g: f.1 * k, b: f.2 * k, a: 1.0 }, lit)?);
+                            if lit > 0.5 {
+                                row_ink.set((1.0, 1.0, 1.0));
+                            }
+                        } else {
+                            let base = if dark { 0.08 } else { 0.06 } * if held { 1.8 } else { 1.0 };
+                            ctx.FillRoundedRectangle(&hl, &brush(base * lit)?);
+                        }
                     }
                     match e {
                         Entry::Separator => {
@@ -1095,7 +1131,7 @@ impl Menu {
                                             ctx.FillRoundedRectangle(&knob, &brush(alpha * 0.8 * (1.0 - t))?);
                                         }
                                         if t > 0.0 {
-                                            ctx.FillRoundedRectangle(&pill, &tinted(accent, t)?);
+                                            ctx.FillRoundedRectangle(&pill, &tinted(on_c, t)?);
                                             ctx.FillRoundedRectangle(&knob, &tinted(on_accent_c, t)?);
                                         }
                                     } else if *on {
@@ -1116,7 +1152,7 @@ impl Menu {
                                         // Fades in while dropping into place.
                                         let r = rect(w - INSET - 40.0, w - INSET - 8.0);
                                         let lift = (1.0 - t) * 4.0 * s;
-                                        text("\u{E73E}", D2D_RECT_F { top: r.top - lift, bottom: r.bottom - lift, ..r }, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &tinted(accent, t)?.cast()?, icons)?;
+                                        text("\u{E73E}", D2D_RECT_F { top: r.top - lift, bottom: r.bottom - lift, ..r }, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &(if on_fill { brush(t)? } else if !*enabled { brush(t * 0.38)? } else { tinted(tick_c, t)? }).cast()?, icons)?;
                                     }
                                 }
                                 _ => {}
@@ -1769,6 +1805,21 @@ mod tests {
         assert!(layout);
         assert!(actual.bottom <= anchor.top);
         assert!(actual.top >= mi.rcWork.top);
+    }
+
+    #[test]
+    fn roomy_rows_are_todays_and_compact_items_are_shorter() {
+        let roomy = crate::look::menu_look(&crate::config::Config::default());
+        let compact = crate::look::menu_look(&crate::config::Config { menu_look: "compact".into(), ..Default::default() });
+        let item = Entry::item(1, "Open", None);
+        assert_eq!(row_height(&item, &roomy), ROW_H);
+        assert_eq!(row_height(&Entry::Separator, &roomy), SEP_H);
+        assert_eq!(row_height(&Entry::Header("Files".into()), &roomy), HEAD_H);
+        assert_eq!(row_height(&Entry::Label("Recent".into()), &roomy), LABEL_H);
+        assert_eq!(row_height(&item, &compact), 24.0);
+        assert_eq!(row_height(&Entry::Separator, &compact), SEP_H);
+        // Text boxes keep room for letters that hang below the line.
+        assert_eq!(row_height(&Entry::field(2, "", "City", None), &compact), FIELD_H);
     }
 
     #[test]

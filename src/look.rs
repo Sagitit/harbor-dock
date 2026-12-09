@@ -113,6 +113,33 @@ pub fn widget_look_now(cfg: &Config, light: bool) -> WidgetLook {
     widget_look(cfg, light, accent)
 }
 
+/// How menus are drawn: sizes in pixels at 100 %, and colours where they differ from Windows'.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuLook {
+    pub row_h: f32,
+    pub font: f32,
+    pub inset: f32,
+    /// The menu panel's corners.
+    pub radius: f32,
+    /// The highlight's corners.
+    pub hl_radius: f32,
+    /// Some: the highlight is filled with this colour and its row's text turns white (Apple).
+    pub hl_fill: Option<(f32, f32, f32)>,
+    /// A switch's track when on; None: the Windows accent.
+    pub on: Option<(f32, f32, f32)>,
+    /// The tick; None: the Windows accent.
+    pub tick: Option<(f32, f32, f32)>,
+}
+
+pub fn menu_look(cfg: &Config) -> MenuLook {
+    if cfg.menu_look.trim().eq_ignore_ascii_case("compact") {
+        let blue = rgb(0x00, 0x64, 0xD2);
+        MenuLook { row_h: 24.0, font: 13.0, inset: 5.0, radius: 10.0, hl_radius: 6.0, hl_fill: Some(blue), on: Some(rgb(0x30, 0xD1, 0x58)), tick: Some(blue) }
+    } else {
+        MenuLook { row_h: 34.0, font: 13.0, inset: 5.0, radius: 8.0, hl_radius: 4.0, hl_fill: None, on: None, tick: None }
+    }
+}
+
 /// The running-app mark's colour: the setting, or the Windows accent for "accent".
 pub fn mark_color(cfg: &Config) -> (u8, u8, u8, u8) {
     if cfg.indicator_color.trim().eq_ignore_ascii_case("accent") {
@@ -138,6 +165,7 @@ struct Values {
     indicator: &'static str,
     indicator_color: &'static str,
     widget_look: &'static str,
+    menu_look: &'static str,
 }
 
 fn values(id: &str) -> Option<Values> {
@@ -151,6 +179,7 @@ fn values(id: &str) -> Option<Values> {
         indicator: "dot",
         indicator_color: "#FFFFFFE0",
         widget_look: "apple",
+        menu_look: "compact",
     };
     Some(match id {
         "apple" => apple("card", false, "#FFFFFF12", 20.0),
@@ -166,6 +195,7 @@ fn values(id: &str) -> Option<Values> {
             indicator: "line",
             indicator_color: "accent",
             widget_look: "windows",
+            menu_look: "roomy",
         },
         _ => return None,
     })
@@ -187,6 +217,7 @@ pub fn apply_style(cfg: &mut Config, id: &str) {
     cfg.indicator_style = v.indicator.into();
     cfg.indicator_color = v.indicator_color.into();
     cfg.widget_look = v.widget_look.into();
+    cfg.menu_look = v.menu_look.into();
 }
 
 /// The style the look settings match exactly, or "custom".
@@ -206,6 +237,7 @@ pub fn current_style(cfg: &Config) -> &'static str {
                 && same(&cfg.indicator_style, v.indicator)
                 && same(&cfg.indicator_color, v.indicator_color)
                 && same(&cfg.widget_look, v.widget_look)
+                && same(&cfg.menu_look, v.menu_look)
         })
         .map_or("custom", |s| s.0)
 }
@@ -286,6 +318,39 @@ mod tests {
         apply_style(&mut c, "windows");
         assert!(c.auto_hide && c.clock_seconds);
         assert_eq!(c.icon_size, 61.0);
+    }
+
+    #[test]
+    fn an_old_config_without_menu_look_loads_as_roomy() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.menu_look, "roomy");
+    }
+
+    #[test]
+    fn one_menu_change_shows_custom() {
+        let mut c = Config::default();
+        apply_style(&mut c, "apple");
+        assert_eq!(c.menu_look, "compact");
+        c.menu_look = "roomy".into();
+        assert_eq!(current_style(&c), "custom");
+        apply_style(&mut c, "windows");
+        assert_eq!(c.menu_look, "roomy");
+    }
+
+    #[test]
+    fn roomy_menus_are_todays() {
+        let m = menu_look(&Config::default());
+        assert_eq!((m.row_h, m.font, m.inset, m.radius, m.hl_radius), (34.0, 13.0, 5.0, 8.0, 4.0));
+        assert_eq!((m.hl_fill, m.on, m.tick), (None, None, None));
+    }
+
+    #[test]
+    fn compact_menus_are_apple_blue_and_green() {
+        let m = menu_look(&Config { menu_look: "compact".into(), ..Config::default() });
+        assert_eq!((m.row_h, m.radius, m.hl_radius), (24.0, 10.0, 6.0));
+        // Dark enough behind white text to read easily (at least 4.5:1).
+        assert_eq!(m.hl_fill, Some(rgb(0x00, 0x64, 0xD2)));
+        assert_eq!(m.on, Some(rgb(0x30, 0xD1, 0x58)));
     }
 
     #[test]

@@ -151,6 +151,9 @@ pub struct Config {
     /// How widgets and the clock area are drawn: "classic" (as before), "apple" (a coloured tile,
     /// big bold numbers, grey labels, green bars) or "windows" (Windows 11: Fluent icons, accent bars).
     pub widget_look: String,
+    /// How menus are drawn: "roomy" (Windows 11, as before) or "compact" (Apple: short rows, a blue
+    /// highlight).
+    pub menu_look: String,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
@@ -247,6 +250,7 @@ impl Default for Config {
             liquid_rim: 43.0,
             liquid_dark: 12.0,
             widget_look: "classic".into(),
+            menu_look: "roomy".into(),
             display: "main".into(),
             only_this_display_apps: false,
             pinned: Vec::new(),
@@ -710,6 +714,7 @@ SETTINGS
   widget_look        How widgets and the clock are drawn: "classic" (default), "apple" (coloured
                      tile, big bold numbers, grey labels) or "windows" (Windows 11).
                      Settings > Look > Style sets this and the looks above in one go.
+  menu_look          How menus are drawn: "roomy" (Windows 11, default) or "compact" (Apple).
   show_labels        true/false: show app names when hovering.
   animation_ms       Dock icon animation length. 80 = snappy, 140 = default, 250 = floaty. 0 = none.
   anim_speed         Speed of every animation in %. 100 = default, 200 = twice as fast, 50 = half.

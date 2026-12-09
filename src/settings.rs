@@ -695,6 +695,7 @@ impl View<'_> {
                 BACKGROUNDS.iter().find(|b| rgb(b.2) == rgb(&c.background_color)).map_or("custom".into(), |b| b.0.to_string())
             }
             "style" => crate::look::current_style(c).into(),
+            "menu_look" => if c.menu_look.trim().eq_ignore_ascii_case("compact") { "compact".into() } else { "roomy".into() },
             "widget_look" => match c.widget_look.trim().to_ascii_lowercase().as_str() {
                 "apple" => "apple".into(),
                 "windows" => "windows".into(),
@@ -856,14 +857,23 @@ impl View<'_> {
                     });
                 }
                 background.push(Section {
-                    header: Some("Widgets and clock"),
-                    rows: vec![row(
-                        "widget_look",
-                        "\u{E8A9}",
-                        "Widget look",
-                        "Classic, Apple (a coloured tile, big bold numbers, grey labels) or Windows 11",
-                        Choice(vec![("classic".into(), "Classic".into()), ("apple".into(), "Apple".into()), ("windows".into(), "Windows".into())]),
-                    )],
+                    header: Some("Widgets, clock and menus"),
+                    rows: vec![
+                        row(
+                            "widget_look",
+                            "\u{E8A9}",
+                            "Widget look",
+                            "Classic, Apple (a coloured tile, big bold numbers, grey labels) or Windows 11",
+                            Choice(vec![("classic".into(), "Classic".into()), ("apple".into(), "Apple".into()), ("windows".into(), "Windows".into())]),
+                        ),
+                        row(
+                            "menu_look",
+                            "\u{E700}",
+                            "Menus",
+                            "Roomy like Windows 11, or compact like a Mac with a blue highlight",
+                            Choice(vec![("roomy".into(), "Roomy (Windows)".into()), ("compact".into(), "Compact (Apple)".into())]),
+                        ),
+                    ],
                 });
                 let mut background = card("\u{E771}", "Background", None, background);
                 background.summary = self.shown(&background.sections, "background");
@@ -1433,6 +1443,7 @@ impl Settings {
             }
             "style" => crate::look::apply_style(&mut self.cfg, v),
             "widget_look" => self.cfg.widget_look = v.into(),
+            "menu_look" => self.cfg.menu_look = v.into(),
             "border" => {
                 let Some(t) = OUTLINES.iter().find(|t| t.0 == v) else { return };
                 self.cfg.border_color = t.2.into();
@@ -1564,6 +1575,7 @@ impl Settings {
                 c.indicator_style = d.indicator_style;
                 c.indicator_color = d.indicator_color;
                 c.widget_look = d.widget_look.clone();
+                c.menu_look = d.menu_look.clone();
                 c.background_color = d.background_color;
                 c.background_blur = d.background_blur;
                 c.steady_blur = d.steady_blur;
@@ -2906,7 +2918,7 @@ mod tests {
         "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
         "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",
         "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "widgets_tips",
-        "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit", "style", "widget_look",
+        "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit", "style", "widget_look", "menu_look",
     ];
 
     #[test]
