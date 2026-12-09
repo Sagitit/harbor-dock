@@ -626,3 +626,36 @@ unsafe fn bitmap_pixels(hbmp: HBITMAP) -> Option<(Vec<u8>, u32, u32)> {
         Some((px, w, h))
     }
 }
+
+/// True when a window belongs to a program running as administrator while the dock isn't:
+/// Windows then blocks the dock from restoring, minimizing or closing it.
+pub fn is_admin_window(hwnd: HWND) -> bool {
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe fn elevated(process: windows::Win32::Foundation::HANDLE) -> Option<bool> {
+        unsafe {
+            let mut token = windows::Win32::Foundation::HANDLE::default();
+            OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+            let mut e = TOKEN_ELEVATION::default();
+            let mut len = 0u32;
+            let ok = GetTokenInformation(token, TokenElevation, Some(&mut e as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len).is_ok();
+            let _ = windows::Win32::Foundation::CloseHandle(token);
+            ok.then_some(e.TokenIsElevated != 0)
+        }
+    }
+    unsafe {
+        if elevated(GetCurrentProcess()).unwrap_or(false) {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        // Not allowed to look at its token: it runs above the dock.
+        let admin = elevated(p).unwrap_or(true);
+        let _ = windows::Win32::Foundation::CloseHandle(p);
+        admin
+    }
+}

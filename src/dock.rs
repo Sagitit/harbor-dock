@@ -2061,10 +2061,26 @@ impl Dock {
     fn activate_or_launch(&mut self, i: usize) {
         let windows = self.items[i].windows.clone();
         if windows.is_empty() {
+            // Running with only a tray icon (its window closed to the tray): open it from
+            // there, instead of starting a second copy.
+            let mut at = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut at);
+            }
+            if !self.items[i].launch.is_empty() && crate::tray::open_from_tray(&self.items[i].launch, at) {
+                self.bounce(i);
+                return;
+            }
             self.launch(i);
             return;
         }
         let fg = unsafe { GetForegroundWindow() };
+        // Windows doesn't let the dock bring back or minimize a window that runs as
+        // administrator (Task Manager does). Starting the app again does: it shows its window.
+        if !windows.contains(&fg) && apps::is_admin_window(windows[0]) {
+            self.launch(i);
+            return;
+        }
         // A minimized window can still be the one "in front": that one comes back.
         if windows.contains(&fg) && !unsafe { IsIconic(fg) }.as_bool() {
             if windows.len() > 1 {

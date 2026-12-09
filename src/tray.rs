@@ -454,6 +454,8 @@ pub fn set_spots(spots: Vec<(String, RECT)>) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Click {
     Left,
+    /// Open the app (as a double-click on its icon does), sent once.
+    Open,
     Right,
     Hover,
 }
@@ -466,6 +468,22 @@ pub fn owner_pid(key: &str) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)) };
     pid
+}
+
+/// For an app that's running with only its tray icon (its window closed to the tray): opens
+/// its window the way the icon does when double-clicked. False if it has no tray icon.
+pub fn open_from_tray(exe: &str, at: POINT) -> bool {
+    let want = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
+    let Some(key) = ICONS.with(|i| {
+        i.borrow()
+            .iter()
+            .find(|t| t.callback != 0 && t.exe.rsplit(['\\', '/']).next().unwrap_or(&t.exe).to_lowercase() == want)
+            .map(|t| t.key.clone())
+    }) else {
+        return false;
+    };
+    click(&key, Click::Open, at);
+    true
 }
 
 /// Sends an icon's app the messages the taskbar sends when its icon is clicked.
@@ -509,7 +527,33 @@ pub fn click(key: &str, kind: Click, at: POINT) {
         };
         match kind {
             Click::Left => {
-                send(WM_LBUTTONDOWN);
+                // A second click soon after the first, on the same icon, is a double-click, as
+                // the taskbar sends it (some apps, e.g. Java ones, only open on a double-click).
+                thread_local! {
+                    static LAST: std::cell::RefCell<Option<(String, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
+                }
+                let limit = windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() as u128;
+                let double = LAST.with(|l| {
+                    let mut l = l.borrow_mut();
+                    let double = l.as_ref().is_some_and(|(k, t)| k == key && t.elapsed().as_millis() <= limit);
+                    *l = if double { None } else { Some((key.to_string(), std::time::Instant::now())) };
+                    double
+                });
+                if double {
+                    send(WM_LBUTTONDBLCLK);
+                    send(WM_LBUTTONUP);
+                } else {
+                    send(WM_LBUTTONDOWN);
+                    send(WM_LBUTTONUP);
+                    if version >= 4 {
+                        send(NIN_SELECT);
+                    }
+                }
+            }
+            Click::Open => {
+                // One button-up (for apps that open on a click) inside a double-click (for
+                // apps that open on one), and the newer "selected" signal.
+                send(WM_LBUTTONDBLCLK);
                 send(WM_LBUTTONUP);
                 if version >= 4 {
                     send(NIN_SELECT);
