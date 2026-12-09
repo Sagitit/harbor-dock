@@ -1548,3 +1548,22 @@ mod tests {
         assert_eq!(scroll_to_row(offset, &first, viewport, content), 0.0);
     }
 }
+
+/// Puts any menu still on screen (fading out) back above other pop-ups: a panel brought to
+/// the front as its menu closes would otherwise cover the menu's last frames.
+pub fn raise_all() {
+    unsafe {
+        let mut after = HWND::default();
+        while let Ok(h) = FindWindowExW(None, after, w!("HarborDockMenu"), PCWSTR::null()) {
+            if h.is_invalid() {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == std::process::id() && IsWindowVisible(h).as_bool() {
+                let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            after = h;
+        }
+    }
+}

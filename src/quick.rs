@@ -1585,6 +1585,7 @@ fn power_menu() {
         Some(p) if !inside(p) => close(),
         _ => unsafe {
             let _ = SetForegroundWindow(hwnd);
+            crate::menu::raise_all();
         },
     }
 }
@@ -1605,6 +1606,15 @@ fn device_menu(mic: bool) {
     }) else {
         return;
     };
+    // The press that just closed this menu (on its own arrow) doesn't open it again: the
+    // arrow opens and closes it, and two menus never overlap mid-animation.
+    if crate::menu::just_closed_by_press_in(button) {
+        with(|c| {
+            c.menu_up = false;
+            c.draw();
+        });
+        return;
+    }
     let list = crate::audio::devices(mic);
     let now = crate::audio::current(mic);
     const SETTINGS: usize = 9999;
@@ -1644,6 +1654,7 @@ fn device_menu(mic: bool) {
         Some(p) if picked.is_none() && !inside(p) => close(),
         _ => unsafe {
             let _ = SetForegroundWindow(hwnd);
+            crate::menu::raise_all();
         },
     }
 }
