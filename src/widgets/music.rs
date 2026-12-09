@@ -127,7 +127,7 @@ impl Widget for MusicWidget {
         };
         let place = ctx.gfx.draw_music(surface, &look, ctx.h, ctx.s)?;
         let _ = self.place_bar(ctx.c, place.bar, ctx.light);
-        Ok(Drawn { w: place.w, zones: place.zones, min: place.min, max: (520.0 * ctx.s).max(place.min), form: 0 })
+        Ok(Drawn { w: place.w, zones: place.zones, min: place.min, max: (520.0 * ctx.s).max(place.min), form: 0, page: 0 })
     }
 
     fn attach(&mut self, c: &Compositor, sprite: &SpriteVisual) -> Result<()> {

@@ -609,6 +609,7 @@ impl View<'_> {
             "resources_network" => c.resources_network,
             "stocks" => c.stocks,
             "battery_hub" => c.battery_hub,
+            "battery_hub_hidden" => c.battery_hub_hidden,
             "steam_downloads" => c.steam_downloads,
             "downloads_browsers" => c.downloads_browsers,
             "preview_title_bold" => c.preview_title_bold,
@@ -1124,6 +1125,7 @@ impl View<'_> {
                             "Your wireless devices, from the BatteryHub app".into(),
                             vec![
                                 row("battery_hub", "\u{E83F}", "Show device batteries", "Your wireless keyboard, mouse and headset, from the BatteryHub app", Toggle),
+                                sub(c.battery_hub, row("battery_hub_hidden", "\u{E7B3}", "Include devices hidden in BatteryHub", "Show them here even if BatteryHub keeps them out of the taskbar", Toggle)),
                                 sub(c.battery_hub, width("width:battery")),
                             ],
                         ),
@@ -1300,6 +1302,7 @@ impl Settings {
             "resources_network" => c.resources_network = v,
             "stocks" => c.stocks = v,
             "battery_hub" => c.battery_hub = v,
+            "battery_hub_hidden" => c.battery_hub_hidden = v,
             "steam_downloads" => c.steam_downloads = v,
             "downloads_browsers" => c.downloads_browsers = v,
             "preview_title_bold" => c.preview_title_bold = v,
@@ -1604,6 +1607,7 @@ impl Settings {
                 c.stocks = d.stocks;
                 c.stocks_symbols = d.stocks_symbols.clone();
                 c.battery_hub = d.battery_hub;
+                c.battery_hub_hidden = d.battery_hub_hidden;
                 c.steam_downloads = d.steam_downloads;
                 c.downloads_browsers = d.downloads_browsers;
                 c.widget_widths = d.widget_widths.clone();
@@ -2874,7 +2878,7 @@ mod tests {
         "preview_speed", "display", "only_this_display_apps", "qs_brightness", "qs_brightness_all", "qs_volume", "qs_mic", "qs_devices", "qs_battery", "qs_tips",
         "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
         "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",
-        "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "widgets_tips",
+        "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "battery_hub_hidden", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "widgets_tips",
         "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit",
     ];
 

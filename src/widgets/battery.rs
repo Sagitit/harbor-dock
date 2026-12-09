@@ -29,6 +29,8 @@ pub struct Device {
     pub percent: u32,
     pub charging: bool,
     pub kind: Kind,
+    /// Hidden in BatteryHub (shown here only if you ask).
+    pub hidden: bool,
 }
 
 /// BatteryHub writes device ids as UTF-32, each character as 8 hex digits.
@@ -80,7 +82,7 @@ pub fn latest(tsv: &str, now: u64) -> Vec<Device> {
             continue;
         }
         let (Ok(t), Some(id), Ok(p)) = (f[0].parse::<u64>(), decode_id(f[1]), f[2].parse::<u32>()) else { continue };
-        let d = Device { name: tidy(&id), kind: kind(&id), id, percent: p.min(100), charging: f[3].trim() == "1" };
+        let d = Device { name: tidy(&id), kind: kind(&id), id, percent: p.min(100), charging: f[3].trim() == "1", hidden: false };
         match out.iter_mut().find(|(_, x)| x.id == d.id) {
             Some(slot) if t >= slot.0 => *slot = (t, d),
             Some(_) => {}
@@ -117,8 +119,8 @@ fn read_devices() -> Option<Vec<Device>> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     let (names, hidden) = names_and_hidden();
     let mut devices = latest(&tsv, now);
-    devices.retain(|d| !hidden.iter().any(|h| h.eq_ignore_ascii_case(&d.id)));
     for d in &mut devices {
+        d.hidden = hidden.iter().any(|h| h.eq_ignore_ascii_case(&d.id));
         if let Some((_, n)) = names.iter().find(|(id, _)| id.eq_ignore_ascii_case(&d.id)) {
             d.name = n.clone();
             let k = kind(n);
@@ -128,6 +130,11 @@ fn read_devices() -> Option<Vec<Device>> {
         }
     }
     Some(devices)
+}
+
+/// The devices to show: all of them, or (`with_hidden` off) not the ones hidden in BatteryHub.
+pub fn on_show(devices: &[Device], with_hidden: bool) -> Vec<Device> {
+    devices.iter().filter(|d| with_hidden || !d.hidden).cloned().collect()
 }
 
 static DEVICES: Mutex<Option<Vec<Device>>> = Mutex::new(None);
@@ -163,12 +170,16 @@ fn start() {
 pub struct BatteryWidget {
     devices: Option<Vec<Device>>,
     shown: usize,
+    /// Too narrow for them all: the first on show (the mouse wheel moves them on), and whether
+    /// there are others to move on to.
+    first: usize,
+    scrolls: bool,
 }
 
 impl Default for BatteryWidget {
     fn default() -> Self {
         WANTED.fetch_add(1, Ordering::Relaxed);
-        BatteryWidget { devices: None, shown: 0 }
+        BatteryWidget { devices: None, shown: 0, first: 0, scrolls: false }
     }
 }
 
@@ -191,10 +202,10 @@ impl Widget for BatteryWidget {
         WidgetId::Battery
     }
 
-    fn update(&mut self, _cfg: &Config) -> bool {
+    fn update(&mut self, cfg: &Config) -> bool {
         start();
         if let Some(d) = DEVICES.lock().ok().and_then(|d| d.clone()) {
-            self.devices = Some(d);
+            self.devices = Some(on_show(&d, cfg.battery_hub_hidden));
         }
         true
     }
@@ -202,7 +213,7 @@ impl Widget for BatteryWidget {
     fn key(&self, _ctx: &Ctx) -> String {
         match &self.devices {
             None => "loading".into(),
-            Some(d) => d.iter().map(|x| format!("{}={}{}", x.id, x.percent, x.charging)).collect::<Vec<_>>().join(","),
+            Some(d) => format!("{}#{}", self.first, d.iter().map(|x| format!("{}={}{}", x.id, x.percent, x.charging)).collect::<Vec<_>>().join(",")),
         }
     }
 
@@ -226,18 +237,16 @@ impl Widget for BatteryWidget {
         let min = if message.is_some() { natural.ceil() } else { (2.0 * pad + widths.iter().cloned().fold(0.0, f32::max)).ceil() };
         let max = (520.0 * s).max(min);
         let w = ctx.width.unwrap_or(natural).clamp(min, max).round();
-        // As many devices as fit.
-        let mut used = 2.0 * pad;
-        let mut shown = 0;
-        for (i, dw) in widths.iter().enumerate() {
-            let add = dw + if i > 0 { gap } else { 0.0 };
-            if used + add > w + 0.5 {
-                break;
-            }
-            used += add;
-            shown += 1;
+        // As many devices as fit (from wherever the mouse wheel moved them on to).
+        let all = super::pages::shown(&widths, 0, w - 2.0 * pad, gap).len() == widths.len();
+        if all {
+            self.first = 0;
         }
+        let on_show = super::pages::shown(&widths, self.first, w - 2.0 * pad, gap);
+        let shown = on_show.len();
+        let used = 2.0 * pad + on_show.iter().map(|&k| widths[k]).sum::<f32>() + gap * shown.saturating_sub(1) as f32;
         self.shown = shown;
+        self.scrolls = !all;
         let (hover, pressed) = (ctx.hover == Some(0), ctx.pressed == Some(0));
         paint(ctx, surface, w, |p| {
             if hover {
@@ -250,7 +259,7 @@ impl Widget for BatteryWidget {
                 return Ok(());
             }
             let mut x = ((w - used) / 2.0 + pad).round();
-            for (i, d) in devices.iter().take(shown).enumerate() {
+            for (i, d) in on_show.iter().map(|&k| &devices[k]).enumerate() {
                 if i > 0 {
                     x += gap;
                 }
@@ -269,7 +278,16 @@ impl Widget for BatteryWidget {
             }
             Ok(())
         })?;
-        Ok(Drawn { w, zones: vec![[0.0, w]], min, max, form: shown as u8 })
+        Ok(Drawn { w, zones: vec![[0.0, w]], min, max, form: shown as u8, page: if all { 0 } else { self.first as u32 } })
+    }
+
+    fn scroll(&mut self, steps: i32) -> bool {
+        let n = self.devices.as_ref().map_or(0, Vec::len);
+        if !self.scrolls || n < 2 {
+            return false;
+        }
+        self.first = super::pages::scrolled(self.first, n, steps);
+        true
     }
 
     fn click(&mut self, _zone: usize) {
@@ -317,6 +335,14 @@ mod tests {
         // Three hours later the Redragon reading (from time 100) is too old to show.
         let d = latest(&tsv, 100 + 3 * 3600 + 1);
         assert_eq!(d.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec!["semico:1A2C"]);
+    }
+
+    #[test]
+    fn devices_hidden_in_batteryhub_show_only_when_asked() {
+        let dev = |id: &str, hidden| Device { id: id.into(), name: id.into(), percent: 50, charging: false, kind: Kind::Mouse, hidden };
+        let all = vec![dev("a", false), dev("b", true)];
+        assert_eq!(on_show(&all, false), vec![dev("a", false)]);
+        assert_eq!(on_show(&all, true), all);
     }
 
     #[test]

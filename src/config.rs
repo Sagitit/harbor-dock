@@ -122,6 +122,9 @@ pub struct Config {
     pub stocks_symbols: String,
     /// BatteryHub widget (wireless devices' batteries) and Steam downloads widget.
     pub battery_hub: bool,
+    /// The BatteryHub widget also shows devices you hid in BatteryHub (say, to keep them out of
+    /// its taskbar widget).
+    pub battery_hub_hidden: bool,
     pub steam_downloads: bool,
     /// The downloads widget also shows browser downloads (from the Downloads folder).
     pub downloads_browsers: bool,
@@ -226,6 +229,7 @@ impl Default for Config {
             stocks: false,
             stocks_symbols: "AAPL, MSFT".into(),
             battery_hub: false,
+            battery_hub_hidden: true,
             steam_downloads: false,
             downloads_browsers: true,
             tip_delay_ms: 500,
@@ -315,6 +319,13 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(backup).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn batteryhub_shows_devices_hidden_there_unless_turned_off() {
+        assert!(Config::default().battery_hub_hidden);
+        let cfg: Config = serde_json::from_str("{\"battery_hub_hidden\": false}").unwrap();
+        assert!(!cfg.battery_hub_hidden);
     }
 
     #[test]
@@ -728,6 +739,7 @@ SETTINGS
   stocks             true/false (default false): stocks widget. stocks_symbols = "AAPL, MSFT".
   battery_hub        true/false (default false): BatteryHub widget (your wireless devices'
                      batteries, from the BatteryHub app).
+  battery_hub_hidden true/false (default true): also show devices you hid in BatteryHub.
   steam_downloads    true/false (default false): downloads widget (shows while a game
                      downloads or updates, or a browser downloads a file).
   downloads_browsers true/false (default true): browser downloads in it too.

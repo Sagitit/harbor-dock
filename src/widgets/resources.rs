@@ -256,12 +256,16 @@ pub struct ResourcesWidget {
     usage: Option<Usage>,
     items: Vec<Item>,
     shown: Shown,
+    /// Too narrow for them all: the first on show (the mouse wheel moves them on), and whether
+    /// there are others to move on to.
+    first: usize,
+    scrolls: bool,
 }
 
 impl Default for ResourcesWidget {
     fn default() -> Self {
         WANTED.fetch_add(1, Ordering::Relaxed);
-        ResourcesWidget { usage: None, items: Vec::new(), shown: Shown::default() }
+        ResourcesWidget { usage: None, items: Vec::new(), shown: Shown::default(), first: 0, scrolls: false }
     }
 }
 
@@ -305,7 +309,7 @@ impl Widget for ResourcesWidget {
     }
 
     fn key(&self, _ctx: &Ctx) -> String {
-        self.items.iter().map(|i| format!("{}{}{:.2}", i.icon, i.value, i.frac.unwrap_or(-1.0))).collect::<Vec<_>>().join("|")
+        format!("{}#{}", self.first, self.items.iter().map(|i| format!("{}{}{:.2}", i.icon, i.value, i.frac.unwrap_or(-1.0))).collect::<Vec<_>>().join("|"))
     }
 
     fn draw(&mut self, ctx: &Ctx, surface: &CompositionDrawingSurface) -> Result<Drawn> {
@@ -316,20 +320,19 @@ impl Widget for ResourcesWidget {
         let min = (2.0 * pad + item_w[0]).ceil();
         let max = (520.0 * s).max(min);
         let w = ctx.width.unwrap_or(full).clamp(min, max).round();
-        // As many as fit, in order.
-        let mut shown = 0;
-        let mut used = 2.0 * pad;
-        for (k, iw) in item_w.iter().enumerate() {
-            let need = iw + if k > 0 { gap } else { 0.0 };
-            if used + need > w + 0.5 {
-                break;
-            }
-            used += need;
-            shown += 1;
+        // As many as fit, in order (from wherever the mouse wheel moved them on to).
+        let n = item_w.len();
+        let all = super::pages::shown(&item_w, 0, w - 2.0 * pad, gap).len() == n;
+        if all {
+            self.first = 0;
         }
+        let on_show = super::pages::shown(&item_w, self.first, w - 2.0 * pad, gap);
+        let shown = on_show.len();
+        let used = 2.0 * pad + on_show.iter().map(|&k| item_w[k]).sum::<f32>() + gap * shown.saturating_sub(1) as f32;
+        self.scrolls = !all;
         // What's shown sits in the middle of the glass.
         let x0 = ((w - used) / 2.0 + pad).round();
-        let items = &self.items[..shown.max(1)];
+        let items: Vec<(&Item, f32)> = on_show.iter().map(|&k| (&self.items[k], item_w[k])).collect();
         let (hover, pressed) = (ctx.hover == Some(0), ctx.pressed == Some(0));
         paint(ctx, surface, w, |p| {
             if hover {
@@ -337,23 +340,31 @@ impl Widget for ResourcesWidget {
             }
             let mid = (p.h / 2.0).round();
             let mut x = x0;
-            for (k, it) in items.iter().enumerate() {
+            for &(it, iw) in &items {
                 let tmid = if it.frac.is_some() { mid - 3.0 * s } else { mid };
                 p.text(&it.icon.to_string(), x, tmid, x + icon_w, Face::Icon, 15.0 * s, p.ink(), 0.85)?;
                 let tx = x + icon_w + 6.0 * s;
-                let tw = item_w[k] - icon_w - 6.0 * s;
+                let tw = iw - icon_w - 6.0 * s;
                 let face = if it.frac.is_some() { Face::Bold } else { Face::Text };
                 p.text(&it.value, tx, tmid, tx + tw + 2.0 * s, face, size, p.ink(), 0.96)?;
                 if let Some(f) = it.frac {
                     // Busy: the bar turns amber, then red.
                     let colour = if f > 0.9 { (1.0, 0.35, 0.3) } else if f > 0.75 { (1.0, 0.7, 0.2) } else { p.ink() };
-                    p.bar(x, mid + 9.0 * s, item_w[k], f, colour)?;
+                    p.bar(x, mid + 9.0 * s, iw, f, colour)?;
                 }
-                x += item_w[k] + gap;
+                x += iw + gap;
             }
             Ok(())
         })?;
-        Ok(Drawn { w, zones: vec![[0.0, w]], min, max, form: shown as u8 })
+        Ok(Drawn { w, zones: vec![[0.0, w]], min, max, form: shown as u8, page: if all { 0 } else { self.first as u32 } })
+    }
+
+    fn scroll(&mut self, steps: i32) -> bool {
+        if !self.scrolls {
+            return false;
+        }
+        self.first = super::pages::scrolled(self.first, self.items.len(), steps);
+        true
     }
 
     fn click(&mut self, _zone: usize) {

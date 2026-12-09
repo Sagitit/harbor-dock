@@ -6,6 +6,7 @@ pub mod files;
 pub mod music;
 pub mod names;
 pub mod paint;
+pub mod pages;
 pub mod resources;
 pub mod slot;
 pub mod steam;
@@ -45,6 +46,8 @@ pub struct Drawn {
     pub max: f32,
     /// Which of its layouts it drew (how much fits at this width): a change fades in.
     pub form: u8,
+    /// The first of its items on show, when they don't all fit (0 otherwise): a change slides.
+    pub page: u32,
 }
 
 /// One kind of widget: what it shows and what it does. Its place on the dock, glass, hover
@@ -77,11 +80,44 @@ pub trait Widget {
     }
     fn on_drag(&mut self, _u: f32) {}
     fn on_release(&mut self, _u: f32) {}
+    /// The mouse wheel turned over it (`steps` more than zero: on to the next items). True if
+    /// it now shows others.
+    fn scroll(&mut self, _steps: i32) -> bool {
+        false
+    }
 }
 
 /// The docks tucked away (by window): widgets pause only when every dock is.
 static HIDDEN: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
 static DOCKS_SEEN: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+/// When a widget was last being resized (widgets that take turns wait while one is).
+static RESIZED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// A widget's edge is held (resizing), from the press to letting go.
+static RESIZE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_resize_held(held: bool) {
+    RESIZE_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+    if !held {
+        mark_resizing();
+    }
+}
+
+/// A widget is being resized right now.
+pub fn mark_resizing() {
+    if let Ok(mut r) = RESIZED.lock() {
+        *r = Some(std::time::Instant::now());
+    }
+}
+
+/// Whether a widget was being resized in the last `d`.
+pub fn resized_within(d: std::time::Duration) -> bool {
+    if RESIZE_HELD.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    RESIZED.lock().ok().and_then(|r| *r).is_some_and(|t| t.elapsed() < d)
+}
 
 /// Whether the dock is showing (widgets that read things in the background pause while it's
 /// tucked away).
@@ -445,6 +481,13 @@ pub fn fit(left: &[StripItem], right: &[StripItem], apps_w: f32, tray_w: f32, ga
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_widget_being_resized_counts_as_lately_resized() {
+        mark_resizing();
+        assert!(resized_within(std::time::Duration::from_secs(1)));
+        assert!(!resized_within(std::time::Duration::ZERO));
+    }
 
     #[test]
     fn order_entries_round_trip() {

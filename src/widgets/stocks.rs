@@ -115,6 +115,8 @@ static NUDGE: AtomicBool = AtomicBool::new(false);
 /// Shows one quote at a time: which one, and whether it should move on every 5 s.
 static TURN: AtomicUsize = AtomicUsize::new(0);
 static ROTATE: AtomicBool = AtomicBool::new(false);
+/// The mouse wheel just moved them on: the next turn waits a little longer.
+static SCROLLED: AtomicBool = AtomicBool::new(false);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     let mut g = STATE.lock().ok()?;
@@ -145,6 +147,13 @@ fn start() {
                     fetch(&want);
                     crate::media::poke();
                 }
+            }
+            if SCROLLED.swap(false, Ordering::Relaxed) {
+                last_turn = Instant::now() + Duration::from_secs(5);
+            }
+            // Not while a widget is being resized (the quote would change under the mouse).
+            if super::resized_within(Duration::from_secs(2)) {
+                last_turn = Instant::now();
             }
             if ROTATE.load(Ordering::Relaxed) && last_turn.elapsed() >= Duration::from_secs(5) && super::dock_shown() {
                 last_turn = Instant::now();
@@ -205,6 +214,33 @@ impl Drop for StocksWidget {
     }
 }
 
+/// Where one quote on show goes: `x` its left edge, `zone` the part that takes its clicks, `pill`
+/// the edges given to the hover pill (as much room each side of the quote).
+pub(crate) struct Place {
+    pub x: f32,
+    pub zone: [f32; 2],
+    pub pill: [f32; 2],
+}
+
+/// The quotes on show (`widths`, in order), centred as a row in glass `w` wide.
+pub(crate) fn places(widths: &[f32], w: f32, pad: f32, gap: f32) -> Vec<Place> {
+    let used = 2.0 * pad + widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+    let mut x = ((w - used) / 2.0 + pad).round();
+    let n = widths.len();
+    let mut v = Vec::with_capacity(n);
+    for (k, &cw) in widths.iter().enumerate() {
+        let zone = [if k == 0 { 0.0 } else { x - gap / 2.0 }, if k + 1 == n { w } else { x + cw + gap / 2.0 }];
+        v.push(Place { x, zone, pill: [x - pad, x + cw + pad] });
+        x += cw + gap;
+    }
+    v
+}
+
+/// Where a line `line` wide starts, to sit in the middle of a quote at `x`, `card` wide.
+fn centred(x: f32, card: f32, line: f32) -> f32 {
+    x + (card - line) / 2.0
+}
+
 impl Widget for StocksWidget {
     fn id(&self) -> WidgetId {
         WidgetId::Stocks
@@ -256,7 +292,7 @@ impl Widget for StocksWidget {
                 Ok(())
             })?;
             self.shown.clear();
-            return Ok(Drawn { w, zones: vec![[0.0, w]], min: w, max: (520.0 * s).max(w), form: 0 });
+            return Ok(Drawn { w, zones: vec![[0.0, w]], min: w, max: (520.0 * s).max(w), form: 0, page: 0 });
         }
         // Each quote: the symbol and price over the change.
         let card = |q: &Quote| {
@@ -272,74 +308,61 @@ impl Widget for StocksWidget {
         sorted.sort_by(|a, b| b.total_cmp(a));
         let natural: f32 = 2.0 * pad + sorted.iter().take(2).sum::<f32>() + if widths.len() > 1 { gap } else { 0.0 };
         let w = ctx.width.unwrap_or(natural).clamp(min, max).round();
-        // As many side by side as fit; if that's not all of them, one at a time, taking turns.
-        let mut fit = 0;
-        let mut used = 2.0 * pad;
-        for (k, cw) in widths.iter().enumerate() {
-            let need = cw + if k > 0 { gap } else { 0.0 };
-            if used + need > w + 0.5 {
-                break;
-            }
-            used += need;
-            fit += 1;
-        }
-        // Not room for all: as many as fit, moving along one every 5 s (and only as many as
-        // fit whichever ones are on show).
+        // As many side by side as fit; if that's not all of them, as many as fit from the one
+        // whose turn it is (they take turns every 5 s, and the mouse wheel moves them on).
         let n = self.quotes.len();
-        let rotate = fit < n;
+        let all = super::pages::shown(&widths, 0, w - 2.0 * pad, gap).len() == n;
+        let rotate = !all;
+        // Just made too narrow for them all: start from the first.
+        if rotate && !ROTATE.swap(true, Ordering::Relaxed) {
+            TURN.store(0, Ordering::Relaxed);
+            self.turn = 0;
+        }
         ROTATE.store(rotate, Ordering::Relaxed);
-        self.shown = if rotate {
-            let first = self.turn % n;
-            let mut shown = vec![first];
-            let mut used = 2.0 * pad + widths[first];
-            for j in 1..fit.max(1) {
-                let k = (first + j) % n;
-                if used + gap + widths[k] > w + 0.5 {
-                    break;
-                }
-                used += gap + widths[k];
-                shown.push(k);
-            }
-            shown
-        } else {
-            (0..n).collect()
-        };
-        let used = 2.0 * pad + self.shown.iter().map(|&k| widths[k]).sum::<f32>() + gap * (self.shown.len().saturating_sub(1)) as f32;
-        let mut x = ((w - used) / 2.0 + pad).round();
-        let mut zones = Vec::new();
-        let mut places = Vec::new();
-        for &k in &self.shown {
-            zones.push([x - gap / 2.0, x + widths[k] + gap / 2.0]);
-            places.push(x);
-            x += widths[k] + gap;
-        }
-        if let Some(z) = zones.first_mut() {
-            z[0] = 0.0;
-        }
-        if let Some(z) = zones.last_mut() {
-            z[1] = w;
-        }
+        let first = if rotate { self.turn % n } else { 0 };
+        self.shown = super::pages::shown(&widths, first, w - 2.0 * pad, gap);
+        let fit = self.shown.len();
+        let shown_w: Vec<f32> = self.shown.iter().map(|&k| widths[k]).collect();
+        let spots = places(&shown_w, w, pad, gap);
+        let zones: Vec<[f32; 2]> = spots.iter().map(|q| q.zone).collect();
         let alpha = if self.stale { 0.5 } else { 0.96 };
         let (hover, pressed) = (ctx.hover, ctx.pressed);
         let quotes = &self.quotes;
         let shown = &self.shown;
         paint(ctx, surface, w, |p| {
-            if let Some(h) = hover.filter(|&h| h < zones.len()) {
-                p.hover(zones[h][0], zones[h][1], pressed == Some(h))?;
+            if let Some(q) = hover.and_then(|h| spots.get(h)) {
+                p.hover(q.pill[0], q.pill[1], pressed == hover)?;
             }
             let mid = (p.h / 2.0).round();
             for (n, &k) in shown.iter().enumerate() {
                 let q = &quotes[k];
-                let x = places[n];
-                let sw = p.text(&q.symbol, x, mid - 8.0 * s, x + widths[k], Face::Bold, size, p.ink(), alpha)?;
-                p.text(&price(q.price), x + sw + 8.0 * s, mid - 8.0 * s, x + widths[k] + 2.0 * s, Face::Text, size, p.ink(), alpha * 0.85)?;
+                let (x, cw) = (spots[n].x, widths[k]);
+                // Each line in the middle of its quote.
+                let top = measure(ctx, &q.symbol, Face::Bold, size) + 8.0 * s + measure(ctx, &price(q.price), Face::Text, size);
+                let tx = centred(x, cw, top).round();
+                let sw = p.text(&q.symbol, tx, mid - 8.0 * s, x + cw, Face::Bold, size, p.ink(), alpha)?;
+                p.text(&price(q.price), tx + sw + 8.0 * s, mid - 8.0 * s, x + cw + 2.0 * s, Face::Text, size, p.ink(), alpha * 0.85)?;
                 let colour = if q.change_pct >= 0.0 { (0.33, 0.85, 0.47) } else { (1.0, 0.42, 0.4) };
                 let colour = if self.stale { p.ink() } else { colour };
-                p.text(&change(q.change_pct), x, mid + 9.0 * s, x + widths[k] + 2.0 * s, Face::Text, 11.5 * s, colour, alpha)?;
+                let ch = change(q.change_pct);
+                let cx = centred(x, cw, measure(ctx, &ch, Face::Text, 11.5 * s)).round();
+                p.text(&ch, cx, mid + 9.0 * s, x + cw + 2.0 * s, Face::Text, 11.5 * s, colour, alpha)?;
             }
             Ok(())
         })?;
-        Ok(Drawn { w, zones, min, max, form: fit as u8 })
+        Ok(Drawn { w, zones, min, max, form: fit as u8, page: first as u32 })
+    }
+
+    fn scroll(&mut self, steps: i32) -> bool {
+        let n = self.quotes.len();
+        if !ROTATE.load(Ordering::Relaxed) || n < 2 {
+            return false;
+        }
+        let t = super::pages::scrolled(self.turn % n, n, steps);
+        TURN.store(t, Ordering::Relaxed);
+        self.turn = t;
+        SCROLLED.store(true, Ordering::Relaxed);
+        true
     }
 
     fn click(&mut self, zone: usize) {
@@ -366,6 +389,28 @@ mod tests {
     use super::*;
 
     const AAPL: &[u8] = br#"{"chart":{"result":[{"meta":{"currency":"USD","symbol":"AAPL","regularMarketPrice":110.0,"chartPreviousClose":100.0,"longName":"Apple Inc.","shortName":"Apple Inc.","regularMarketTime":1765300000,"currentTradingPeriod":{"pre":{"start":1765270800,"end":1765290600},"regular":{"start":1765290600,"end":1765314000}}},"timestamp":[1765300000],"indicators":{"quote":[{}]}}],"error":null}}"#;
+
+    #[test]
+    fn each_hover_pill_has_equal_room_both_sides_and_stays_off_its_neighbour() {
+        // Two quotes in glass sized to fit them, and the same glass made wider.
+        let (pad, gap) = (16.0, 20.6);
+        for w in [229.0, 300.0] {
+            let p = places(&[86.0, 90.0], w, pad, gap);
+            for (k, q) in p.iter().enumerate() {
+                let (left, right) = (q.x - q.pill[0], q.pill[1] - (q.x + [86.0, 90.0][k]));
+                assert!((left - right).abs() < 0.01, "quote {k}: {left} left, {right} right");
+                assert!(q.pill[0] >= 0.0 && q.pill[1] <= w);
+            }
+            assert!(p[0].pill[1] < p[1].x, "the first pill runs into the second quote");
+            assert!(p[1].pill[0] > p[0].x + 86.0, "the second pill runs into the first quote");
+        }
+    }
+
+    #[test]
+    fn both_lines_sit_in_the_middle_of_their_quote() {
+        assert_eq!(centred(100.0, 90.0, 60.0), 115.0);
+        assert_eq!(centred(100.0, 90.0, 90.0), 100.0);
+    }
 
     #[test]
     fn symbols_cleans_input() {

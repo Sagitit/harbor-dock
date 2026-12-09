@@ -47,6 +47,20 @@ pub struct WidgetSlot {
     pub gw: f32,
     /// The layout it last drew (see `Drawn::form`); None before its first picture.
     pub form: Option<u8>,
+    /// The first item it last drew (see `Drawn::page`).
+    pub page: Option<u32>,
+    /// The picture before, on show only while the new one takes over (sliding or fading in).
+    pub ghost: SpriteVisual,
+    /// The ghost's surface, and each surface's brush (they swap places on every new picture).
+    pub spare: CompositionDrawingSurface,
+    pub brush: CompositionSurfaceBrush,
+    pub spare_brush: CompositionSurfaceBrush,
+    /// `P`: how far a takeover has got (0 to 1); `D`: how far (px) and which way it slides.
+    pub fx: CompositionPropertySet,
+    /// Until when a takeover is under way.
+    pub fx_until: Option<std::time::Instant>,
+    /// Which way the mouse wheel last moved it on (0: it wasn't).
+    pub scroll_dir: i32,
 }
 
 impl WidgetSlot {
@@ -91,9 +105,85 @@ pub fn resize_width(start_w: f32, dx: f32, outer_is_left: bool, min: f32, max: f
     (start_w + grow).clamp(min, max.max(min))
 }
 
+/// How much the dock animates: fully, gently (Windows' "reduce motion"), or not at all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Motion {
+    Full,
+    Reduced,
+    Off,
+}
+
+/// How a widget's new picture takes over from the last.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    /// Straight away (its own contents changed, or nothing moves).
+    Still,
+    /// The next item rises in from below (1), or the one before drops in from above (-1).
+    Slide(i32),
+    /// The old fades out as the new fades in.
+    Fade,
+}
+
+/// `before` and `after`: the (layout, first item) drawn. `dir`: which way it was just scrolled
+/// (0: it moved on by itself). Resizing crossfades; showing other items slides; anything else
+/// (a price ticking) is just drawn.
+pub fn change(before: Option<(u8, u32)>, after: (u8, u32), resizing: bool, dir: i32, motion: Motion) -> Change {
+    let Some(before) = before else { return Change::Still };
+    if motion == Motion::Off || before == after {
+        return Change::Still;
+    }
+    if resizing {
+        return Change::Fade;
+    }
+    if before.1 == after.1 {
+        return Change::Still;
+    }
+    if motion == Motion::Reduced { Change::Fade } else { Change::Slide(if dir < 0 { -1 } else { 1 }) }
+}
+
+/// The wheel turned by `delta` (Windows units: 120 a notch, up more than zero) with `acc` left
+/// over from before: how many items to move on (more than zero: the next ones) and what's left.
+pub fn wheel_steps(acc: i32, delta: i32) -> (i32, i32) {
+    // Turning back the other way starts afresh.
+    let acc = if acc != 0 && acc.signum() != delta.signum() { 0 } else { acc };
+    let total = acc + delta;
+    let notches = total / 120;
+    (-notches, total - notches * 120)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_item_slides_in_the_way_you_scrolled() {
+        assert_eq!(change(Some((1, 0)), (1, 1), false, 1, Motion::Full), Change::Slide(1));
+        assert_eq!(change(Some((1, 1)), (1, 0), false, -1, Motion::Full), Change::Slide(-1));
+        // Taking turns by itself: on to the next.
+        assert_eq!(change(Some((1, 2)), (1, 0), false, 0, Motion::Full), Change::Slide(1));
+    }
+
+    #[test]
+    fn resizing_crossfades_instead_of_popping() {
+        assert_eq!(change(Some((2, 0)), (1, 0), true, 0, Motion::Full), Change::Fade);
+        assert_eq!(change(Some((1, 0)), (1, 1), true, 0, Motion::Full), Change::Fade);
+        assert_eq!(change(Some((1, 0)), (1, 0), true, 0, Motion::Full), Change::Still);
+    }
+
+    #[test]
+    fn its_own_contents_changing_doesnt_animate() {
+        // A battery starting to charge, a price ticking: same layout, same item.
+        assert_eq!(change(Some((2, 0)), (2, 0), false, 0, Motion::Full), Change::Still);
+        assert_eq!(change(Some((2, 0)), (1, 0), false, 0, Motion::Full), Change::Still);
+        assert_eq!(change(None, (1, 0), false, 1, Motion::Full), Change::Still);
+    }
+
+    #[test]
+    fn reduced_motion_fades_and_no_animations_means_none() {
+        assert_eq!(change(Some((1, 0)), (1, 1), false, 1, Motion::Reduced), Change::Fade);
+        assert_eq!(change(Some((1, 0)), (1, 1), false, 1, Motion::Off), Change::Still);
+        assert_eq!(change(Some((2, 0)), (1, 0), true, 0, Motion::Off), Change::Still);
+    }
 
     #[test]
     fn drop_target_between_two() {
@@ -104,6 +194,24 @@ mod tests {
     #[test]
     fn drop_target_into_empty_right_strip() {
         assert_eq!(drop_target(&[500.0], &[], 600.0, 1000.0, 1100.0), (Strip::Right, 0));
+    }
+
+    #[test]
+    fn the_wheel_moves_one_item_per_notch_however_it_arrives() {
+        // One notch down in one message, or in four small ones from a touchpad.
+        assert_eq!(wheel_steps(0, -120), (1, 0));
+        let mut acc = 0;
+        let mut steps = 0;
+        for _ in 0..4 {
+            let (s, a) = wheel_steps(acc, -30);
+            steps += s;
+            acc = a;
+        }
+        assert_eq!((steps, acc), (1, 0));
+        // Two notches up at once: back two.
+        assert_eq!(wheel_steps(0, 240), (-2, 0));
+        // Turning back the other way starts afresh.
+        assert_eq!(wheel_steps(-90, 60), (0, 60));
     }
 
     #[test]
