@@ -155,6 +155,10 @@ pub struct Config {
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
     pub only_this_display_apps: bool,
+    /// Drag a file, shortcut or app from Explorer, the desktop or Start onto the dock to pin it.
+    pub drag_to_pin: bool,
+    /// A Recycle Bin at the end of the dock: click to open it, drop files on it to recycle them.
+    pub recycle_bin: bool,
     /// Your pinned apps, in order.
     pub pinned: Vec<PinnedApp>,
 }
@@ -249,6 +253,8 @@ impl Default for Config {
             liquid_dark: 12.0,
             display: "main".into(),
             only_this_display_apps: false,
+            drag_to_pin: true,
+            recycle_bin: false,
             pinned: Vec::new(),
         }
     }
@@ -319,6 +325,26 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(backup).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn the_dock_never_saves_over_a_file_with_a_typo() {
+        let good = serde_json::to_string_pretty(&Config::default()).unwrap();
+        assert_eq!(may_save(None, ""), SaveCheck::Ok);
+        assert_eq!(may_save(Some(&good), &good), SaveCheck::Ok);
+        assert_eq!(may_save(Some(&good), "older text"), SaveCheck::ChangedElsewhere);
+        // Hand-edited with a mistake: the dock keeps its hands off it.
+        assert_eq!(may_save(Some("{ \"icon_size\": 48,, }"), "{ \"icon_size\": 48,, }"), SaveCheck::Broken);
+    }
+
+    #[test]
+    fn drag_to_pin_is_on_and_the_recycle_bin_off_unless_chosen() {
+        let d = Config::default();
+        assert!(d.drag_to_pin);
+        assert!(!d.recycle_bin);
+        let cfg: Config = serde_json::from_str("{\"drag_to_pin\": false, \"recycle_bin\": true}").unwrap();
+        assert!(!cfg.drag_to_pin);
+        assert!(cfg.recycle_bin);
     }
 
     #[test]
@@ -395,14 +421,6 @@ impl Config {
         }
     }
 
-    /// The file as it is now, and its text, only if it reads cleanly (no fallback to defaults
-    /// or the backup: for building a change on top of it).
-    pub fn read_clean() -> Option<(Config, String)> {
-        let text = std::fs::read_to_string(config_path()).ok()?;
-        let cfg = serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}')).ok()?;
-        Some((cfg.sanitized(), text))
-    }
-
     pub fn save(&self) -> io::Result<String> {
         self.save_to(&config_path(), true)
     }
@@ -475,6 +493,26 @@ impl Config {
     /// The magic-lamp minimize (off with Reduce motion: windows just shrink into their icon).
     pub fn lamp(&self) -> bool {
         self.magic_lamp && !self.reduce_motion
+    }
+}
+
+/// Whether the dock may save its change over the settings file as it is on disk (`on_disk`;
+/// None: no file), given the text the dock last read (`loaded`).
+#[derive(Debug, PartialEq)]
+pub enum SaveCheck {
+    Ok,
+    /// Settings (or another dock) saved since: the change was worked out from an older copy.
+    ChangedElsewhere,
+    /// The file has a mistake in it (edited by hand): saving would throw the person's edits away.
+    Broken,
+}
+
+pub fn may_save(on_disk: Option<&str>, loaded: &str) -> SaveCheck {
+    match on_disk {
+        None => SaveCheck::Ok,
+        Some(text) if serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}')).is_err() => SaveCheck::Broken,
+        Some(text) if text != loaded => SaveCheck::ChangedElsewhere,
+        Some(_) => SaveCheck::Ok,
     }
 }
 
@@ -761,9 +799,14 @@ SETTINGS
   only_this_display_apps
                      true/false: with a dock on every display, each dock only shows apps whose
                      windows are on that display (pinned apps always show).
+  drag_to_pin        true/false (default true): drag a file, shortcut or app from Explorer,
+                     the desktop or Start onto the dock to pin it where you let go.
+  recycle_bin        true/false (default false): a Recycle Bin at the end of the dock. Click it
+                     to open it, right-click to empty it, drop files on it to recycle them.
 
 PINNED APPS
-  Easiest: right-click any open app on the dock and choose "Pin to dock".
+  Easiest: right-click any open app on the dock and choose "Keep in dock", or drag a
+  file, shortcut or app from Explorer, the desktop or Start onto the dock.
   Or edit the "pinned" list. Each entry has a "name" and a "path":
     {"name": "Notepad", "path": "C:\\Windows\\notepad.exe"}
   Note the double backslashes. Paths can be a program (.exe), a shortcut (.lnk),

@@ -1006,7 +1006,7 @@ fn close(a: &[u8], b: &[u8]) -> bool {
     diff / (a.len() as u64) < 6
 }
 
-unsafe fn icon_raw(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {
+pub(crate) unsafe fn icon_raw(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
         if icon.is_invalid() {
             return None;

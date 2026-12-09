@@ -589,6 +589,8 @@ impl View<'_> {
             "smart_hide" => c.smart_hide,
             "hide_in_fullscreen" => c.hide_in_fullscreen,
             "show_running_apps" => c.show_running_apps,
+            "drag_to_pin" => c.drag_to_pin,
+            "recycle_bin" => c.recycle_bin,
             "window_previews" => c.window_previews,
             "startup" => self.startup,
             "status_area" => c.status_area,
@@ -891,6 +893,8 @@ impl View<'_> {
                     None,
                     one(vec![
                         row("show_running_apps", "\u{E71D}", "Show open apps that aren't pinned", "They appear after a divider", Toggle),
+                        row("drag_to_pin", "\u{E718}", "Drag to pin", "Drop a file, shortcut or app from Explorer, the desktop or Start onto the dock to keep it there", Toggle),
+                        row("recycle_bin", "\u{E74D}", "Recycle Bin", "At the end of the dock. Drop files on it to recycle them; right-click to empty it", Toggle),
                         row("window_previews", "\u{E890}", "Window previews", "Rest the mouse on an open app to see each of its windows", Toggle),
                         row("preview_title_size", "\u{E8D2}", "Preview title size", "How big window names are over the previews", Slider { min: 9.0, max: 20.0, step: 1.0, unit: " pt", decimals: 0 }),
                         row("preview_title_bold", "\u{E8DD}", "Bold preview titles", "Window names over the previews in bold", Toggle),
@@ -1283,6 +1287,8 @@ impl Settings {
             "smart_hide" => c.smart_hide = v,
             "hide_in_fullscreen" => c.hide_in_fullscreen = v,
             "show_running_apps" => c.show_running_apps = v,
+            "drag_to_pin" => c.drag_to_pin = v,
+            "recycle_bin" => c.recycle_bin = v,
             "window_previews" => c.window_previews = v,
             "status_area" => c.status_area = v,
             "clock_seconds" => c.clock_seconds = v,
@@ -1557,6 +1563,8 @@ impl Settings {
                 c.auto_hide_delay_ms = d.auto_hide_delay_ms;
                 c.hide_in_fullscreen = d.hide_in_fullscreen;
                 c.show_running_apps = d.show_running_apps;
+                c.drag_to_pin = d.drag_to_pin;
+                c.recycle_bin = d.recycle_bin;
                 c.window_previews = d.window_previews;
                 c.preview_title_size = d.preview_title_size;
                 c.preview_title_bold = d.preview_title_bold;
@@ -2872,7 +2880,7 @@ mod tests {
     const ALL_KEYS: &[&str] = &[
         "icon_size", "magnification", "magnify_range", "icon_style", "icon_theme", "icon_tint", "icon_shape", "icon_background", "indicator_style", "indicator_color",
         "background", "steady_blur", "background_opacity", "border", "corner_radius", "padding", "spacing", "bottom_margin", "show_labels", "liquid_bend",
-        "liquid_blur", "liquid_vivid", "liquid_dark", "liquid_rim", "auto_hide", "smart_hide", "auto_hide_delay_ms", "hide_in_fullscreen", "show_running_apps",
+        "liquid_blur", "liquid_vivid", "liquid_dark", "liquid_rim", "auto_hide", "smart_hide", "auto_hide_delay_ms", "hide_in_fullscreen", "show_running_apps", "drag_to_pin", "recycle_bin",
         "window_previews", "preview_title_size", "preview_title_bold", "startup", "startup_mode", "startup_tips", "oled_care", "status_area", "clock_seconds",
         "tip_delay_ms", "hide_taskbar", "tips", "magic_lamp", "lamp_style", "bounce_on_launch", "reduce_motion", "anim_speed", "animation_ms", "popup_speed", "lamp_speed",
         "preview_speed", "display", "only_this_display_apps", "qs_brightness", "qs_brightness_all", "qs_volume", "qs_mic", "qs_devices", "qs_battery", "qs_tips",

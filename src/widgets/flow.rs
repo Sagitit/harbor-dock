@@ -67,6 +67,12 @@ impl Flow {
         v
     }
 
+    /// No parts any more (the widget shows a message instead): nothing moving, and parts that
+    /// come back appear at once.
+    pub fn reset(&mut self) {
+        self.settle(&[]);
+    }
+
     /// Everything where it belongs, nothing moving.
     fn settle(&mut self, target: &[(u32, f32, f32)]) {
         self.target = target.to_vec();
@@ -104,6 +110,18 @@ impl Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_mid_move_stops_the_frames() {
+        let mut f = Flow::default();
+        let now = Instant::now();
+        f.at(&[(1, 0.0, 0.0)], now, true, 1.0);
+        f.at(&[(1, 40.0, 0.0)], now, true, 1.0);
+        assert!(f.moving(now));
+        // The widget shows a message instead of its parts: nothing is moving any more.
+        f.reset();
+        assert!(!f.moving(now));
+    }
 
     fn find(v: &[Part], id: u32) -> Option<Part> {
         v.iter().copied().find(|p| p.id == id)

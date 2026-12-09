@@ -285,6 +285,8 @@ impl Widget for StocksWidget {
         };
         if let Some(m) = message {
             ROTATE.store(false, Ordering::Relaxed);
+            // No quotes drawn: none can still be moving (or it would redraw every frame).
+            self.flow.reset();
             let w = (2.0 * pad + measure(ctx, m, Face::Text, size)).ceil();
             let (hover, pressed) = (ctx.hover == Some(0), ctx.pressed == Some(0));
             paint(ctx, surface, w, |p| {

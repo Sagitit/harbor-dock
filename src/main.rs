@@ -42,6 +42,7 @@ mod motion;
 mod power;
 mod trayicon;
 mod settings;
+mod filedrop;
 mod setup;
 mod status;
 mod tray;
@@ -84,6 +85,8 @@ static SMART_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 thread_local! {
+    /// A widget frame that came while its dock was busy, per dock window: sent again shortly.
+    static FRAME_RETRY: RefCell<std::collections::HashMap<isize, usize>> = RefCell::new(Default::default());
     static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
     static ENGINE: RefCell<Option<Rc<gfx::Engine>>> = const { RefCell::new(None) };
 }
@@ -216,7 +219,31 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             true
         }
-        crate::dock::WM_APP_WIDGET_FRAME => with_dock(hwnd, |d| d.on_flow_frame(wp.0)),
+        crate::dock::WM_APP_WIDGET_FRAME => {
+            // Busy (a menu open): this frame keeps the animation going, so it's sent again
+            // shortly rather than lost (the frame clock waits for it).
+            if !with_dock(hwnd, |d| d.on_flow_frame(wp.0)) {
+                FRAME_RETRY.with(|r| r.borrow_mut().insert(hwnd.0 as isize, wp.0));
+                unsafe {
+                    SetTimer(hwnd, crate::dock::TIMER_FRAME_RETRY, 30, None);
+                }
+            }
+            true
+        }
+        crate::dock::WM_APP_DROP_LEAVE => {
+            if !with_dock(hwnd, |d| d.drop_leave()) {
+                unsafe {
+                    SetTimer(hwnd, crate::dock::TIMER_DROP_LEAVE, 50, None);
+                }
+            }
+            true
+        }
+        // Files were recycled or the bin emptied: its picture changes at once (the timer would
+        // see it soon too).
+        crate::dock::WM_APP_BIN => {
+            with_dock(hwnd, |d| d.check_bin());
+            true
+        }
         crate::liquid::WM_APP_LIQUID => {
             // The pop-ups' copies first: the dock may be busy (a menu of its own is open).
             crate::liquid::on_message(hwnd);
@@ -260,6 +287,29 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 TIMER_PREVIEW_HIDE => with_dock(hwnd, |d| d.on_preview_hide_timer()),
                 TIMER_STATUS => with_dock(hwnd, |d| d.on_status_timer()),
                 TIMER_TIP => with_dock(hwnd, |d| d.on_tip_timer()),
+                crate::dock::TIMER_FRAME_RETRY => {
+                    if let Some(generation) = FRAME_RETRY.with(|r| r.borrow_mut().remove(&(hwnd.0 as isize))) {
+                        unsafe {
+                            let _ = PostMessageW(hwnd, crate::dock::WM_APP_WIDGET_FRAME, WPARAM(generation), LPARAM(0));
+                        }
+                    }
+                    true
+                }
+                crate::dock::TIMER_DROP_LEAVE => {
+                    unsafe {
+                        let _ = PostMessageW(hwnd, crate::dock::WM_APP_DROP_LEAVE, WPARAM(0), LPARAM(0));
+                    }
+                    true
+                }
+                TIMER_BIN => {
+                    // (Busy, a menu open: look again shortly.)
+                    if !with_dock(hwnd, |d| d.check_bin()) {
+                        unsafe {
+                            SetTimer(hwnd, id, 500, None);
+                        }
+                    }
+                    true
+                }
                 // While the dock is busy (its menu open), these must not be lost: try again shortly.
                 crate::dock::TIMER_LEAVE => {
                     // (Still busy: the next try.)
@@ -753,6 +803,7 @@ fn sync_docks() {
                 dock::forget_icon_spots(dock.hwnd);
                 unsafe {
                     crate::widgets::forget_dock(dock.hwnd.0 as isize);
+                    filedrop::unregister(dock.hwnd);
                     let _ = DestroyWindow(dock.hwnd);
                 }
             }
@@ -798,6 +849,8 @@ fn create_dock(engine: &Rc<gfx::Engine>, mon: HMONITOR) -> Option<Dock> {
             return None;
         };
         let dock = Dock::new(hwnd, gfx, mon);
+        // Files, shortcuts and apps can be dragged onto it (to pin them, or into the Recycle Bin).
+        filedrop::register(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Some(dock)
     }

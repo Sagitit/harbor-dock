@@ -2,6 +2,7 @@
 
 use crate::apps::{self, APPS_FOLDER, Target, WinInfo, WindowScanner};
 use crate::config::{self, Config, PinnedApp, parse_color};
+use crate::filedrop::{Allowed, DropAction, Dropped, Slot};
 use crate::gfx::{Gfx, IconShape, IconStyle, color, ms, v2, v3};
 use crate::preview::{Preview, PreviewClick};
 use std::collections::HashMap;
@@ -46,6 +47,23 @@ pub const TIMER_TIP: usize = 16;
 pub const TIMER_LEAVE: usize = 17;
 /// Dock timer: a widget's list is open (several downloads): show it as it is now (once a second).
 pub const TIMER_LIST: usize = 18;
+/// Dock timer: look whether the Recycle Bin has gone from empty to full or back.
+pub const TIMER_BIN: usize = 19;
+/// Sent to a dock: files were recycled or the Recycle Bin was emptied (look at it again).
+pub const WM_APP_BIN: u32 = WM_APP + 80;
+/// Sent to a dock: a drag left it while it was busy (close the gap now).
+pub const WM_APP_DROP_LEAVE: u32 = WM_APP + 81;
+/// Dock timer: send again a widget frame that came while the dock was busy.
+pub const TIMER_FRAME_RETRY: usize = 20;
+/// Dock timer: try again to close the gap of a drag that left while the dock was busy.
+pub const TIMER_DROP_LEAVE: usize = 21;
+/// The Recycle Bin's picture, as an icon "path": BIN_ICON + "full" or "empty".
+const BIN_ICON: &str = "::bin-";
+
+fn bin_icon_key(full: bool) -> String {
+    format!("{BIN_ICON}{}", if full { "full" } else { "empty" })
+}
+
 /// Steady blur's strength and colour boost, matched to Windows' own blur.
 const STEADY_BLUR: f32 = 20.0;
 const STEADY_VIVID: f32 = 1.25;
@@ -128,6 +146,8 @@ pub struct Item {
     launch: String,
     args: String,
     pin_index: Option<usize>,
+    /// The Recycle Bin (at the dock's end), not an app.
+    bin: bool,
     windows: Vec<HWND>,
     slot: ContainerVisual,
     sprite: SpriteVisual,
@@ -152,6 +172,8 @@ struct Layout {
     centers: Vec<f32>,
     scales: Vec<f32>,
     sep_x: Option<f32>,
+    /// The line before the Recycle Bin.
+    bin_sep_x: Option<f32>,
     /// Left edge of the status area (its own glass island, right of the apps).
     status_left: f32,
     left: f32,
@@ -265,6 +287,23 @@ pub struct Dock {
     /// width until then, so it isn't cut off past the dock's ends.
     widget_wide_until: Option<std::time::Instant>,
     sys: crate::status::State,
+    /// Something being dragged in from Explorer, the desktop or Start.
+    file_drop: Option<FileDrop>,
+    /// The line before the Recycle Bin, where its glide has got to, and whether it shows.
+    bin_separator: Option<SpriteVisual>,
+    sr2: f32,
+    sep2_visible: bool,
+    /// The Recycle Bin's picture now: full or empty (None: not looked yet).
+    bin_full: Option<bool>,
+}
+
+/// Something dragged in from outside, over the dock.
+#[derive(Clone, Copy, Default)]
+struct FileDrop {
+    /// The pinned spot it would take (room is made there).
+    gap: Option<usize>,
+    /// Over the Recycle Bin: it would go there.
+    bin: bool,
 }
 
 /// A left-button press on an icon. It becomes a drag once the mouse moves a few pixels.
@@ -341,6 +380,11 @@ impl Dock {
             flow_frames: crate::frames::FrameClock::new(),
             widget_wide_until: None,
             sys: Default::default(),
+            file_drop: None,
+            bin_separator: None,
+            sr2: 0.0,
+            sep2_visible: false,
+            bin_full: None,
         };
         config::write_help_file();
         dock.rebuild();
@@ -379,6 +423,14 @@ impl Dock {
             }
         };
         self.refresh();
+        unsafe {
+            // The Recycle Bin's picture follows it filling and emptying (it's looked at now and then).
+            if self.cfg.recycle_bin {
+                SetTimer(self.hwnd, TIMER_BIN, 2000, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_BIN);
+            }
+        }
         if self.cfg.auto_hide {
             // Show briefly after start-up or a settings change, then slide away.
             unsafe {
@@ -473,7 +525,7 @@ impl Dock {
         self.widgets.clear();
         self.widget_held = None;
         crate::widgets::set_resize_held(false);
-        for (k, v) in [("H", 0.0), ("L", mid), ("R", mid), ("ML", 0.0), ("MR", 0.0), ("SR", 0.0), ("SC", 0.0), ("TL", mid), ("TM", 0.0)] {
+        for (k, v) in [("H", 0.0), ("L", mid), ("R", mid), ("ML", 0.0), ("MR", 0.0), ("SR", 0.0), ("SC", 0.0), ("SR2", 0.0), ("SC2", 0.0), ("TL", mid), ("TM", 0.0)] {
             g.InsertScalar(&HSTRING::from(k), v)?;
         }
         self.h = 0.0;
@@ -481,6 +533,8 @@ impl Dock {
         self.pr = mid;
         self.sr = 0.0;
         self.sep_visible = false;
+        self.sr2 = 0.0;
+        self.sep2_visible = false;
 
         // Dock background ("plate"): blurred backdrop + tint + hairline border, rounded.
         let plate = self.glass()?;
@@ -512,6 +566,15 @@ impl Dock {
         bind(&c, &sep, "Offset", &format!("Vector3(g.SR + g.H * g.SC - {}, {sep_y}, 0)", sep_size.X / 2.0), &[("g", &g)])?;
         sep.SetImplicitAnimations(&anims)?;
         root.Children()?.InsertAtTop(&sep)?;
+        // The same line before the Recycle Bin.
+        let sep2 = c.CreateSpriteVisual()?;
+        sep2.SetBrush(&c.CreateColorBrushWithColor(color(sep_col))?)?;
+        sep2.SetSize(sep_size)?;
+        sep2.SetOpacity(0.0)?;
+        bind(&c, &sep2, "Offset", &format!("Vector3(g.SR2 + g.H * g.SC2 - {}, {sep_y}, 0)", sep_size.X / 2.0), &[("g", &g)])?;
+        sep2.SetImplicitAnimations(&anims)?;
+        root.Children()?.InsertAtTop(&sep2)?;
+        self.bin_separator = Some(sep2);
 
         let label_surface = self.gfx.new_surface(1.0, 1.0)?;
         let label = c.CreateSpriteVisual()?;
@@ -572,7 +635,11 @@ impl Dock {
             // Always the largest picture (256 px), shrunk with care when drawn: asked for an
             // odd size, Windows often stretches up a smaller one, which looks soft magnified.
             let request = if px > 0.0 { 256 } else { 32 };
-            if let Some((pixels, w, h)) = apps::load_icon(p, request) {
+            let loaded = match p.strip_prefix(BIN_ICON) {
+                Some(state) => crate::filedrop::bin_icon(state == "full", request),
+                None => apps::load_icon(p, request),
+            };
+            if let Some((pixels, w, h)) = loaded {
                 let shape = IconShape::from_setting(&self.cfg.icon_shape);
                 let tile = match self.cfg.icon_background.trim() {
                     "" | "auto" => None,
@@ -662,6 +729,7 @@ impl Dock {
             launch: spec.launch,
             args: spec.args,
             pin_index: spec.pin_index,
+            bin: spec.bin,
             windows: Vec::new(),
             slot,
             sprite,
@@ -783,6 +851,19 @@ impl Dock {
                 win_lists[i] = list;
             }
         }
+        let bin_now = self.cfg.recycle_bin.then(|| crate::filedrop::bin_full().unwrap_or(false));
+        if let Some(full) = bin_now {
+            specs.push(ItemSpec {
+                key: "bin".into(),
+                name: "Recycle Bin".into(),
+                launch: crate::filedrop::BIN_PATH.into(),
+                args: String::new(),
+                icon_paths: vec![bin_icon_key(full)],
+                target: Target::default(),
+                pin_index: None,
+                bin: true,
+            });
+        }
         win_lists.resize(specs.len(), Vec::new());
 
         let mut old: HashMap<String, Item> = self.items.drain(..).map(|i| (i.key.clone(), i)).collect();
@@ -812,6 +893,10 @@ impl Dock {
             }
         }
         self.items = items;
+        match bin_now {
+            Some(full) => self.show_bin_state(full),
+            None => self.bin_full = None,
+        }
         self.rest = self.compute(None);
         let mouse = self.hovering.then_some(self.mouse.0);
         self.apply(mouse);
@@ -865,6 +950,7 @@ impl Dock {
             icon_paths,
             target: Target { exe: Some(w.exe.clone()), aumid: w.aumid.clone(), exe_name: Some(apps::file_name(&w.exe)) },
             pin_index: None,
+            bin: false,
         }
     }
 
@@ -917,10 +1003,11 @@ impl Dock {
 
     /// The on-screen order: item indices, with `None` for the divider between pinned and
     /// running apps. While dragging, the dragged icon is moved to where it would land.
-    fn display_order(&self) -> Vec<Option<usize>> {
+    fn display_order(&self) -> Vec<Slot> {
         let drag = self.drag.filter(|d| d.active && d.item < self.items.len());
         let mut pinned: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].pin_index.is_some()).collect();
-        let mut running: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].pin_index.is_none()).collect();
+        let mut running: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].pin_index.is_none() && !self.items[i].bin).collect();
+        let bin = self.items.iter().position(|it| it.bin);
         if let Some(d) = drag {
             let was_pinned = self.items[d.item].pin_index.is_some();
             match d.target {
@@ -933,12 +1020,8 @@ impl Dock {
                 _ => {}
             }
         }
-        let mut kinds: Vec<Option<usize>> = pinned.into_iter().map(Some).collect();
-        if !kinds.is_empty() && !running.is_empty() {
-            kinds.push(None);
-        }
-        kinds.extend(running.into_iter().map(Some));
-        kinds
+        let gap = self.file_drop.and_then(|f| f.gap);
+        crate::filedrop::arrange(pinned, running, bin, gap)
     }
 
     /// The dock corners' radius in pixels: at most half the dock's height (a pill).
@@ -975,7 +1058,7 @@ impl Dock {
         let sep_w = (m.s * 2.0).round();
         let kinds = self.display_order();
         let n = kinds.len();
-        let rest_w: Vec<f32> = kinds.iter().map(|k| if k.is_some() { m.base } else { sep_w }).collect();
+        let rest_w: Vec<f32> = kinds.iter().map(|k| if matches!(k, Slot::Item(_) | Slot::Gap) { m.base } else { sep_w }).collect();
         let total_rest = rest_w.iter().sum::<f32>() + m.gap * (n.saturating_sub(1)) as f32;
         // The status area (clock, tray) follows the apps at the right end.
         // The apps stay centred on the screen; the status island sits to their right
@@ -1028,7 +1111,7 @@ impl Dock {
             .iter()
             .enumerate()
             .map(|(i, k)| match (k, mouse_mag) {
-                (Some(_), Some(mx)) => {
+                (Slot::Item(_) | Slot::Gap, Some(mx)) => {
                     let t = ((mx - (x0 + rest_start[i] + m.base / 2.0)).abs() / range).min(1.0);
                     1.0 + (m.mag - 1.0) * (0.5 + 0.5 * (std::f32::consts::PI * t).cos())
                 }
@@ -1080,6 +1163,7 @@ impl Dock {
             centers: vec![self.drag.map_or(0.0, |d| d.pos.0); self.items.len()],
             scales: vec![1.0; self.items.len()],
             sep_x: None,
+            bin_sep_x: None,
             status_left: plate_right + right_w + island_gap,
             widget_left,
             outer_left: x0m - side - left_w,
@@ -1087,11 +1171,13 @@ impl Dock {
         for (i, k) in kinds.iter().enumerate() {
             let center = x0m + mag_start[i] + mag_w[i] / 2.0;
             match k {
-                Some(item) => {
+                Slot::Item(item) => {
                     layout.centers[*item] = center;
                     layout.scales[*item] = scales[i];
                 }
-                None => layout.sep_x = Some(center),
+                Slot::Divider => layout.sep_x = Some(center),
+                Slot::BinDivider => layout.bin_sep_x = Some(center),
+                Slot::Gap => {}
             }
         }
         layout
@@ -1111,6 +1197,7 @@ impl Dock {
         let dur = self.cfg.dock_ms();
         let anims = self.anims.clone();
         let drag = self.drag.filter(|d| d.active);
+        let bin_target = self.file_drop.is_some_and(|f| f.bin);
 
         // The magnification swells in and out gently (an even ease, a bit longer than the other
         // animations): coming onto the dock from above or below, straight onto an icon, it
@@ -1153,25 +1240,32 @@ impl Dock {
                 set(p, "S", l.scales[i]);
             }
             glide(&c, p, "Y", &mut it.y, icon_y, dur);
-            glide(&c, p, "Lift", &mut it.lift, 0.0, dur);
+            // Files held over the Recycle Bin: it rises a little to take them.
+            let lift = if it.bin && bin_target { 0.12 } else { 0.0 };
+            glide(&c, p, "Lift", &mut it.lift, lift, dur);
         }
 
-        if let Some(sep) = &self.separator {
-            match (l.sep_x, rest.sep_x) {
+        let lines = [
+            (self.separator.clone(), l.sep_x, rest.sep_x, "SR", "SC", &mut self.sr, &mut self.sep_visible),
+            (self.bin_separator.clone(), l.bin_sep_x, rest.bin_sep_x, "SR2", "SC2", &mut self.sr2, &mut self.sep2_visible),
+        ];
+        for (sep, at, rest_at, r_name, c_name, sr, visible) in lines {
+            let Some(sep) = sep else { continue };
+            match (at, rest_at) {
                 (Some(x), Some(rx)) => {
-                    if self.sep_visible {
-                        glide(&c, &g, "SR", &mut self.sr, rx, dur);
+                    if *visible {
+                        glide(&c, &g, r_name, sr, rx, dur);
                     } else {
-                        snap(&g, "SR", &mut self.sr, rx);
+                        snap(&g, r_name, sr, rx);
                     }
-                    if mouse.is_some() || !self.sep_visible {
-                        set(&g, "SC", x - rx);
+                    if mouse.is_some() || !*visible {
+                        set(&g, c_name, x - rx);
                     }
-                    self.sep_visible = true;
+                    *visible = true;
                     let _ = sep.SetOpacity(1.0);
                 }
                 _ => {
-                    self.sep_visible = false;
+                    *visible = false;
                     let _ = sep.SetOpacity(0.0);
                 }
             }
@@ -1621,7 +1715,9 @@ impl Dock {
         if let Some(mut d) = self.drag {
             if !d.active {
                 let moved = (x - d.start.0).hypot(y - d.start.1);
-                if moved >= 6.0 * m.s {
+                // The Recycle Bin stays at the end: it isn't dragged.
+                let fixed = self.items.get(d.item).is_some_and(|it| it.bin);
+                if moved >= 6.0 * m.s && !fixed {
                     d.active = true;
                     self.drag = Some(d);
                     self.start_drag(d.item);
@@ -2074,6 +2170,114 @@ impl Dock {
         }
     }
 
+    // ---------------------------------------------------------------- dragged in from outside
+
+    /// Something from Explorer, the desktop or Start is dragged over the dock at (x, y): room
+    /// opens among the pinned apps where it would land, or the Recycle Bin rises to take it.
+    pub fn drop_over(&mut self, x: f32, y: f32, items: &[Dropped], may: Allowed) -> DropAction {
+        if self.drag.is_some() || self.widget_held.is_some() {
+            return DropAction::Nothing;
+        }
+        if self.tucked {
+            self.untuck();
+        }
+        if !self.hovering {
+            self.hovering = true;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_REGION);
+                let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
+            }
+            self.set_hover_region();
+        }
+        self.hide_preview();
+        let recyclable = may.recycle && crate::filedrop::recyclable(items);
+        let pinnable = may.pin && self.cfg.drag_to_pin && items.iter().any(|d| crate::filedrop::pin_for(d).is_some());
+        // Where everything would be without the gap: what's under the mouse mustn't change
+        // because the gap opened (the bin sliding under it would turn a pin into recycling).
+        let held = self.file_drop.take();
+        let steady = self.compute(Some(x));
+        self.file_drop = held;
+        let m = self.metrics();
+        let bin = self.items.iter().position(|it| it.bin);
+        let over_bin = recyclable
+            && bin.is_some_and(|b| (x - steady.centers[b]).abs() <= m.base * steady.scales[b] / 2.0 + m.gap / 2.0);
+        // Anywhere over the apps (not the widgets or the clock) pins it.
+        let over_apps = x >= steady.left && x <= steady.right;
+        let gap = (pinnable && !over_bin && over_apps).then(|| drop_gap(&self.items, &steady, x));
+        self.file_drop = Some(FileDrop { gap, bin: over_bin });
+        self.mouse = (x, y);
+        self.apply(Some(x));
+        // The dock is wider by the gap: the window's shape must take it in (or the ends are cut).
+        self.set_hover_region_with(Some((self.layout.outer_left, self.layout.outer_right)));
+        self.update_label();
+        if over_bin {
+            DropAction::Recycle
+        } else if gap.is_some() {
+            DropAction::Pin
+        } else {
+            DropAction::Nothing
+        }
+    }
+
+    /// The drag left the dock, or was called off.
+    pub fn drop_leave(&mut self) {
+        if self.file_drop.take().is_some() {
+            self.on_mouse_leave();
+        }
+    }
+
+    /// Let go over the dock: does what it showed while the drag hovered (Windows always says
+    /// where the mouse is just before a drop): pinned where the gap was, or recycled on the bin.
+    pub fn drop_here(&mut self, items: &[Dropped], may: Allowed) -> DropAction {
+        let shown = self.file_drop.take().unwrap_or_default();
+        let action = if shown.bin && may.recycle && crate::filedrop::recyclable(items) {
+            crate::filedrop::recycle(items.iter().map(|d| d.parsing.clone()).collect(), self.hwnd);
+            DropAction::Recycle
+        } else if let Some(spot) = shown.gap.filter(|_| may.pin && self.cfg.drag_to_pin) {
+            let new: Vec<PinnedApp> = items.iter().filter_map(crate::filedrop::pin_for).collect();
+            if new.is_empty() {
+                DropAction::Nothing
+            } else {
+                let pinned = crate::filedrop::insert_pins(&self.cfg.pinned, new, spot);
+                if self.edit_config(|cfg| cfg.pinned = pinned) {
+                    self.refresh();
+                }
+                DropAction::Pin
+            }
+        } else {
+            DropAction::Nothing
+        };
+        // The mouse may stay on the dock: it collapses now and grows again when it moves.
+        self.on_mouse_leave();
+        action
+    }
+
+    /// Looks whether the Recycle Bin is empty or full, and shows it.
+    pub fn check_bin(&mut self) {
+        if !self.cfg.recycle_bin {
+            return;
+        }
+        if let Some(full) = crate::filedrop::bin_full() {
+            self.show_bin_state(full);
+        }
+        unsafe {
+            SetTimer(self.hwnd, TIMER_BIN, 2000, None);
+        }
+    }
+
+    fn show_bin_state(&mut self, full: bool) {
+        if self.bin_full == Some(full) {
+            return;
+        }
+        self.bin_full = Some(full);
+        let Some(i) = self.items.iter().position(|it| it.bin) else { return };
+        if let Some(surface) = self.icon_surface(&[bin_icon_key(full)]) {
+            if let Ok(brush) = self.gfx.compositor.CreateSurfaceBrushWithSurface(&surface) {
+                let _ = self.items[i].sprite.SetBrush(&brush);
+            }
+        }
+    }
+
     /// After a drop, carry on magnifying if the mouse is still over the dock.
     fn after_drag(&mut self, x: f32, y: f32) {
         let m = self.metrics();
@@ -2343,6 +2547,8 @@ impl Dock {
         const ONLY_HERE: usize = 22;
         const DISPLAY_N: usize = 100;
         const TASK0: usize = 1000;
+        const BIN_EMPTY: usize = 24;
+        const BIN_HIDE: usize = 25;
 
         /// The dock's own menu (right-click on empty space), showing the current settings.
         fn dock_entries(d: &Dock) -> Vec<crate::menu::Entry> {
@@ -2478,7 +2684,20 @@ impl Dock {
             use crate::menu::Entry;
             let mut e = Vec::new();
             let mut centre = None;
-            if let Some(i) = item {
+            if let Some(i) = item.filter(|&i| self.items[i].bin) {
+                // The Recycle Bin's own menu.
+                let full = crate::filedrop::bin_full().unwrap_or(true);
+                e.push(Entry::Header("Recycle Bin".into()));
+                e.push(Entry::item(OPEN, "Open", Some('\u{E8A7}')));
+                e.push(Entry::Item { id: BIN_EMPTY, text: "Empty Recycle Bin".into(), glyph: Some('\u{E74D}'), mark: crate::menu::Mark::None, enabled: full, indent: false });
+                e.push(Entry::Separator);
+                e.push(Entry::item(BIN_HIDE, "Remove from dock", Some('\u{E77A}')));
+                let mut wr = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut wr);
+                }
+                centre = self.rest.centers.get(i).map(|c| wr.left + *c as i32);
+            } else if let Some(i) = item {
                 let it = &self.items[i];
                 let n = it.windows.len();
                 // "Steam (2)" is just a second copy of a shortcut: show "Steam".
@@ -2533,6 +2752,12 @@ impl Dock {
         match (cmd, item) {
             (k, Some(_)) if k >= TASK0 && k - TASK0 < tasks.len() => crate::jumplist::run(&tasks[k - TASK0]),
             (OPEN, Some(i)) => self.launch(i),
+            (BIN_EMPTY, Some(_)) => crate::filedrop::empty_bin(self.hwnd),
+            (BIN_HIDE, Some(_)) => {
+                if self.edit_config(|cfg| cfg.recycle_bin = false) {
+                    self.rebuild();
+                }
+            }
             (PIN, Some(i)) => {
                 let it = &self.items[i];
                 let entry = PinnedApp { name: it.name.clone(), path: it.launch.clone(), args: it.args.clone() };
@@ -2567,10 +2792,17 @@ impl Dock {
         // Settings (or another dock) saved since this dock last read the file (a menu or a drag
         // holds reloads back): this change was worked out from the older copy (which app is
         // where, which side a widget is on), so it isn't saved over theirs. It's dropped, and
-        // the reload waiting to run shows their file. A file that doesn't read cleanly (a
-        // typo) doesn't count: the dock carries on with its own copy, as before.
-        if Config::read_clean().is_some_and(|(_, text)| text != self.cfg_text) {
-            return false;
+        // the reload waiting to run shows their file. A file with a mistake in it (edited by
+        // hand) isn't saved over either: that would throw the person's edits away. They're told.
+        let on_disk = std::fs::read_to_string(config::config_path()).ok();
+        match config::may_save(on_disk.as_deref(), &self.cfg_text) {
+            config::SaveCheck::Ok => {}
+            config::SaveCheck::ChangedElsewhere => return false,
+            config::SaveCheck::Broken => {
+                let error = std::io::Error::other("config.json has a mistake in it, so the change wasn't saved over it. Fix the mistake (or undo your edit) and try again.");
+                config::report_save_error(self.hwnd, &error);
+                return false;
+            }
         }
         let mut next = self.cfg.clone();
         edit(&mut next);
@@ -2632,6 +2864,7 @@ struct ItemSpec {
     icon_paths: Vec<String>,
     target: Target,
     pin_index: Option<usize>,
+    bin: bool,
 }
 
 impl ItemSpec {
@@ -2645,8 +2878,18 @@ impl ItemSpec {
             icon_paths: vec![p.path.clone()],
             target: apps::resolve_target(&p.path),
             pin_index: Some(i),
+            bin: false,
         }
     }
+}
+
+/// The pinned spot for a drop at `x`, from `l`, where the icons are without the gap (so the gap
+/// opening doesn't move the spot it's for).
+fn drop_gap(items: &[Item], l: &Layout, x: f32) -> usize {
+    let mut pinned: Vec<(usize, f32)> = items.iter().enumerate().filter_map(|(i, it)| it.pin_index.map(|p| (p, l.centers[i]))).collect();
+    pinned.sort_by_key(|(p, _)| *p);
+    let centres: Vec<f32> = pinned.into_iter().map(|(_, c)| c).collect();
+    crate::filedrop::drop_slot(&centres, x)
 }
 
 fn target_matches(t: &Target, w: &WinInfo) -> bool {
