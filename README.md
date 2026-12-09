@@ -4,9 +4,9 @@
 
 # Harbor Dock
 
-**A fast, glassy, dock for Windows 11.**
+**A fast, glassy dock for Windows 11, with widgets, live previews and a magic-lamp minimize.**
 
-A single 1.8 MB program written in Rust, drawn on the same GPU animation engine as Windows itself.
+A single 2.5 MB program written in Rust, drawn on the same GPU animation engine as Windows itself.
 
 [![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](#getting-started)
 [![Rust](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#building-from-source)
@@ -15,11 +15,16 @@ A single 1.8 MB program written in Rust, drawn on the same GPU animation engine 
 
 <br>
 
-<img src="docs/dock.png" alt="Harbor Dock at the bottom of the screen, with apps on the left and the clock and tray on a glass island beside them" width="860">
+<img src="docs/dock.png" alt="Harbor Dock at the bottom of the screen: battery, stocks, resources and weather widgets, the apps and a Recycle Bin, then the clock and tray on a glass island" width="960">
+
+<sub><b>Widgets</b> · <b>apps</b> · <b>Recycle Bin</b> · <b>clock and tray</b>, each on its own piece of glass</sub>
 
 </div>
 
 <br>
+
+> [!TIP]
+> **New in 1.2:** drag anything onto the dock to pin it, an optional Recycle Bin, widgets that scroll when you make them small, and smooth, springy widget resizing. [See what changed](https://github.com/Sagitit/harbor-dock/releases/tag/v1.2.0).
 
 ## Highlights
 
@@ -37,13 +42,16 @@ A minimizing window bends into a funnel and pours into its dock icon, then pours
 The clock and tray icons sit on their own glass island. The calendar rises out of the dock with your notifications on top: swipe one away or clear them all.
 
 ### 🧩 Widgets on the dock
-Now playing (with the app's logo), weather, PC resources, stocks, notifications, your wireless devices' batteries (from BatteryHub) and Steam downloads, on glass beside the apps. Drag them to either side, and drag their edge to make them wider or narrower.
+Now playing (with the app's logo), weather, PC resources, stocks, notifications, your wireless devices' batteries (from BatteryHub) and Steam downloads, on glass beside the apps. Drag them to either side, and drag their edge to resize them: what's inside glides into place, and a widget made too small to show everything scrolls with the mouse wheel.
 
 ### 🎨 Six icon styles
 Flat, Liquid glass, Clay, Monochrome, Material You or Freeform, in light or dark, tinted with your accent colour or each app's own.
 
 </td>
 <td width="50%" valign="top">
+
+### 📌 Drag to pin, and a Recycle Bin
+Drop a file, shortcut or app from Explorer, the desktop or Start onto the dock to keep it there. Turn on the Recycle Bin to get one at the end of the dock: drop files on it, or right-click it to empty it.
 
 ### ⚡ Quick Settings
 Wi-Fi, Bluetooth, volume, microphone, brightness for each screen, HDR, dark mode, night light, casting and more, one click from the dock. Pick your speakers or mic right there, and drag the tiles into your own order.
@@ -64,6 +72,11 @@ A settings window like Windows 11's own: the speed of every animation, Reduce mo
 ## See it in action
 
 <div align="center">
+
+<img src="docs/widgets.png" alt="Four widgets on glass: BatteryHub with a mouse at 40% and a keyboard at 73%, stocks for AAPL and MSFT, CPU and memory use with bars, and the weather" width="845">
+<br><sub>Widgets: BatteryHub, stocks, resources and weather. Drag an edge to resize: the contents glide, and past the smallest or largest size the glass stretches like a rubber band</sub>
+
+<br>
 
 <a href="docs/dock.mp4"><img src="docs/dock.gif" alt="The mouse gliding along the dock, icons growing under it" width="720"></a>
 <br><sub>Icons grow under the mouse (<a href="docs/dock.mp4">MP4</a>)</sub>
@@ -111,12 +124,14 @@ Once installed, Harbor Dock keeps itself up to date: new versions download in th
 | **Middle-click** an app | Opens a new window. |
 | **Right-click** an app | Its jump list (for example Steam's recent games), plus New window, Keep in dock / Unpin and Close. |
 | **Drag** an icon | Reorders it. Drag an open app left of the divider to keep it, or drag a pinned icon up and off to remove it. |
+| **Drop** a file, shortcut or app on the dock | Pins it where you let go. Dropped on the Recycle Bin, it's recycled. |
 | **Right-click** the dock | Settings, Auto-hide, Start with Windows, Show dock on, Quit. |
 | **Click** the time | The calendar with your notifications. A small dot after the time means you have some. |
 | **Click** network or volume | Quick Settings. Scroll on them to change the volume. |
 | **Click** the **^** button | Hidden tray icons. Drag one onto the dock to keep it next to the clock. |
 | **Right-click** a tray icon | The app's own menu, as glass. |
 | **Drag** a widget | Moves it to either side of the apps. Drag its outer edge to resize it; right-click it for its options. |
+| **Scroll** on a small widget | Shows its other items, sliding up or down. |
 
 <details>
 <summary><b>Everything it can do</b></summary>
@@ -133,7 +148,11 @@ Once installed, Harbor Dock keeps itself up to date: new versions download in th
 
 **Calendar and notifications.** The time and date open the dock's own calendar, which rises out of the dock with your notifications on top. Click a notification to open its app. Dismiss it with the × that appears on hover or by swiping it to the right, or use Clear all. The arrows, the mouse wheel or the arrow keys change the month, and the bell opens Windows' notification centre. Right-click the time for date/time settings, Task Manager and Show desktop. Panels close when you click their icon again or click elsewhere. Turn the whole island off with "Show clock and tray".
 
-**Widgets** (Settings › Widgets). Now playing shows the song, its cover with the playing app's logo, and the play buttons. **Weather** shows the temperature and sky for your city (from Open-Meteo, no account needed). **Resources** shows CPU, memory, graphics and network use; click it for Task Manager. **Stocks** shows prices and today's change for the symbols you choose (from Yahoo Finance), taking turns when they don't all fit. **Notifications** shows how many are waiting and the newest app's logo. **BatteryHub** shows the battery of each wireless keyboard, mouse or headset the BatteryHub app tracks. **Steam downloads** appears only while Steam downloads or updates a game, with its progress. Drag a widget to move it to either side of the apps, drag its outer edge to resize it, and right-click it to remove it or open its settings.
+**Widgets** (Settings › Widgets). Now playing shows the song, its cover with the playing app's logo, and the play buttons. **Weather** shows the temperature and sky for your city (from Open-Meteo, no account needed). **Resources** shows CPU, memory, graphics and network use; click it for Task Manager. **Stocks** shows prices and today's change for the symbols you choose (from Yahoo Finance), taking turns when they don't all fit. **Notifications** shows how many are waiting and the newest app's logo. **BatteryHub** shows the battery of each wireless keyboard, mouse or headset the BatteryHub app tracks. **Steam downloads** appears only while Steam downloads or updates a game, with its progress. Drag a widget to move it to either side of the apps, drag its outer edge to resize it, and right-click it to remove it or open its settings. While you resize, the glass follows the mouse and what's inside glides to its new place: items that now fit fade in, and items that no longer fit fade out. Past its smallest or largest size the glass stretches a little, like a rubber band, and springs back when you let go. A widget too small to show everything shows as many items as fit; scroll on it to see the others (stocks also take turns by themselves). BatteryHub can include devices you hid from the taskbar in BatteryHub.
+
+**Drag to pin** (Settings › Dock › Apps & previews, on by default). Drag a file, folder, shortcut or app from Explorer, the desktop or Start onto the dock. The icons make room, and it's pinned where you let go.
+
+**Recycle Bin** (Settings › Dock › Apps & previews, off by default). Adds the Recycle Bin at the end of the dock. Its icon shows whether it's empty or full. Click it to open it, drop files on it to recycle them, or right-click it to empty it (Windows asks first).
 
 **Auto-hide.** The dock slides off-screen once the mouse leaves it. Push the mouse to the bottom edge of the screen, under the dock, to bring it back. With **smart hide** (on by default) it only hides when a window is in its way, such as a maximized app. Turn that off with "Only hide when a window is in the way" to always hide.
 
@@ -159,7 +178,7 @@ Everything is also in a plain settings file, `%APPDATA%\HarborDock\config.json` 
 
 | | |
 |---|---|
-| 📦 **Size** | ~1.8 MB, a single .exe that installs itself |
+| 📦 **Size** | ~2.5 MB, a single .exe that installs itself |
 | 🧠 **Memory** | ~50 MB, including the live glass and previews |
 | 💤 **Idle CPU** | ~0%. It only wakes up when windows open or close, or you use it. |
 
