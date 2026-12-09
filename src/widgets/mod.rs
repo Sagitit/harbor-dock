@@ -2,7 +2,9 @@
 //! resources, stocks, BatteryHub, Steam), each in its own glass island beside the apps.
 
 pub mod battery;
+pub mod files;
 pub mod music;
+pub mod names;
 pub mod paint;
 pub mod resources;
 pub mod slot;
@@ -59,6 +61,12 @@ pub trait Widget {
     /// After every update (drawn again or not): keep live parts in step.
     fn sync(&mut self, _ctx: &Ctx) {}
     fn click(&mut self, zone: usize);
+    /// A list to show instead of the click (several downloads, say): its entries, and what
+    /// to do with the one picked.
+    fn list(&self) -> Option<Vec<crate::menu::Entry>> {
+        None
+    }
+    fn picked(&mut self, _id: usize) {}
     fn tip(&self, zone: usize) -> String;
     /// Pressed at (u, v) from its top-left: true if it takes the drag itself (a slider).
     fn on_press(&mut self, _u: f32, _v: f32, _s: f32) -> bool {
@@ -139,7 +147,7 @@ impl WidgetId {
             WidgetId::Resources => "Resources",
             WidgetId::Stocks => "Stocks",
             WidgetId::Battery => "BatteryHub",
-            WidgetId::Steam => "Steam downloads",
+            WidgetId::Steam => "Downloads",
         }
     }
 
@@ -234,7 +242,8 @@ pub fn options(id: WidgetId) -> &'static [Opt] {
             Switch { key: "resources_network", label: "Network" },
         ],
         WidgetId::Stocks => &[Text { key: "stocks_symbols", hint: "Symbols, like AAPL, MSFT", glyph: '\u{E8EC}' }],
-        WidgetId::Battery | WidgetId::Steam => &[],
+        WidgetId::Steam => &[Switch { key: "downloads_browsers", label: "Browser downloads" }],
+        WidgetId::Battery => &[],
     }
 }
 
@@ -251,6 +260,7 @@ pub fn flag(cfg: &Config, key: &str) -> Option<bool> {
         "resources_memory" => cfg.resources_memory,
         "resources_gpu" => cfg.resources_gpu,
         "resources_network" => cfg.resources_network,
+        "downloads_browsers" => cfg.downloads_browsers,
         _ => return None,
     })
 }
@@ -267,6 +277,7 @@ pub fn set_flag(cfg: &mut Config, key: &str, v: bool) {
         "resources_memory" => cfg.resources_memory = v,
         "resources_gpu" => cfg.resources_gpu = v,
         "resources_network" => cfg.resources_network = v,
+        "downloads_browsers" => cfg.downloads_browsers = v,
         _ => {}
     }
 }

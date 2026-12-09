@@ -108,8 +108,10 @@ impl Widget for MusicWidget {
 
     fn draw(&mut self, ctx: &Ctx, surface: &CompositionDrawingSurface) -> Result<Drawn> {
         let n = &self.now;
+        // Without the extras ("- Remastered 2009", "(feat. …)"); the tip has it in full.
+        let title = super::names::tidy(&n.title);
         let look = crate::gfx::MusicLook {
-            title: &n.title,
+            title: &title,
             artist: &n.artist,
             playing: n.playing,
             art: n.art.as_deref(),

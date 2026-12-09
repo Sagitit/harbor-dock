@@ -610,6 +610,7 @@ impl View<'_> {
             "stocks" => c.stocks,
             "battery_hub" => c.battery_hub,
             "steam_downloads" => c.steam_downloads,
+            "downloads_browsers" => c.downloads_browsers,
             "preview_title_bold" => c.preview_title_bold,
             "hide_taskbar" => c.hide_taskbar,
             "magic_lamp" => c.magic_lamp,
@@ -1119,9 +1120,10 @@ impl View<'_> {
                             "\u{E896}",
                             W::Steam,
                             "steam_downloads",
-                            "Only while a game downloads or updates".into(),
+                            "Only while something downloads".into(),
                             vec![
-                                row("steam_downloads", "\u{E896}", "Show Steam downloads", "Only while a game downloads or updates", Toggle),
+                                row("steam_downloads", "\u{E896}", "Show downloads", "Only while Steam or a browser downloads something", Toggle),
+                                sub(c.steam_downloads, row("downloads_browsers", "\u{E774}", "Browser downloads", "Files coming into your Downloads folder. Off: Steam only", Toggle)),
                                 sub(c.steam_downloads, width("width:steam")),
                             ],
                         ),
@@ -1288,6 +1290,7 @@ impl Settings {
             "stocks" => c.stocks = v,
             "battery_hub" => c.battery_hub = v,
             "steam_downloads" => c.steam_downloads = v,
+            "downloads_browsers" => c.downloads_browsers = v,
             "preview_title_bold" => c.preview_title_bold = v,
             "hide_taskbar" => c.hide_taskbar = v,
             "magic_lamp" => c.magic_lamp = v,
@@ -1589,6 +1592,7 @@ impl Settings {
                 c.stocks_symbols = d.stocks_symbols.clone();
                 c.battery_hub = d.battery_hub;
                 c.steam_downloads = d.steam_downloads;
+                c.downloads_browsers = d.downloads_browsers;
                 c.widget_widths = d.widget_widths.clone();
                 c.widget_order = d.widget_order.clone();
                 self.editing = None;
@@ -2857,7 +2861,7 @@ mod tests {
         "preview_speed", "display", "only_this_display_apps", "qs_brightness", "qs_brightness_all", "qs_volume", "qs_mic", "qs_devices", "qs_battery", "qs_tips",
         "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
         "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",
-        "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "width:battery", "steam_downloads", "width:steam", "widgets_tips",
+        "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "widgets_tips",
         "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit",
     ];
 

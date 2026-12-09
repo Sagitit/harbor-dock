@@ -2769,7 +2769,7 @@ impl Dock {
             self.pin_moving();
             return;
         }
-        crate::widgets::steam::keep_watching(self.cfg.steam_downloads);
+        crate::widgets::steam::keep_watching(self.cfg.steam_downloads, self.cfg.downloads_browsers);
         // A press or a slider drag in progress carries over (by widget, as places may shift).
         let held_id = match &self.widget_held {
             Some(Held::Press { i, .. } | Held::Slider(i)) => self.widgets.get(*i).map(|w| w.widget.id()),
@@ -3219,7 +3219,22 @@ impl Dock {
                     self.relayout_islands();
                 }
                 if let Some(zone) = pressed.filter(|&z| self.widget_at(x, y) == Some((i, Some(z)))) {
-                    self.widgets[i].widget.click(zone);
+                    match self.widgets[i].widget.list() {
+                        // A small list over the widget (several downloads, say): open the one picked.
+                        Some(entries) => {
+                            let mut wr = RECT::default();
+                            unsafe {
+                                let _ = GetWindowRect(self.hwnd, &mut wr);
+                            }
+                            let centre = wr.left + (self.layout.widget_left[i] + self.widgets[i].state.w / 2.0) as i32;
+                            if let Some(id) = self.run_menu(entries, Some(centre), None) {
+                                if let Some(w) = self.widgets.get_mut(i) {
+                                    w.widget.picked(id);
+                                }
+                            }
+                        }
+                        None => self.widgets[i].widget.click(zone),
+                    }
                 }
             }
         }

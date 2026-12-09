@@ -32,6 +32,11 @@ fn format(dwrite: &IDWriteFactory, face: Face, size: f32) -> Result<IDWriteTextF
         let f = dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
         f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        // Text that doesn't fit ends in "…" rather than being cut off mid-letter.
+        if face != Face::Icon {
+            let sign = dwrite.CreateEllipsisTrimmingSign(&f)?;
+            f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &sign)?;
+        }
         Ok(f)
     }
 }
@@ -47,6 +52,12 @@ pub fn measure(ctx: &Ctx, t: &str, face: Face, size: f32) -> f32 {
         let _ = layout.GetMetrics(&mut m);
         m.widthIncludingTrailingWhitespace
     }
+}
+
+/// The first of `choices` (longest first) that fits in `room` pixels, else the last (it ends in
+/// "…" when drawn).
+pub fn fit<'a>(ctx: &Ctx, choices: &'a [String], face: Face, size: f32, room: f32) -> &'a str {
+    choices.iter().find(|c| measure(ctx, c, face, size) <= room).or(choices.last()).map(String::as_str).unwrap_or("")
 }
 
 /// A widget's picture being drawn. Positions are the widget's own pixels.

@@ -6,7 +6,7 @@
 //! update starts and how big it is, which stage it's at, and when it ends. How far it has got
 //! comes from the bytes already written to the game's `steamapps\downloading\<id>` folder.
 
-use super::paint::{Face, measure, paint};
+use super::paint::{Face, fit, measure, paint};
 use super::{Ctx, Drawn, Widget, WidgetId};
 use crate::config::Config;
 use std::collections::HashMap;
@@ -277,6 +277,14 @@ pub struct Download {
     pub done: u64,
     pub total: u64,
     pub icon: Option<Picture>,
+    /// A small logo on the icon's corner: where it comes from (Steam, for a game).
+    pub badge: Option<Picture>,
+    /// Bytes a second (browser downloads, whose size isn't known: `total` is 0).
+    pub speed: u64,
+    /// The app downloading it (browser downloads).
+    pub app: String,
+    /// The folder it's going into (browser downloads; Steam's list for a game).
+    pub folder: Option<String>,
 }
 
 /// What the watch keeps between looks.
@@ -415,7 +423,9 @@ impl Watch {
                 _ => total,
             };
             let frac = if total == 0 { 0.0 } else { (done as f64 / total as f64).clamp(0.0, 0.99) as f32 };
-            out.push(Download { id, name, phase: a.phase, frac, done, total, icon });
+            // Steam's logo on the game's own icon (not on Steam's, when the game has none).
+            let badge = icon.as_ref().filter(|i| !self.steam_icon.as_ref().is_some_and(|s| Arc::ptr_eq(i, s))).and(self.steam_icon.clone());
+            out.push(Download { id, name, phase: a.phase, frac, done, total, icon, badge, speed: 0, app: "Steam".into(), folder: None });
         }
         let active = &self.updates.active;
         self.disk.retain(|id, _| active.contains_key(id));
@@ -431,9 +441,12 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// Watching for downloads: on while the Steam switch is (the widget itself only exists
 /// while something downloads, so it can't be what keeps the watch going).
 static WATCH: AtomicBool = AtomicBool::new(false);
+/// Browser downloads too.
+static BROWSERS: AtomicBool = AtomicBool::new(true);
 
 /// Called whenever the dock reads its settings.
-pub fn keep_watching(on: bool) {
+pub fn keep_watching(on: bool, browsers: bool) {
+    BROWSERS.store(browsers, Ordering::Relaxed);
     WATCH.store(on, Ordering::Relaxed);
     if on {
         start();
@@ -462,6 +475,9 @@ fn start() {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
         let mut watch: Option<Watch> = None;
+        let mut files = super::files::Look::default();
+        // Each browser's logo (looked up once).
+        let mut logos: HashMap<String, Option<Picture>> = HashMap::new();
         loop {
             if !WATCH.load(Ordering::Relaxed) {
                 STARTED.store(false, Ordering::Relaxed);
@@ -475,21 +491,63 @@ fn start() {
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             }
+            let mut now = Vec::new();
             if let Some(pid) = steam_pid() {
                 if watch.is_none() {
                     watch = steam_dir().map(Watch::new);
                 }
-                let now = watch.as_mut().map(|w| w.downloads(pid)).unwrap_or_default();
-                let busy = !now.is_empty();
-                publish(now);
-                std::thread::sleep(Duration::from_secs(if busy { 1 } else { 3 }));
+                now = watch.as_mut().map(|w| w.downloads(pid)).unwrap_or_default();
             } else {
                 watch = None;
-                publish(Vec::new());
-                std::thread::sleep(Duration::from_secs(5));
             }
+            if BROWSERS.load(Ordering::Relaxed) {
+                now.extend(files.downloads().into_iter().map(|p| browser_download(p, &mut logos)));
+            }
+            let busy = !now.is_empty();
+            publish(now);
+            std::thread::sleep(Duration::from_secs(if busy { 1 } else { 3 }));
         }
     });
+}
+
+/// A browser download, ready to show: the browser's logo, the file's name, how much has come.
+fn browser_download(p: super::files::Partial, logos: &mut HashMap<String, Option<Picture>>) -> Download {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    p.path.hash(&mut h);
+    let icon = p.app.as_ref().and_then(|exe| logos.entry(exe.to_lowercase()).or_insert_with(|| crate::apps::load_icon(exe, 64).map(Arc::new)).clone());
+    if logos.len() > 16 {
+        logos.clear();
+    }
+    let app = p.app.as_deref().and_then(|exe| std::path::Path::new(exe).file_stem()).map(|s| s.to_string_lossy().into_owned()).map(|s| app_name(&s)).unwrap_or_default();
+    Download {
+        // Apart from Steam's game numbers (which stay below this).
+        id: (h.finish() as u32) | 0x8000_0000,
+        name: p.name,
+        phase: Phase::Downloading,
+        frac: 0.0,
+        done: p.size,
+        total: 0,
+        icon,
+        badge: None,
+        speed: p.speed,
+        app,
+        folder: p.path.parent().map(|d| d.to_string_lossy().into_owned()),
+    }
+}
+
+/// A program's file name as a name to show ("zen" → "Zen", "msedge" → "Edge").
+fn app_name(stem: &str) -> String {
+    match stem.to_lowercase().as_str() {
+        "msedge" => "Edge".into(),
+        "chrome" => "Chrome".into(),
+        "firefox" => "Firefox".into(),
+        "brave" => "Brave".into(),
+        _ => {
+            let mut c = stem.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -510,20 +568,28 @@ impl Widget for SteamWidget {
     }
 
     fn key(&self, _ctx: &Ctx) -> String {
-        self.downloads.iter().map(|d| format!("{}={:?}{}", d.id, d.phase, (d.frac * 100.0).floor())).collect::<Vec<_>>().join(",")
+        self.downloads.iter().map(|d| format!("{}={:?}{}|{}|{}|{}|{}", d.id, d.phase, (d.frac * 100.0).floor(), super::files::size_text(d.done), super::files::size_text(d.speed), d.speed > 0, d.icon.is_some())).collect::<Vec<_>>().join(",")
     }
 
     fn draw(&mut self, ctx: &Ctx, surface: &CompositionDrawingSurface) -> Result<Drawn> {
         let s = ctx.s;
-        let (pad, size, icon) = (12.0 * s, 13.0 * s, 26.0 * s);
+        let (pad, size, icon) = (12.0 * s, 13.0 * s, 30.0 * s);
         let Some(first) = self.downloads.first().cloned() else {
             return Ok(Drawn { w: 0.0, zones: vec![], min: 0.0, max: 0.0 });
         };
-        let status = if first.phase == Phase::Downloading { format!("{}%", (first.frac * 100.0).floor() as u32) } else { first.phase.label().to_string() };
+        // A browser download's size isn't known: how much has come, and how fast, instead.
+        let known = first.total > 0;
+        let status = match first.phase {
+            Phase::Downloading if known => format!("{}%", (first.frac * 100.0).floor() as u32),
+            Phase::Downloading => super::files::size_text(first.done),
+            p => p.label().to_string(),
+        };
         let more = if self.downloads.len() > 1 { format!("+{}", self.downloads.len() - 1) } else { String::new() };
-        let status_w = measure(ctx, &status, Face::Bold, size).ceil();
+        // Room for the size as it grows, so the widget doesn't change width every second.
+        let status_w = measure(ctx, &status, Face::Bold, size).ceil().max(if known { 0.0 } else { measure(ctx, "000 MB", Face::Bold, size).ceil() });
         let more_w = if more.is_empty() { 0.0 } else { measure(ctx, &more, Face::Text, size).ceil() + 6.0 * s };
-        let name_w = measure(ctx, &first.name, Face::Text, size).ceil().min(200.0 * s);
+        let names = names(&first);
+        let name_w = measure(ctx, &names[0], Face::Text, size).ceil().min(200.0 * s);
         let gap = 10.0 * s;
         let min = (2.0 * pad + icon + gap + status_w + more_w).ceil();
         let natural = 2.0 * pad + icon + gap + name_w.max(90.0 * s) + 8.0 * s + status_w + more_w;
@@ -540,23 +606,37 @@ impl Widget for SteamWidget {
                 p.hover(0.0, w, pressed)?;
             }
             let mid = (p.h / 2.0).round();
-            // The game's icon (Steam's when the game has none).
+            // The game's (or the browser's) icon.
+            let top_y = mid - icon / 2.0;
             match first.icon.as_deref() {
-                Some(pic) => p.image(pic, pad, mid - icon / 2.0, icon, 6.0 * s)?,
+                Some(pic) => p.image(pic, pad, top_y, icon, 6.0 * s)?,
                 None => p.text("\u{E896}", pad, mid, pad + icon, Face::Icon, 16.0 * s, p.ink(), 0.9).map(|_| ())?,
+            }
+            // Where it comes from: a small logo on the icon's corner (its own shape, no box
+            // behind it).
+            if let Some(badge) = first.badge.as_deref() {
+                let side = (icon * 0.58).round();
+                let (bl, bt) = (pad + icon - side + 3.0 * s, top_y + icon - side + 3.0 * s);
+                p.image(badge, bl, bt, side, side * 0.3)?;
             }
             let left = pad + icon + gap;
             let right = w - pad;
             let text_room = right - left - status_w - more_w;
             if text_room >= 40.0 * s {
-                // Name and progress above, the bar below.
+                // Name and progress above, the bar (or the speed) below.
                 let top = mid - 6.0 * s;
-                p.text(&first.name, left, top, left + text_room - 8.0 * s, Face::Text, size, p.ink(), 0.9)?;
+                let name = fit(ctx, &names, Face::Text, size, text_room - 8.0 * s);
+                p.text(name, left, top, left + text_room - 8.0 * s, Face::Text, size, p.ink(), 0.9)?;
                 p.text(&status, right - more_w - status_w, top, right - more_w + 2.0, Face::Bold, size, p.ink(), 0.96)?;
                 if !more.is_empty() {
                     p.text(&more, right - more_w + 6.0 * s, top, right + 2.0, Face::Text, size, p.ink(), 0.6)?;
                 }
-                p.bar(left, mid + 7.0 * s, right - left, frac, (0.40, 0.65, 1.0))?;
+                if known || first.phase != Phase::Downloading {
+                    p.bar(left, mid + 7.0 * s, right - left, frac, (0.40, 0.65, 1.0))?;
+                } else {
+                    let speed = if first.speed > 0 { format!("{}/s", super::files::size_text(first.speed)) } else { "Waiting\u{2026}".into() };
+                    p.text(&speed, left, mid + 9.0 * s, right, Face::Text, 10.5 * s, p.ink(), 0.6)?;
+                }
             } else {
                 p.text(&status, left, mid, left + status_w + 2.0, Face::Bold, size, p.ink(), 0.96)?;
                 if !more.is_empty() {
@@ -569,20 +649,70 @@ impl Widget for SteamWidget {
     }
 
     fn click(&mut self, _zone: usize) {
-        crate::status::open("steam://open/downloads");
+        self.picked(0);
+    }
+
+    /// Several at once: a small list of them all, each opening where it can be seen.
+    fn list(&self) -> Option<Vec<crate::menu::Entry>> {
+        if self.downloads.len() < 2 {
+            return None;
+        }
+        Some(
+            self.downloads
+                .iter()
+                .enumerate()
+                .map(|(i, d)| crate::menu::Entry::Rich {
+                    id: i,
+                    pic: d.icon.clone(),
+                    badge: d.badge.clone(),
+                    title: names(d).swap_remove(0),
+                    detail: detail(d),
+                    frac: (d.phase != Phase::Downloading || d.total > 0).then_some(match d.phase {
+                        Phase::Downloading => d.frac,
+                        Phase::Preparing => 0.0,
+                        _ => 1.0,
+                    }),
+                })
+                .collect(),
+        )
+    }
+
+    fn picked(&mut self, id: usize) {
+        match self.downloads.get(id).map(|d| d.folder.clone()) {
+            Some(Some(folder)) => crate::status::open(&folder),
+            Some(None) => crate::status::open("steam://open/downloads"),
+            None => {}
+        }
     }
 
     fn tip(&self, _zone: usize) -> String {
-        let mb = |b: u64| b as f64 / 1_048_576.0;
-        self.downloads
-            .iter()
-            .map(|d| match d.phase {
-                Phase::Downloading => format!("{} \u{B7} {}% \u{B7} {:.0} of {:.0} MB", d.name, (d.frac * 100.0).floor(), mb(d.done), mb(d.total)),
-                p => format!("{} \u{B7} {}", d.name, p.label()),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        if self.downloads.len() > 1 {
+            return format!("{} downloads \u{B7} click to see them all", self.downloads.len());
+        }
+        self.downloads.iter().map(|d| format!("{} \u{B7} {}", d.name, detail(d))).collect::<Vec<_>>().join("\n")
     }
+}
+
+/// The ways to write a download's name, longest first: a game's without its extras; a
+/// file's as it is (two files may differ only in what a tidy-up would take away).
+fn names(d: &Download) -> Vec<String> {
+    if d.folder.is_some() { vec![d.name.clone()] } else { super::names::choices(&d.name) }
+}
+
+/// How a download is going, in words: "18% · 12.1 GB of 65.0 GB · Steam", or for a browser
+/// download (whose size isn't known) "40 MB so far · 2 MB/s · Zen".
+fn detail(d: &Download) -> String {
+    use super::files::size_text;
+    let mut parts = match d.phase {
+        Phase::Downloading if d.total > 0 => vec![format!("{}%", (d.frac * 100.0).floor()), format!("{} of {}", size_text(d.done), size_text(d.total))],
+        Phase::Downloading if d.speed > 0 => vec![format!("{} so far", size_text(d.done)), format!("{}/s", size_text(d.speed))],
+        Phase::Downloading => vec![format!("{} so far", size_text(d.done))],
+        p => vec![p.label().to_string()],
+    };
+    if !d.app.is_empty() {
+        parts.push(d.app.clone());
+    }
+    parts.join(" \u{B7} ")
 }
 
 #[cfg(test)]

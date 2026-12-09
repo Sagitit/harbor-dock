@@ -103,6 +103,45 @@ pub enum Entry {
     /// A one-line text box: click it and type; Enter offers the text to the caller (as a
     /// toggle of `id`, the text from [`take_typed`]), which may keep the menu open.
     Field { id: usize, text: String, hint: String, glyph: Option<char> },
+    /// A taller item with a picture (and a small logo on its corner), a name, a line under it
+    /// and, if `frac` is given, a progress bar: one download in the downloads list.
+    Rich { id: usize, pic: Option<Pic>, badge: Option<Pic>, title: String, detail: String, frac: Option<f32> },
+}
+
+/// A picture for a `Rich` item, as premultiplied BGRA pixels.
+pub type Pic = std::sync::Arc<(Vec<u8>, u32, u32)>;
+
+/// How tall a `Rich` item is (DIPs).
+const RICH_H: f32 = 52.0;
+
+/// Draws `px` fitted in the square at (l, t), `side` across, with rounded corners (pixels).
+fn picture(ctx: &ID2D1DeviceContext, px: &Pic, l: f32, t: f32, side: f32, radius: f32) -> Result<()> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    let (pixels, iw, ih) = &**px;
+    if *iw == 0 || *ih == 0 || pixels.len() < (iw * ih * 4) as usize {
+        return Ok(());
+    }
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: ManuallyDrop::new(None),
+    };
+    unsafe {
+        let bmp = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(pixels.as_ptr() as *const _), iw * 4, &props)?;
+        let k = side / (*iw).max(*ih) as f32;
+        let (w, h) = (*iw as f32 * k, *ih as f32 * k);
+        let (l, t) = (l + (side - w) / 2.0, t + (side - h) / 2.0);
+        // The brush is placed in the same space as the shape (the row's transform applies to both).
+        let b = ctx.CreateBitmapBrush(&bmp, None, None)?;
+        b.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        b.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 } * Matrix3x2::translation(l, t)));
+        let rect = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h }, radiusX: radius, radiusY: radius };
+        ctx.FillRoundedRectangle(&rect, &b);
+    }
+    Ok(())
 }
 
 impl Entry {
@@ -649,6 +688,7 @@ impl Menu {
                 Entry::Separator => SEP_H,
                 Entry::Header(_) => HEAD_H,
                 Entry::Label(_) => LABEL_H,
+                Entry::Rich { .. } => RICH_H,
                 _ => ROW_H,
             };
             rows.push(Row { at: (i, None), top: y, h });
@@ -681,6 +721,8 @@ impl Menu {
                 }
                 Entry::Label(text) => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_SEMI_BOLD) - GLYPH_W + 12.0),
                 Entry::Separator => {}
+                // Room for the picture beside the text, and for a bar.
+                Entry::Rich { title, detail, .. } => widest = widest.max(self.text_width(title, DWRITE_FONT_WEIGHT_SEMI_BOLD).max(self.text_width(detail, DWRITE_FONT_WEIGHT_NORMAL)).max(200.0) + 6.0),
                 // Room for a city or a few stock symbols.
                 Entry::Field { text, hint, .. } => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_NORMAL).max(self.text_width(hint, DWRITE_FONT_WEIGHT_NORMAL)).max(150.0)),
             }
@@ -892,6 +934,7 @@ impl Menu {
             Entry::Item { enabled, .. } => *enabled,
             Entry::Group { .. } => true,
             Entry::Field { .. } => true,
+            Entry::Rich { .. } => true,
             _ => false,
         })
     }
@@ -1071,6 +1114,35 @@ impl Menu {
                                 _ => {}
                             }
                         }
+                        Entry::Rich { pic, badge, title, detail, frac, .. } => {
+                            // The picture, a logo on its corner over a soft shadow, then the
+                            // name, a line under it and the bar.
+                            let side = 34.0;
+                            let (pl, pt) = (INSET + 8.0, row.top + (row.h - side) / 2.0);
+                            match pic {
+                                Some(px) => picture(&ctx, px, pl * s, pt * s, side * s, 7.0 * s)?,
+                                None => text("\u{E896}", D2D_RECT_F { left: pl * s, top: pt * s, right: (pl + side) * s, bottom: (pt + side) * s }, 18.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.85)?.cast()?, icons)?,
+                            }
+                            if let Some(b) = badge {
+                                let bs = (side * 0.5).round();
+                                let (bl, bt) = (pl + side - bs + 4.0, pt + side - bs + 4.0);
+                                picture(&ctx, b, bl * s, bt * s, bs * s, bs * 0.3 * s)?;
+                            }
+                            let (tl, tr) = (pl + side + 12.0, w - INSET - 12.0);
+                            let at = |t: f32, b: f32| D2D_RECT_F { left: tl * s, top: (row.top + t) * s, right: tr * s, bottom: (row.top + b) * s };
+                            text(title, at(6.0, 24.0), FONT, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?, ui)?;
+                            text(detail, at(23.0, 39.0), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.62)?.cast()?, ui)?;
+                            if let Some(f) = frac {
+                                let (by, bh) = ((row.top + 42.0) * s, (3.0 * s).round().max(2.0));
+                                let track = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: tl * s, top: by, right: tr * s, bottom: by + bh }, radiusX: bh / 2.0, radiusY: bh / 2.0 };
+                                ctx.FillRoundedRectangle(&track, &brush(0.18)?);
+                                let fw = ((tr - tl) * s * f.clamp(0.0, 1.0)).max(if *f > 0.0 { bh } else { 0.0 });
+                                if fw > 0.0 {
+                                    let fill = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { right: tl * s + fw, ..track.rect }, ..track };
+                                    ctx.FillRoundedRectangle(&fill, &tinted(accent, 1.0)?);
+                                }
+                            }
+                        }
                         Entry::Group { text: t, glyph, .. } => {
                             if let Some(g) = glyph {
                                 text(&g.to_string(), rect(INSET, INSET + GLYPH_W), 14.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.85)?.cast()?, icons)?;
@@ -1185,6 +1257,7 @@ impl Menu {
                 None
             }
             Entry::Item { id, enabled: true, mark, .. } => Some((*id, *mark != Mark::None)),
+            Entry::Rich { id, .. } => Some((*id, false)),
             Entry::Group { .. } => {
                 // Each carries on from where it is, if clicked again while still moving.
                 let g = at.0;

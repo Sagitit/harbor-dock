@@ -120,6 +120,8 @@ pub struct Config {
     /// BatteryHub widget (wireless devices' batteries) and Steam downloads widget.
     pub battery_hub: bool,
     pub steam_downloads: bool,
+    /// The downloads widget also shows browser downloads (from the Downloads folder).
+    pub downloads_browsers: bool,
     /// How long the mouse rests on the clock or a tray icon before its label shows, in ms.
     pub tip_delay_ms: u32,
     /// Icons drawn for "light" or "dark", or "auto" (whatever Windows uses).
@@ -221,6 +223,7 @@ impl Default for Config {
             stocks_symbols: "AAPL, MSFT".into(),
             battery_hub: false,
             steam_downloads: false,
+            downloads_browsers: true,
             tip_delay_ms: 500,
             icon_theme: "auto".into(),
             qs_brightness: true,
@@ -719,8 +722,9 @@ SETTINGS
   stocks             true/false (default false): stocks widget. stocks_symbols = "AAPL, MSFT".
   battery_hub        true/false (default false): BatteryHub widget (your wireless devices'
                      batteries, from the BatteryHub app).
-  steam_downloads    true/false (default false): Steam downloads widget (shows while a game
-                     downloads or updates).
+  steam_downloads    true/false (default false): downloads widget (shows while a game
+                     downloads or updates, or a browser downloads a file).
+  downloads_browsers true/false (default true): browser downloads in it too.
   tip_delay_ms      How long to rest the mouse on the clock or a tray icon before its label
                      shows, in ms. 500 = default, 0 = straight away.
   qs_brightness      true/false: brightness sliders in Quick Settings (for screens that allow it).
