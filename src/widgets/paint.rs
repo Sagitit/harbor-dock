@@ -108,11 +108,16 @@ impl Paint<'_> {
 
     /// A thin bar from `x`, `w` wide, filled `frac` of the way (its fill in `colour`).
     pub fn bar(&self, x: f32, top: f32, w: f32, frac: f32, colour: (f32, f32, f32)) -> Result<()> {
+        self.bar_faded(x, top, w, frac, colour, 1.0)
+    }
+
+    /// The same, `a` as opaque (fading in or out).
+    pub fn bar_faded(&self, x: f32, top: f32, w: f32, frac: f32, colour: (f32, f32, f32), a: f32) -> Result<()> {
         let bh = (3.0 * self.s).round().max(2.0);
-        self.round(x, top, x + w, top + bh, bh / 2.0, self.ink(), 0.22)?;
+        self.round(x, top, x + w, top + bh, bh / 2.0, self.ink(), 0.22 * a)?;
         let fw = (w * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { bh } else { 0.0 });
         if fw > 0.0 {
-            self.round(x, top, x + fw, top + bh, bh / 2.0, colour, 0.95)?;
+            self.round(x, top, x + fw, top + bh, bh / 2.0, colour, 0.95 * a)?;
         }
         Ok(())
     }

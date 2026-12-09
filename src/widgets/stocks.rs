@@ -197,12 +197,15 @@ pub struct StocksWidget {
     /// The quotes on show, and where each is (for clicks and labels).
     shown: Vec<usize>,
     turn: usize,
+    /// Its quotes gliding to their places as it's made wider or narrower, and the first it last drew.
+    flow: super::flow::Flow,
+    drawn_first: usize,
 }
 
 impl Default for StocksWidget {
     fn default() -> Self {
         WANTED.fetch_add(1, Ordering::Relaxed);
-        StocksWidget { quotes: Vec::new(), stale: false, want: 0, shown: Vec::new(), turn: 0 }
+        StocksWidget { quotes: Vec::new(), stale: false, want: 0, shown: Vec::new(), turn: 0, flow: Default::default(), drawn_first: 0 }
     }
 }
 
@@ -325,32 +328,44 @@ impl Widget for StocksWidget {
         let shown_w: Vec<f32> = self.shown.iter().map(|&k| widths[k]).collect();
         let spots = places(&shown_w, w, pad, gap);
         let zones: Vec<[f32; 2]> = spots.iter().map(|q| q.zone).collect();
+        // Moved on to other quotes (scrolled, or their turn): they slide in whole, so the parts
+        // don't also move. Otherwise (made wider or narrower) each quote glides to its place.
+        if first != self.drawn_first {
+            self.flow.jump();
+            self.drawn_first = first;
+        }
+        let target: Vec<(u32, f32, f32)> = self.shown.iter().zip(&spots).map(|(&k, q)| (k as u32, q.x - w / 2.0, 0.0)).collect();
+        let parts = self.flow.at(&target, std::time::Instant::now(), ctx.animate(), s);
         let alpha = if self.stale { 0.5 } else { 0.96 };
         let (hover, pressed) = (ctx.hover, ctx.pressed);
         let quotes = &self.quotes;
-        let shown = &self.shown;
         paint(ctx, surface, w, |p| {
             if let Some(q) = hover.and_then(|h| spots.get(h)) {
                 p.hover(q.pill[0], q.pill[1], pressed == hover)?;
             }
             let mid = (p.h / 2.0).round();
-            for (n, &k) in shown.iter().enumerate() {
-                let q = &quotes[k];
-                let (x, cw) = (spots[n].x, widths[k]);
+            for part in &parts {
+                let k = part.id as usize;
+                let (Some(q), Some(&cw)) = (quotes.get(k), widths.get(k)) else { continue };
+                let (x, a) = (part.x + w / 2.0, alpha * part.a);
                 // Each line in the middle of its quote.
                 let top = measure(ctx, &q.symbol, Face::Bold, size) + 8.0 * s + measure(ctx, &price(q.price), Face::Text, size);
-                let tx = centred(x, cw, top).round();
-                let sw = p.text(&q.symbol, tx, mid - 8.0 * s, x + cw, Face::Bold, size, p.ink(), alpha)?;
-                p.text(&price(q.price), tx + sw + 8.0 * s, mid - 8.0 * s, x + cw + 2.0 * s, Face::Text, size, p.ink(), alpha * 0.85)?;
+                let tx = x + centred(0.0, cw, top).round();
+                let sw = p.text(&q.symbol, tx, mid - 8.0 * s, x + cw, Face::Bold, size, p.ink(), a)?;
+                p.text(&price(q.price), tx + sw + 8.0 * s, mid - 8.0 * s, x + cw + 2.0 * s, Face::Text, size, p.ink(), a * 0.85)?;
                 let colour = if q.change_pct >= 0.0 { (0.33, 0.85, 0.47) } else { (1.0, 0.42, 0.4) };
                 let colour = if self.stale { p.ink() } else { colour };
                 let ch = change(q.change_pct);
-                let cx = centred(x, cw, measure(ctx, &ch, Face::Text, 11.5 * s)).round();
-                p.text(&ch, cx, mid + 9.0 * s, x + cw + 2.0 * s, Face::Text, 11.5 * s, colour, alpha)?;
+                let cx = x + centred(0.0, cw, measure(ctx, &ch, Face::Text, 11.5 * s)).round();
+                p.text(&ch, cx, mid + 9.0 * s, x + cw + 2.0 * s, Face::Text, 11.5 * s, colour, a)?;
             }
             Ok(())
         })?;
         Ok(Drawn { w, zones, min, max, form: fit as u8, page: first as u32 })
+    }
+
+    fn moving(&self) -> bool {
+        self.flow.moving(std::time::Instant::now())
     }
 
     fn scroll(&mut self, steps: i32) -> bool {

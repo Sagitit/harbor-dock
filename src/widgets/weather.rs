@@ -204,12 +204,14 @@ struct Look {
 pub struct WeatherWidget {
     look: Look,
     engine: Option<Rc<crate::gfx::Engine>>,
+    /// Its parts gliding to their places as it's made wider or narrower.
+    flow: super::flow::Flow,
 }
 
 impl Default for WeatherWidget {
     fn default() -> Self {
         WANTED.fetch_add(1, Ordering::Relaxed);
-        WeatherWidget { look: Look::default(), engine: None }
+        WeatherWidget { look: Look::default(), engine: None, flow: Default::default() }
     }
 }
 
@@ -260,6 +262,10 @@ impl Widget for WeatherWidget {
         true
     }
 
+    fn moving(&self) -> bool {
+        self.flow.moving(std::time::Instant::now())
+    }
+
     fn key(&self, _ctx: &Ctx) -> String {
         let l = &self.look;
         format!("{}|{:?}|{}|{}|{}", l.city, l.now, l.stale, l.unknown, l.fahrenheit)
@@ -303,22 +309,34 @@ impl Widget for WeatherWidget {
         let show_extra = message.is_none() && w + 0.5 >= full;
         let alpha = if l.stale { 0.5 } else { 0.96 };
         let (hover, pressed) = (ctx.hover == Some(0), ctx.pressed == Some(0));
+        // Its parts: 0 the icon, 1 the temperature, 2 the sky in words, 3 the high/low and city.
+        // Made wider or narrower, they glide to their places, the words fading in or out.
+        let used = if show_extra { full } else if show_word { with_word } else { base };
+        let x0 = ((w - used) / 2.0 + pad).round();
+        let tx = x0 + icon_w + 8.0 * s;
+        let wx = tx + main_w + 10.0 * s;
+        let c = w / 2.0;
+        let mut target = vec![(0, x0 - c, 0.0), (1, tx - c, 0.0)];
+        if show_extra {
+            target.push((2, wx - c, -8.0 * s));
+            target.push((3, wx - c, 9.0 * s));
+        } else if show_word {
+            target.push((2, wx - c, 0.0));
+        }
+        let parts = self.flow.at(&target, std::time::Instant::now(), ctx.animate(), s);
         paint(ctx, surface, w, |p| {
             if hover {
                 p.hover(0.0, w, pressed)?;
             }
             let mid = (p.h / 2.0).round();
-            let used = if show_extra { full } else if show_word { with_word } else { base };
-            let mut x = ((w - used) / 2.0 + pad).round();
-            p.text(icon, x, mid, x + icon_w + 4.0 * s, Face::Emoji, 18.0 * s, p.ink(), if l.stale { 0.55 } else { 1.0 })?;
-            x += icon_w + 8.0 * s;
-            p.text(&main, x, mid, x + main_w + 2.0 * s, main_face, main_size, p.ink(), alpha)?;
-            x += main_w + 10.0 * s;
-            if show_extra {
-                p.text(&word, x, mid - 8.0 * s, w - pad, Face::Text, size, p.ink(), alpha)?;
-                p.text(&extra_text, x, mid + 9.0 * s, w - pad, Face::Text, 11.5 * s, p.ink(), alpha * 0.65)?;
-            } else if show_word {
-                p.text(&word, x, mid, w - pad, Face::Text, size, p.ink(), alpha)?;
+            for part in &parts {
+                let (x, y, a) = (part.x + c, mid + part.y, part.a);
+                match part.id {
+                    0 => p.text(icon, x, y, x + icon_w + 4.0 * s, Face::Emoji, 18.0 * s, p.ink(), if l.stale { 0.55 } else { 1.0 } * a)?,
+                    1 => p.text(&main, x, y, x + main_w + 2.0 * s, main_face, main_size, p.ink(), alpha * a)?,
+                    2 => p.text(&word, x, y, w - pad, Face::Text, size, p.ink(), alpha * a)?,
+                    _ => p.text(&extra_text, x, y, w - pad, Face::Text, 11.5 * s, p.ink(), alpha * 0.65 * a)?,
+                };
             }
             Ok(())
         })?;

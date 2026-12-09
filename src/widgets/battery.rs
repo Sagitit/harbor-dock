@@ -174,12 +174,15 @@ pub struct BatteryWidget {
     /// there are others to move on to.
     first: usize,
     scrolls: bool,
+    /// Its devices gliding to their places as it's made wider or narrower, and the first it last drew.
+    flow: super::flow::Flow,
+    drawn_first: usize,
 }
 
 impl Default for BatteryWidget {
     fn default() -> Self {
         WANTED.fetch_add(1, Ordering::Relaxed);
-        BatteryWidget { devices: None, shown: 0, first: 0, scrolls: false }
+        BatteryWidget { devices: None, shown: 0, first: 0, scrolls: false, flow: Default::default(), drawn_first: 0 }
     }
 }
 
@@ -247,6 +250,20 @@ impl Widget for BatteryWidget {
         let used = 2.0 * pad + on_show.iter().map(|&k| widths[k]).sum::<f32>() + gap * shown.saturating_sub(1) as f32;
         self.shown = shown;
         self.scrolls = !all;
+        // Made wider or narrower, each device glides to its place (scrolled on, they slide in whole).
+        if self.first != self.drawn_first {
+            self.flow.jump();
+            self.drawn_first = self.first;
+        }
+        let mut target = Vec::new();
+        let mut tx = ((w - used) / 2.0 + pad).round();
+        if message.is_none() {
+            for &k in &on_show {
+                target.push((k as u32, tx - w / 2.0, 0.0));
+                tx += widths[k] + gap;
+            }
+        }
+        let parts = self.flow.at(&target, std::time::Instant::now(), ctx.animate(), s);
         let (hover, pressed) = (ctx.hover == Some(0), ctx.pressed == Some(0));
         paint(ctx, surface, w, |p| {
             if hover {
@@ -258,27 +275,28 @@ impl Widget for BatteryWidget {
                 p.text(m, x, mid, x + msg_w + 2.0, Face::Text, size, p.ink(), 0.6)?;
                 return Ok(());
             }
-            let mut x = ((w - used) / 2.0 + pad).round();
-            for (i, d) in on_show.iter().map(|&k| &devices[k]).enumerate() {
-                if i > 0 {
-                    x += gap;
-                }
+            for part in &parts {
+                let Some(d) = devices.get(part.id as usize) else { continue };
+                let (mut x, a) = (part.x + w / 2.0, part.a);
                 let low = d.percent <= 20 && !d.charging;
                 let colour = if low { (1.0, 0.33, 0.30) } else { p.ink() };
-                p.text(glyph(d.kind), x, mid, x + icon + 2.0, Face::Icon, 16.0 * s, p.ink(), 0.9)?;
+                p.text(glyph(d.kind), x, mid, x + icon + 2.0, Face::Icon, 16.0 * s, p.ink(), 0.9 * a)?;
                 x += icon + 4.0 * s;
                 if d.charging {
-                    p.text("\u{E945}", x, mid, x + bolt + 2.0, Face::Icon, 11.0 * s, (0.35, 0.85, 0.45), 1.0)?;
+                    p.text("\u{E945}", x, mid, x + bolt + 2.0, Face::Icon, 11.0 * s, (0.35, 0.85, 0.45), a)?;
                     x += bolt;
                 }
                 let t = format!("{}%", d.percent);
                 let tw = measure(ctx, &t, Face::Bold, size).ceil();
-                p.text(&t, x, mid, x + tw + 2.0, Face::Bold, size, colour, 0.96)?;
-                x += tw;
+                p.text(&t, x, mid, x + tw + 2.0, Face::Bold, size, colour, 0.96 * a)?;
             }
             Ok(())
         })?;
         Ok(Drawn { w, zones: vec![[0.0, w]], min, max, form: shown as u8, page: if all { 0 } else { self.first as u32 } })
+    }
+
+    fn moving(&self) -> bool {
+        self.flow.moving(std::time::Instant::now())
     }
 
     fn scroll(&mut self, steps: i32) -> bool {

@@ -58,6 +58,8 @@ const REVEAL_WAIT_MS: u32 = 80;
 pub const WM_APP_SYNC_DOCKS: u32 = WM_APP + 2;
 /// Sent to the controller window: tray icons changed.
 pub const WM_APP_TRAY: u32 = WM_APP + 3;
+/// A widget's parts are moving: drawn again each frame the screen shows until they settle.
+pub const WM_APP_WIDGET_FRAME: u32 = WM_APP + 70;
 /// The hidden controller window (see main.rs).
 pub static CONTROLLER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -257,6 +259,8 @@ pub struct Dock {
     widget_held: Option<Held>,
     /// Mouse wheel turned over a widget, short of a notch (touchpads send it in small bits).
     wheel_acc: i32,
+    /// Frames in step with the screen while widgets' parts move (see `WM_APP_WIDGET_FRAME`).
+    flow_frames: crate::frames::FrameClock,
     /// A widget is held, or gliding back after being let go: the window spans the whole screen
     /// width until then, so it isn't cut off past the dock's ends.
     widget_wide_until: Option<std::time::Instant>,
@@ -334,6 +338,7 @@ impl Dock {
             slot_seq: 0,
             widget_held: None,
             wheel_acc: 0,
+            flow_frames: crate::frames::FrameClock::new(),
             widget_wide_until: None,
             sys: Default::default(),
         };
@@ -1102,8 +1107,8 @@ impl Dock {
         let (icon_y, _, _) = self.rows();
         let Some(g) = self.g.clone() else { return };
         let c = self.gfx.compositor.clone();
-        // Resizing a widget: everything follows the mouse as it goes, nothing trails behind.
-        let dur = if matches!(self.widget_held, Some(Held::Resize { .. })) { 0 } else { self.cfg.dock_ms() };
+        // Resizing a widget: everything follows the mouse exactly (see `glide`).
+        let dur = self.cfg.dock_ms();
         let anims = self.anims.clone();
         let drag = self.drag.filter(|d| d.active);
 
@@ -2710,6 +2715,14 @@ fn glide_eased(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mu
 }
 
 fn glide(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32, v: f32, duration_ms: u32) {
+    // A widget being resized: everything follows the mouse exactly (a glass trailing behind
+    // would cut off the picture, already drawn at the new size). Let go, it springs.
+    if crate::widgets::resize_held() {
+        if (*last - v).abs() >= 0.01 {
+            snap(p, name, last, v);
+        }
+        return;
+    }
     glide_on(c, p, name, last, v, duration_ms, dock_spring());
 }
 
@@ -2937,20 +2950,24 @@ impl Dock {
         let spare = self.gfx.new_surface(1.0, m.plate_h)?;
         let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
         let spare_brush = c.CreateSurfaceBrushWithSurface(&spare)?;
-        // Drawn at their own size from the top left (a ghost cut narrower isn't squeezed).
+        // Drawn at their own size, centred across (in glass gliding wider or narrower, or
+        // stretched past its limits, the picture stays in the middle and isn't squeezed).
         for b in [&brush, &spare_brush] {
             b.SetStretch(CompositionStretch::None)?;
-            b.SetHorizontalAlignmentRatio(0.0)?;
+            b.SetHorizontalAlignmentRatio(0.5)?;
             b.SetVerticalAlignmentRatio(0.0)?;
         }
         let sprite = c.CreateSpriteVisual()?;
         sprite.SetBrush(&brush)?;
         sprite.SetSize(v2(1.0, m.plate_h))?;
         bind(&c, &sprite, "Offset", &offset, &[("g", &g)])?;
+        // As wide as its glass (which glides), so the picture never shows outside it.
+        bind(&c, &sprite, "Size", &format!("Vector2(g.W{n}W, {})", m.plate_h), &[("g", &g)])?;
         let ghost = c.CreateSpriteVisual()?;
         ghost.SetBrush(&spare_brush)?;
         ghost.SetSize(v2(1.0, m.plate_h))?;
         bind(&c, &ghost, "Offset", &offset, &[("g", &g)])?;
+        bind(&c, &ghost, "Size", &format!("Vector2(g.W{n}W, {})", m.plate_h), &[("g", &g)])?;
         let fx = c.CreatePropertySet()?;
         fx.InsertScalar(&HSTRING::from("P"), 1.0)?;
         fx.InsertScalar(&HSTRING::from("D"), 0.0)?;
@@ -2998,6 +3015,7 @@ impl Dock {
             fx,
             fx_until,
             scroll_dir: 0,
+            stretch: 0.0,
         })
     }
 
@@ -3015,8 +3033,7 @@ impl Dock {
         let m = self.metrics();
         let c = self.gfx.compositor.clone();
         let resizing = matches!(self.widget_held, Some(Held::Resize { .. }));
-        // Resizing a widget: everything follows the mouse as it goes, nothing trails behind.
-        let dur = if matches!(self.widget_held, Some(Held::Resize { .. })) { 0 } else { self.cfg.dock_ms() };
+        let dur = self.cfg.dock_ms();
         let Some(slot) = self.widgets.get_mut(i) else { return false };
         let saved = self.cfg.widget_widths.get(slot.widget.id().key()).map(|w| crate::widgets::px(*w, m.s));
         // No hover highlight while it's being resized.
@@ -3025,7 +3042,7 @@ impl Dock {
             crate::widgets::mark_resizing();
         }
         let ctx = widget_ctx(&self.gfx, &self.cfg, &m, &c, hover, pressed, saved);
-        let key = format!("{}|{}|{}|{:?}|{:?}|{:?}|{}", slot.widget.key(&ctx), ctx.h, ctx.s, ctx.width, hover, pressed, ctx.light);
+        let key = format!("{}|{}|{}|{:?}|{:?}|{:?}|{}|{}", slot.widget.key(&ctx), ctx.h, ctx.s, ctx.width, hover, pressed, ctx.light, slot.stretch);
         let mut grew = false;
         if key != slot.drawn {
             let now = std::time::Instant::now();
@@ -3040,7 +3057,6 @@ impl Dock {
             let target = if busy { slot.surface.clone() } else { slot.spare.clone() };
             if let Ok(drawn) = slot.widget.draw(&ctx, &target) {
                 slot.drawn = key;
-                let old_w = slot.state.w;
                 // The new picture takes over: it shows on the widget, the last on the ghost.
                 if !busy {
                     // Whatever came before is over (even if the compositor ran late).
@@ -3050,11 +3066,8 @@ impl Dock {
                     std::mem::swap(&mut slot.brush, &mut slot.spare_brush);
                     let _ = slot.sprite.SetBrush(&slot.brush);
                     let _ = slot.ghost.SetBrush(&slot.spare_brush);
-                    // No wider than the widget is now (it mustn't spill over its neighbours).
-                    let _ = slot.ghost.SetSize(v2(old_w.min(drawn.w).ceil().max(1.0), ctx.h));
                     let _ = bind_takeover(&c, &slot.brush, &slot.spare_brush, &slot.fx);
                 }
-                let _ = slot.sprite.SetSize(v2(drawn.w.ceil(), ctx.h));
                 slot.zones = drawn.zones;
                 // Other items on show slide in (up when scrolled on); made wider or narrower, the
                 // new layout crossfades rather than popping. Its own contents changing (a price
@@ -3067,7 +3080,7 @@ impl Dock {
                     crate::widgets::slot::Motion::Full
                 };
                 let before = slot.form.zip(slot.page);
-                let how = if busy { crate::widgets::slot::Change::Still } else { crate::widgets::slot::change(before, (drawn.form, drawn.page), resizing, slot.scroll_dir, motion) };
+                let how = if busy || slot.widget.moving() { crate::widgets::slot::Change::Still } else { crate::widgets::slot::change(before, (drawn.form, drawn.page), resizing, slot.scroll_dir, motion) };
                 slot.scroll_dir = 0;
                 let (dist, dur_ms) = match how {
                     crate::widgets::slot::Change::Slide(dir) => (dir as f32 * ctx.h, 420 * self.cfg.dock_ms() / 140),
@@ -3092,20 +3105,45 @@ impl Dock {
                 slot.form = Some(drawn.form);
                 slot.state.min = drawn.min;
                 slot.state.max = drawn.max;
-                grew = (drawn.w - slot.state.w).abs() > 0.5;
-                slot.state.redrawn(drawn.w);
+                // Its glass: as wide as the picture, plus any rubber-band stretch.
+                let glass_w = (drawn.w + slot.stretch).max(1.0);
+                grew = (glass_w - slot.state.w).abs() > 0.5;
+                slot.state.redrawn(glass_w);
                 if let Some(g) = self.g.as_ref() {
                     let name = slot.width_name();
                     if slot.gw.is_nan() {
-                        snap(g, &name, &mut slot.gw, drawn.w);
+                        snap(g, &name, &mut slot.gw, glass_w);
                     } else {
-                        glide(&c, g, &name, &mut slot.gw, drawn.w, dur);
+                        glide(&c, g, &name, &mut slot.gw, glass_w, dur);
                     }
                 }
             }
         }
         slot.widget.sync(&ctx);
+        if slot.widget.moving() {
+            self.flow_frames.start(self.hwnd, WM_APP_WIDGET_FRAME);
+        }
         grew
+    }
+
+    /// A frame of widgets' parts moving (see `WM_APP_WIDGET_FRAME`).
+    pub fn on_flow_frame(&mut self, generation: usize) {
+        if !self.flow_frames.arrived(self.hwnd, WM_APP_WIDGET_FRAME, generation) {
+            return;
+        }
+        let mut grew = false;
+        for i in 0..self.widgets.len() {
+            if self.widgets[i].widget.moving() {
+                self.widgets[i].drawn.clear();
+                grew |= self.redraw_widget(i);
+            }
+        }
+        if grew {
+            self.relayout_islands();
+        }
+        if !self.widgets.iter().any(|w| w.widget.moving()) {
+            self.flow_frames.stop();
+        }
     }
 
     /// An island came, went or changed width: lay the dock out again around it.
@@ -3263,8 +3301,11 @@ impl Dock {
                 GRIP.with(|g| g.set(true));
                 let Some(w) = self.widgets.get(i) else { return true };
                 let width = crate::widgets::slot::resize_width(w0, x - x0, left, w.state.min, w.state.max);
+                // Pulled past its narrowest or widest: it gives a little, like a rubber band.
+                let give = crate::widgets::slot::stretch(w0, x - x0, left, w.state.min, w.state.max, 60.0 * m.s);
                 let key = w.widget.id().key().to_string();
                 self.cfg.widget_widths.insert(key, width / m.s);
+                self.widgets[i].stretch = give;
                 if self.redraw_widget(i) {
                     self.relayout_islands();
                 }
@@ -3443,6 +3484,13 @@ impl Dock {
             }
             Held::Resize { i, .. } => {
                 GRIP.with(|g| g.set(false));
+                // Let go: any stretch springs back.
+                if let Some(w) = self.widgets.get_mut(i) {
+                    w.stretch = 0.0;
+                }
+                if self.redraw_widget(i) {
+                    self.relayout_islands();
+                }
                 if let Some(w) = self.widgets.get(i) {
                     let key = w.widget.id().key().to_string();
                     let width = self.cfg.widget_widths.get(&key).copied();

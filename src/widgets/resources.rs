@@ -260,12 +260,15 @@ pub struct ResourcesWidget {
     /// there are others to move on to.
     first: usize,
     scrolls: bool,
+    /// Its readings gliding to their places as it's made wider or narrower, and the first it last drew.
+    flow: super::flow::Flow,
+    drawn_first: usize,
 }
 
 impl Default for ResourcesWidget {
     fn default() -> Self {
         WANTED.fetch_add(1, Ordering::Relaxed);
-        ResourcesWidget { usage: None, items: Vec::new(), shown: Shown::default(), first: 0, scrolls: false }
+        ResourcesWidget { usage: None, items: Vec::new(), shown: Shown::default(), first: 0, scrolls: false, flow: Default::default(), drawn_first: 0 }
     }
 }
 
@@ -330,33 +333,50 @@ impl Widget for ResourcesWidget {
         let shown = on_show.len();
         let used = 2.0 * pad + on_show.iter().map(|&k| item_w[k]).sum::<f32>() + gap * shown.saturating_sub(1) as f32;
         self.scrolls = !all;
-        // What's shown sits in the middle of the glass.
+        // What's shown sits in the middle of the glass; made wider or narrower, each glides to its
+        // place (scrolled on to others, they slide in whole instead).
         let x0 = ((w - used) / 2.0 + pad).round();
-        let items: Vec<(&Item, f32)> = on_show.iter().map(|&k| (&self.items[k], item_w[k])).collect();
+        if self.first != self.drawn_first {
+            self.flow.jump();
+            self.drawn_first = self.first;
+        }
+        let mut target = Vec::new();
+        let mut tx = x0;
+        for &k in &on_show {
+            target.push((k as u32, tx - w / 2.0, 0.0));
+            tx += item_w[k] + gap;
+        }
+        let parts = self.flow.at(&target, std::time::Instant::now(), ctx.animate(), s);
+        let items = &self.items;
         let (hover, pressed) = (ctx.hover == Some(0), ctx.pressed == Some(0));
         paint(ctx, surface, w, |p| {
             if hover {
                 p.hover(0.0, w, pressed)?;
             }
             let mid = (p.h / 2.0).round();
-            let mut x = x0;
-            for &(it, iw) in &items {
+            for part in &parts {
+                let k = part.id as usize;
+                let (Some(it), Some(&iw)) = (items.get(k), item_w.get(k)) else { continue };
+                let (x, a) = (part.x + w / 2.0, part.a);
                 let tmid = if it.frac.is_some() { mid - 3.0 * s } else { mid };
-                p.text(&it.icon.to_string(), x, tmid, x + icon_w, Face::Icon, 15.0 * s, p.ink(), 0.85)?;
+                p.text(&it.icon.to_string(), x, tmid, x + icon_w, Face::Icon, 15.0 * s, p.ink(), 0.85 * a)?;
                 let tx = x + icon_w + 6.0 * s;
                 let tw = iw - icon_w - 6.0 * s;
                 let face = if it.frac.is_some() { Face::Bold } else { Face::Text };
-                p.text(&it.value, tx, tmid, tx + tw + 2.0 * s, face, size, p.ink(), 0.96)?;
+                p.text(&it.value, tx, tmid, tx + tw + 2.0 * s, face, size, p.ink(), 0.96 * a)?;
                 if let Some(f) = it.frac {
                     // Busy: the bar turns amber, then red.
                     let colour = if f > 0.9 { (1.0, 0.35, 0.3) } else if f > 0.75 { (1.0, 0.7, 0.2) } else { p.ink() };
-                    p.bar(x, mid + 9.0 * s, iw, f, colour)?;
+                    p.bar_faded(x, mid + 9.0 * s, iw, f, colour, a)?;
                 }
-                x += iw + gap;
             }
             Ok(())
         })?;
         Ok(Drawn { w, zones: vec![[0.0, w]], min, max, form: shown as u8, page: if all { 0 } else { self.first as u32 } })
+    }
+
+    fn moving(&self) -> bool {
+        self.flow.moving(std::time::Instant::now())
     }
 
     fn scroll(&mut self, steps: i32) -> bool {

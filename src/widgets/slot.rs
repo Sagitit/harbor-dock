@@ -61,6 +61,8 @@ pub struct WidgetSlot {
     pub fx_until: Option<std::time::Instant>,
     /// Which way the mouse wheel last moved it on (0: it wasn't).
     pub scroll_dir: i32,
+    /// How far (px) its edge is pulled past its narrowest or widest (see `stretch`).
+    pub stretch: f32,
 }
 
 impl WidgetSlot {
@@ -151,6 +153,19 @@ pub fn wheel_steps(acc: i32, delta: i32) -> (i32, i32) {
     (-notches, total - notches * 120)
 }
 
+/// How far past its narrowest or widest a widget stretches as its edge is pulled on (more
+/// than zero: wider than its widest): with more and more resistance, never more than `give`
+/// px, like a rubber band. It springs back when let go.
+pub fn stretch(start_w: f32, dx: f32, outer_is_left: bool, min: f32, max: f32, give: f32) -> f32 {
+    let want = start_w + if outer_is_left { -dx } else { dx };
+    let past = if want > max.max(min) { want - max.max(min) } else if want < min { want - min } else { 0.0 };
+    if past == 0.0 || give <= 0.0 {
+        return 0.0;
+    }
+    // Apple's rubber band: (1 - 1 / (x * 0.55 / d + 1)) * d.
+    past.signum() * (1.0 - 1.0 / (past.abs() * 0.55 / give + 1.0)) * give
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +227,24 @@ mod tests {
         assert_eq!(wheel_steps(0, 240), (-2, 0));
         // Turning back the other way starts afresh.
         assert_eq!(wheel_steps(-90, 60), (0, 60));
+    }
+
+    #[test]
+    fn inside_its_limits_a_widget_doesnt_stretch() {
+        assert_eq!(stretch(100.0, 50.0, false, 50.0, 300.0, 100.0), 0.0);
+        assert_eq!(stretch(100.0, -20.0, true, 50.0, 300.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn past_its_limits_it_stretches_less_and_less() {
+        // 50 px past the widest, then 50 more: some give, less than the mouse went, less each time.
+        let a = stretch(250.0, 100.0, false, 50.0, 300.0, 100.0);
+        let b = stretch(250.0, 150.0, false, 50.0, 300.0, 100.0);
+        assert!(a > 0.0 && a < 50.0, "{a}");
+        assert!(b > a && b - a < a, "{a} then {b}");
+        assert!(stretch(250.0, 100_000.0, false, 50.0, 300.0, 100.0) < 100.0);
+        // Past the narrowest: it gives the other way. On the left, dragging right narrows it.
+        assert!(stretch(100.0, 200.0, true, 50.0, 300.0, 100.0) < 0.0);
     }
 
     #[test]

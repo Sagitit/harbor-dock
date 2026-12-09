@@ -3,6 +3,7 @@
 
 pub mod battery;
 pub mod files;
+pub mod flow;
 pub mod music;
 pub mod names;
 pub mod paint;
@@ -35,6 +36,13 @@ pub struct Ctx<'a> {
     pub pressed: Option<usize>,
     /// The width it was sized to (screen pixels); None: as wide as its content needs.
     pub width: Option<f32>,
+}
+
+impl Ctx<'_> {
+    /// Whether its parts should move (not with animations off or Windows asking for less motion).
+    pub fn animate(&self) -> bool {
+        self.cfg.dock_ms() > 0 && !crate::motion::reduced()
+    }
 }
 
 /// A widget as drawn: its width and its clickable parts' [left, right].
@@ -85,6 +93,10 @@ pub trait Widget {
     fn scroll(&mut self, _steps: i32) -> bool {
         false
     }
+    /// Its parts are still moving to where they belong (it's drawn again every frame until not).
+    fn moving(&self) -> bool {
+        false
+    }
 }
 
 /// The docks tucked away (by window): widgets pause only when every dock is.
@@ -109,6 +121,11 @@ pub fn mark_resizing() {
     if let Ok(mut r) = RESIZED.lock() {
         *r = Some(std::time::Instant::now());
     }
+}
+
+/// Whether a widget's edge is held right now (resizing).
+pub fn resize_held() -> bool {
+    RESIZE_HELD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a widget was being resized in the last `d`.

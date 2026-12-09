@@ -216,6 +216,7 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             true
         }
+        crate::dock::WM_APP_WIDGET_FRAME => with_dock(hwnd, |d| d.on_flow_frame(wp.0)),
         crate::liquid::WM_APP_LIQUID => {
             // The pop-ups' copies first: the dock may be busy (a menu of its own is open).
             crate::liquid::on_message(hwnd);
