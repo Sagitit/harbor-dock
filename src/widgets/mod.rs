@@ -62,8 +62,9 @@ pub trait Widget {
     fn sync(&mut self, _ctx: &Ctx) {}
     fn click(&mut self, zone: usize);
     /// A list to show instead of the click (several downloads, say): its entries, and what
-    /// to do with the one picked.
-    fn list(&self) -> Option<Vec<crate::menu::Entry>> {
+    /// to do with the one picked. `open`: the list is already showing (it's being kept up to
+    /// date), so it stays even if there's just one thing left in it.
+    fn list(&self, _open: bool) -> Option<Vec<crate::menu::Entry>> {
         None
     }
     fn picked(&mut self, _id: usize) {}

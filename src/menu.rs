@@ -500,8 +500,16 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
             finish(None);
             break None;
         }
-        if msg.message == WM_TIMER && msg.hwnd == owner && matches!(on_event(Event::Timer(msg.wParam.0)), Reply::Handled) {
-            continue;
+        if msg.message == WM_TIMER && msg.hwnd == owner {
+            match on_event(Event::Timer(msg.wParam.0)) {
+                Reply::Handled => continue,
+                // The owner has newer entries (a list kept up to date): show them in place.
+                Reply::Keep(entries) => {
+                    with(|m| m.replace(entries));
+                    continue;
+                }
+                Reply::Pass => {}
+            }
         }
         // The owner's glass keeps up with the screen while its menu is open.
         if msg.message == crate::liquid::WM_APP_LIQUID && msg.hwnd == owner {

@@ -649,20 +649,25 @@ impl Widget for SteamWidget {
     }
 
     fn click(&mut self, _zone: usize) {
-        self.picked(0);
+        if let Some(id) = self.downloads.first().map(|d| d.id as usize) {
+            self.picked(id);
+        }
     }
 
     /// Several at once: a small list of them all, each opening where it can be seen.
-    fn list(&self) -> Option<Vec<crate::menu::Entry>> {
-        if self.downloads.len() < 2 {
+    /// Each row is the download's own id, so it still means the same one as rows come and go.
+    fn list(&self, open: bool) -> Option<Vec<crate::menu::Entry>> {
+        if self.downloads.len() < 2 && !open {
             return None;
+        }
+        if self.downloads.is_empty() {
+            return Some(vec![crate::menu::Entry::item(usize::MAX, "Nothing downloading now", Some('\u{E73E}')).enabled(false)]);
         }
         Some(
             self.downloads
                 .iter()
-                .enumerate()
-                .map(|(i, d)| crate::menu::Entry::Rich {
-                    id: i,
+                .map(|d| crate::menu::Entry::Rich {
+                    id: d.id as usize,
                     pic: d.icon.clone(),
                     badge: d.badge.clone(),
                     title: names(d).swap_remove(0),
@@ -678,7 +683,7 @@ impl Widget for SteamWidget {
     }
 
     fn picked(&mut self, id: usize) {
-        match self.downloads.get(id).map(|d| d.folder.clone()) {
+        match self.downloads.iter().find(|d| d.id as usize == id).map(|d| d.folder.clone()) {
             Some(Some(folder)) => crate::status::open(&folder),
             Some(None) => crate::status::open("steam://open/downloads"),
             None => {}

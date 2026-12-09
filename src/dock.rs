@@ -44,6 +44,8 @@ pub const TIMER_TIP: usize = 16;
 /// Dock timer: "the mouse left" came while the dock was busy (a slow app starting, a menu): check
 /// again rather than lose it (the dock would stay as if the mouse were on it).
 pub const TIMER_LEAVE: usize = 17;
+/// Dock timer: a widget's list is open (several downloads): show it as it is now (once a second).
+pub const TIMER_LIST: usize = 18;
 /// Steady blur's strength and colour boost, matched to Windows' own blur.
 const STEADY_BLUR: f32 = 20.0;
 const STEADY_VIVID: f32 = 1.25;
@@ -2237,6 +2239,19 @@ impl Dock {
                 }
                 Reply::Handled
             }
+            // A widget's list is open: show it as it is now.
+            Event::Timer(id) if id == TIMER_LIST => {
+                let Some(i) = LIST_WIDGET.with(|l| l.get()) else { return Reply::Handled };
+                let cfg = self.cfg.clone();
+                let Some(w) = self.widgets.get_mut(i) else { return Reply::Handled };
+                w.widget.update(&cfg);
+                let entries = w.widget.list(true);
+                // The widget under the list too.
+                if self.redraw_widget(i) {
+                    self.relayout_islands();
+                }
+                entries.map_or(Reply::Handled, Reply::Keep)
+            }
             Event::Toggled(id) => match toggle.and_then(|f| f(self, id)) {
                 Some(entries) => Reply::Keep(entries),
                 None => Reply::Pass,
@@ -2738,6 +2753,8 @@ enum Held {
 thread_local! {
     /// The widget whose right-click menu is open.
     static MENU_WIDGET: std::cell::Cell<Option<crate::widgets::WidgetId>> = const { std::cell::Cell::new(None) };
+    /// The widget whose list is open (by its place), kept up to date by `TIMER_LIST`.
+    static LIST_WIDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -3219,7 +3236,7 @@ impl Dock {
                     self.relayout_islands();
                 }
                 if let Some(zone) = pressed.filter(|&z| self.widget_at(x, y) == Some((i, Some(z)))) {
-                    match self.widgets[i].widget.list() {
+                    match self.widgets[i].widget.list(false) {
                         // A small list over the widget (several downloads, say): open the one picked.
                         Some(entries) => {
                             let mut wr = RECT::default();
@@ -3227,7 +3244,17 @@ impl Dock {
                                 let _ = GetWindowRect(self.hwnd, &mut wr);
                             }
                             let centre = wr.left + (self.layout.widget_left[i] + self.widgets[i].state.w / 2.0) as i32;
-                            if let Some(id) = self.run_menu(entries, Some(centre), None) {
+                            // Kept up to date while open.
+                            LIST_WIDGET.with(|l| l.set(Some(i)));
+                            unsafe {
+                                SetTimer(self.hwnd, TIMER_LIST, 1000, None);
+                            }
+                            let picked = self.run_menu(entries, Some(centre), None);
+                            unsafe {
+                                let _ = KillTimer(self.hwnd, TIMER_LIST);
+                            }
+                            LIST_WIDGET.with(|l| l.set(None));
+                            if let Some(id) = picked {
                                 if let Some(w) = self.widgets.get_mut(i) {
                                     w.widget.picked(id);
                                 }
