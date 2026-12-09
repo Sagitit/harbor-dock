@@ -223,15 +223,45 @@ struct Item {
     widest: &'static str,
 }
 
+/// Which readings are switched on in Settings.
+#[derive(Clone, Copy, Default)]
+pub struct Shown {
+    pub cpu: bool,
+    pub memory: bool,
+    pub gpu: bool,
+    pub network: bool,
+}
+
+/// The hover label: the readings that are switched on (the processor if none are).
+pub fn tip_text(u: &Usage, show: Shown) -> String {
+    let mut parts = Vec::new();
+    if show.memory {
+        parts.push(format!("Memory {:.0}% ({:.1} of {:.0} GB)", u.mem, u.mem_used_gb, u.mem_total_gb));
+    }
+    if show.gpu {
+        if let Some(g) = u.gpu {
+            parts.push(format!("GPU {g:.0}%"));
+        }
+    }
+    if show.network {
+        parts.push(format!("\u{2193} {}  \u{2191} {}", speed(u.down_bps), speed(u.up_bps)));
+    }
+    if show.cpu || parts.is_empty() {
+        parts.insert(0, format!("CPU {:.0}%", u.cpu));
+    }
+    parts.join(" \u{B7} ")
+}
+
 pub struct ResourcesWidget {
     usage: Option<Usage>,
     items: Vec<Item>,
+    shown: Shown,
 }
 
 impl Default for ResourcesWidget {
     fn default() -> Self {
         WANTED.fetch_add(1, Ordering::Relaxed);
-        ResourcesWidget { usage: None, items: Vec::new() }
+        ResourcesWidget { usage: None, items: Vec::new(), shown: Shown::default() }
     }
 }
 
@@ -247,6 +277,7 @@ impl Widget for ResourcesWidget {
     }
 
     fn update(&mut self, cfg: &Config) -> bool {
+        self.shown = Shown { cpu: cfg.resources_cpu, memory: cfg.resources_memory, gpu: cfg.resources_gpu, network: cfg.resources_network };
         start();
         self.usage = USAGE.lock().ok().and_then(|u| u.clone());
         let u = self.usage.clone().unwrap_or_default();
@@ -331,18 +362,23 @@ impl Widget for ResourcesWidget {
 
     fn tip(&self, _zone: usize) -> String {
         let Some(u) = &self.usage else { return "Resources".into() };
-        let mut parts = vec![format!("CPU {:.0}%", u.cpu), format!("Memory {:.0}% ({:.1} of {:.0} GB)", u.mem, u.mem_used_gb, u.mem_total_gb)];
-        if let Some(g) = u.gpu {
-            parts.push(format!("GPU {g:.0}%"));
-        }
-        parts.push(format!("\u{2193} {}  \u{2191} {}", speed(u.down_bps), speed(u.up_bps)));
-        parts.join(" \u{B7} ")
+        tip_text(u, self.shown)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tip_lists_only_what_is_switched_on() {
+        let u = Usage { cpu: 12.0, mem: 40.0, mem_used_gb: 12.8, mem_total_gb: 32.0, gpu: Some(5.0), down_bps: 0.0, up_bps: 0.0 };
+        let t = tip_text(&u, Shown { cpu: true, memory: true, gpu: false, network: false });
+        assert!(t.contains("CPU 12%") && t.contains("Memory 40%"), "{t}");
+        assert!(!t.contains("GPU") && !t.contains('\u{2193}'), "{t}");
+        let t = tip_text(&u, Shown { cpu: false, memory: false, gpu: true, network: true });
+        assert!(!t.contains("CPU") && t.contains("GPU 5%") && t.contains('\u{2193}'), "{t}");
+    }
 
     #[test]
     fn cpu_percent_half_busy() {

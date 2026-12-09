@@ -303,6 +303,9 @@ struct Settings {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     dragging: Option<usize>,
+    /// The scroll bar: held (where on the bar it was grabbed), and the mouse over it.
+    bar_drag: Option<f32>,
+    bar_hover: bool,
     placed: Vec<Placed>,
     headers: Vec<(&'static str, f32)>,
     /// Toggle knobs mid-slide: key and position 0 (off) .. 1 (on).
@@ -486,6 +489,8 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             hover: None,
             pressed: None,
             dragging: None,
+            bar_drag: None,
+            bar_hover: false,
             placed: Vec::new(),
             headers: Vec::new(),
             knobs: Vec::new(),
@@ -1436,6 +1441,32 @@ impl Settings {
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
     }
 
+    /// The scroll bar: its top, its length, and the track's length (None: the page fits).
+    fn bar(&self) -> Option<(f32, f32, f32)> {
+        if self.max_scroll <= 0.0 || self.content_h <= 0.0 {
+            return None;
+        }
+        let s = self.s;
+        let track = self.h - 8.0 * s;
+        let bar = (track * self.h / self.content_h).max(24.0 * s).min(track);
+        let y = 4.0 * s + (track - bar) * (self.scroll / self.max_scroll);
+        Some((y, bar, track))
+    }
+
+    /// Over the scroll bar's strip, at the window's right edge.
+    fn on_bar_strip(&self, x: f32) -> bool {
+        self.bar().is_some() && x >= self.w - 14.0 * self.s
+    }
+
+    /// Scrolls so the bar's top is at `top`.
+    fn bar_to(&mut self, top: f32) {
+        let Some((_, bar, track)) = self.bar() else { return };
+        let room = (track - bar).max(1.0);
+        let v = ((top - 4.0 * self.s) / room * self.max_scroll).clamp(0.0, self.max_scroll);
+        self.scroll = v;
+        self.scroll_to = v;
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let s = self.s;
         if x < NAV_W * s {
@@ -1471,6 +1502,16 @@ impl Settings {
             self.draw();
             return;
         }
+        if let Some(grab) = self.bar_drag {
+            self.bar_to(y - grab);
+            self.draw();
+            return;
+        }
+        let over_bar = self.on_bar_strip(x);
+        if over_bar != self.bar_hover {
+            self.bar_hover = over_bar;
+            self.draw();
+        }
         let h = self.hit(x, y);
         if h != self.hover {
             self.hover = h;
@@ -1481,6 +1522,10 @@ impl Settings {
 
     fn on_leave(&mut self) {
         self.tracking = false;
+        if self.bar_drag.is_none() && self.bar_hover {
+            self.bar_hover = false;
+            self.repaint();
+        }
         if self.dragging.is_none() && self.hover.is_some() {
             self.hover = None;
             self.start_anim();
@@ -1630,6 +1675,20 @@ impl Settings {
     }
 
     fn on_down(&mut self, x: f32, y: f32) {
+        // The scroll bar: grab it where it was pressed, or (on the track) jump there.
+        if self.on_bar_strip(x) {
+            if let Some((top, bar, _)) = self.bar() {
+                let grab = if y >= top && y <= top + bar { y - top } else { bar / 2.0 };
+                self.bar_drag = Some(grab);
+                self.bar_to(y - grab);
+                self.commit_text();
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.draw();
+                return;
+            }
+        }
         self.pressed = self.hit(x, y);
         match self.pressed {
             Some(Hit::Row(i)) if matches!(self.placed[i].row.kind, Kind::Text(_)) => self.click_text(i, x),
@@ -1648,6 +1707,14 @@ impl Settings {
     }
 
     fn on_up(&mut self, x: f32, y: f32) -> Option<Action> {
+        if self.bar_drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.bar_hover = self.on_bar_strip(x);
+            self.draw();
+            return None;
+        }
         let pressed = self.pressed.take();
         if self.dragging.take().is_some() {
             unsafe {
@@ -2032,11 +2099,12 @@ impl Settings {
                     }
                 }
                 // A slim scroll bar when the page is taller than the window.
-                if self.max_scroll > 0.0 {
-                    let track = self.h - 8.0 * s;
-                    let bar = (track * self.h / self.content_h).max(24.0 * s);
-                    let y = 4.0 * s + (track - bar) * (self.scroll / self.max_scroll);
-                    fill_rr(rect(self.w - 6.0 * s, y, self.w - 4.0 * s, y + bar), 1.0 * s, pal.strong, 0.8)?;
+                // Thin until the mouse is near it, then wide enough to grab (like Windows 11's).
+                if let Some((y, bar, _)) = self.bar() {
+                    let wide = self.bar_hover || self.bar_drag.is_some();
+                    let bw = if wide { 6.0 } else { 2.0 } * s;
+                    let right = self.w - 4.0 * s;
+                    fill_rr(rect(right - bw, y, right, y + bar), bw / 2.0, pal.strong, if wide { 0.9 } else { 0.8 })?;
                 }
                 ctx.PopAxisAlignedClip();
                 Ok(())
