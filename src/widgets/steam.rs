@@ -1,33 +1,104 @@
-//! Steam downloads: while Steam downloads or updates a game, its name, % and a bar. Read from
-//! Steam's own per-game files (`appmanifest_*.acf`) every 3 s while Steam runs; the widget
-//! isn't on the dock the rest of the time.
+//! Steam downloads: while Steam downloads or updates a game, the game's icon, name, progress
+//! and a bar. The widget isn't on the dock the rest of the time.
+//!
+//! Steam only writes a game's status file (`appmanifest_*.acf`) at the start and end of an
+//! update, so the live picture comes from Steam's own log (`logs\content_log.txt`): when an
+//! update starts and how big it is, which stage it's at, and when it ends. How far it has got
+//! comes from the bytes already written to the game's `steamapps\downloading\<id>` folder.
 
 use super::paint::{Face, measure, paint};
 use super::{Ctx, Drawn, Widget, WidgetId};
 use crate::config::Config;
-use std::sync::Mutex;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::UI::Composition::CompositionDrawingSurface;
 use windows::core::*;
 
-/// Steam's app state bits (in the manifest's "StateFlags").
-const UPDATE_RUNNING: u64 = 256;
-const UPDATE_PAUSED: u64 = 512;
-const UPDATE_STARTED: u64 = 1024;
-const DOWNLOADING: u64 = 1_048_576;
-
-/// One game downloading.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Download {
-    pub name: String,
-    pub done: u64,
-    pub total: u64,
+/// The stage an update is at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Preparing,
+    Downloading,
+    Verifying,
+    Installing,
 }
 
-impl Download {
-    pub fn fraction(&self) -> f32 {
-        if self.total == 0 { 0.0 } else { (self.done as f64 / self.total as f64).clamp(0.0, 1.0) as f32 }
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Phase::Preparing => "Preparing\u{2026}",
+            Phase::Downloading => "Downloading",
+            Phase::Verifying => "Verifying\u{2026}",
+            Phase::Installing => "Installing\u{2026}",
+        }
+    }
+}
+
+/// One update Steam's log says is running.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Active {
+    pub phase: Phase,
+    /// Bytes to download, and bytes to write into place (0: not said yet).
+    pub total: u64,
+    pub stage: u64,
+}
+
+/// What Steam's log says is updating now, by app id.
+#[derive(Default)]
+pub struct Updates {
+    pub active: HashMap<u32, Active>,
+}
+
+impl Updates {
+    /// Takes in one line of Steam's content log.
+    pub fn feed(&mut self, line: &str) {
+        let Some(rest) = line.split_once("] AppID ").map(|(_, r)| r) else { return };
+        let Some((id, what)) = rest.split_once(' ') else { return };
+        let Ok(id) = id.parse::<u32>() else { return };
+        if let Some(sizes) = what.strip_prefix("update started : ") {
+            // "download 0/204502592, store 0/0, …, stage 0/263174264"
+            let total_of = |name: &str| {
+                sizes
+                    .split(',')
+                    .map(str::trim)
+                    .find_map(|p| p.strip_prefix(name))
+                    .and_then(|p| p.trim().split('/').nth(1))
+                    .and_then(|n| n.trim().parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            let a = self.active.entry(id).or_insert(Active { phase: Phase::Downloading, total: 0, stage: 0 });
+            a.total = total_of("download");
+            a.stage = total_of("stage");
+            a.phase = Phase::Downloading;
+        } else if let Some(state) = what.strip_prefix("App update changed : ") {
+            let state = state.trim();
+            if state == "None" {
+                self.active.remove(&id);
+                return;
+            }
+            let phase = if state.contains("Downloading") {
+                Some(Phase::Downloading)
+            } else if state.contains("Committing") || state.contains("Staging") {
+                Some(Phase::Installing)
+            } else if state.contains("Verifying") || state.contains("Validating") {
+                Some(Phase::Verifying)
+            } else if state.contains("Preallocating") || state.contains("Reconfiguring") {
+                Some(Phase::Preparing)
+            } else {
+                None
+            };
+            if let Some(phase) = phase {
+                self.active.entry(id).or_insert(Active { phase, total: 0, stage: 0 }).phase = phase;
+            }
+        } else if let Some(state) = what.strip_prefix("state changed : ") {
+            if state.contains("Update Paused") {
+                self.active.remove(&id);
+            }
+        } else if what.starts_with("finished update") {
+            self.active.remove(&id);
+        }
     }
 }
 
@@ -39,23 +110,6 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         let rest = l.strip_prefix(&want)?.trim();
         rest.strip_prefix('"')?.strip_suffix('"')
     })
-}
-
-/// The download a game's manifest describes, if it is downloading now (not done, not paused,
-/// not just waiting in the queue).
-pub fn parse_manifest(text: &str) -> Option<Download> {
-    let flags: u64 = field(text, "StateFlags")?.parse().ok()?;
-    let total: u64 = field(text, "BytesToDownload").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let done: u64 = field(text, "BytesDownloaded").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let started = flags & (UPDATE_STARTED | UPDATE_RUNNING | DOWNLOADING) != 0;
-    if !started || flags & UPDATE_PAUSED != 0 || total == 0 || done >= total {
-        return None;
-    }
-    // Waiting in the queue with nothing fetched yet doesn't count.
-    if done == 0 && flags & (UPDATE_RUNNING | DOWNLOADING) == 0 {
-        return None;
-    }
-    Some(Download { name: field(text, "name").unwrap_or("Steam").replace("\\\\", "\\"), done, total })
 }
 
 /// The library folders listed in `libraryfolders.vdf`.
@@ -103,33 +157,166 @@ fn steam_running() -> bool {
     }
 }
 
-/// Everything downloading now, furthest along first.
-fn read_downloads() -> Vec<Download> {
-    if !steam_running() {
-        return Vec::new();
-    }
-    let Some(dir) = steam_dir() else { return Vec::new() };
-    let mut libs = std::fs::read_to_string(format!("{dir}\\steamapps\\libraryfolders.vdf")).map(|v| library_paths(&v)).unwrap_or_default();
-    if libs.is_empty() {
-        libs.push(dir);
-    }
-    let mut out = Vec::new();
-    for lib in libs {
-        let Ok(entries) = std::fs::read_dir(format!("{lib}\\steamapps")) else { continue };
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("appmanifest_") && name.ends_with(".acf") {
-                if let Some(d) = std::fs::read_to_string(e.path()).ok().and_then(|t| parse_manifest(&t)) {
-                    out.push(d);
-                }
+/// Bytes actually on disk under a folder (Steam pre-sizes files as sparse files, so their
+/// length says nothing; what's been written does).
+fn bytes_on_disk(dir: &std::path::Path) -> u64 {
+    use windows::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            total += bytes_on_disk(&p);
+        } else {
+            let wide = HSTRING::from(p.as_os_str());
+            let mut high = 0u32;
+            let low = unsafe { GetCompressedFileSizeW(&wide, Some(&mut high)) };
+            if low != u32::MAX {
+                total += ((high as u64) << 32) | low as u64;
             }
         }
     }
-    out.sort_by(|a, b| b.fraction().total_cmp(&a.fraction()));
-    out
+    total
+}
+
+/// A picture file (the game's icon), as premultiplied BGRA pixels.
+fn load_picture(path: &std::path::Path) -> Option<(Vec<u8>, u32, u32)> {
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory.CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        conv.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 1024 || h > 1024 {
+            return None;
+        }
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+        Some((px, w, h))
+    }
+}
+
+/// The small icon Steam keeps for a game: `appcache\librarycache\<id>\<hash>.jpg` (or the
+/// older `<id>_icon.jpg`).
+fn game_icon(steam: &str, id: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let cache = std::path::Path::new(steam).join("appcache").join("librarycache");
+    let old = cache.join(format!("{id}_icon.jpg"));
+    if old.exists() {
+        return load_picture(&old);
+    }
+    let dir = std::fs::read_dir(cache.join(id.to_string())).ok()?;
+    let icon = dir.flatten().map(|e| e.path()).find(|p| {
+        p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jpg"))
+            && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()))
+    })?;
+    load_picture(&icon)
+}
+
+type Picture = Arc<(Vec<u8>, u32, u32)>;
+
+/// One game updating, ready to show.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Download {
+    pub id: u32,
+    pub name: String,
+    pub phase: Phase,
+    /// How far (0-1); only meaningful while downloading.
+    pub frac: f32,
+    pub done: u64,
+    pub total: u64,
+    pub icon: Option<Picture>,
+}
+
+/// What the watch keeps between looks.
+struct Watch {
+    steam: String,
+    log_at: u64,
+    partial: String,
+    updates: Updates,
+    /// Per game: its name, its library folder and its icon (looked up once).
+    games: HashMap<u32, (String, String, Option<Picture>)>,
+    steam_icon: Option<Picture>,
+}
+
+impl Watch {
+    fn new(steam: String) -> Self {
+        let steam_icon = crate::apps::load_icon(&format!("{steam}\\steam.exe"), 64).map(Arc::new);
+        Watch { steam, log_at: u64::MAX, partial: String::new(), updates: Updates::default(), games: HashMap::new(), steam_icon }
+    }
+
+    /// Reads what Steam has added to its log since the last look.
+    fn read_log(&mut self) {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = format!("{}\\logs\\content_log.txt", self.steam);
+        let Ok(mut f) = std::fs::File::open(&path) else { return };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if self.log_at == u64::MAX || len < self.log_at {
+            // First look (or the log started over): the last 256 KB, to catch an update that
+            // is already running.
+            self.log_at = len.saturating_sub(256 * 1024);
+            self.partial.clear();
+            self.updates = Updates::default();
+        }
+        if len == self.log_at || f.seek(SeekFrom::Start(self.log_at)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        let _ = f.take(8 << 20).read_to_end(&mut buf);
+        self.log_at += buf.len() as u64;
+        let text = std::mem::take(&mut self.partial) + &String::from_utf8_lossy(&buf);
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        // The last piece has no line end yet: keep it for next time.
+        let last = lines.pop().unwrap_or("");
+        for line in lines {
+            self.updates.feed(line);
+        }
+        self.partial = last.to_string();
+    }
+
+    fn game(&mut self, id: u32) -> (String, String, Option<Picture>) {
+        if let Some(g) = self.games.get(&id) {
+            return g.clone();
+        }
+        let libs = std::fs::read_to_string(format!("{}\\steamapps\\libraryfolders.vdf", self.steam)).map(|v| library_paths(&v)).unwrap_or_default();
+        let mut found = (format!("App {id}"), self.steam.clone());
+        for lib in libs {
+            if let Ok(acf) = std::fs::read_to_string(format!("{lib}\\steamapps\\appmanifest_{id}.acf")) {
+                found = (field(&acf, "name").unwrap_or("Steam").replace("\\\\", "\\"), lib);
+                break;
+            }
+        }
+        let icon = game_icon(&self.steam, id).map(Arc::new).or_else(|| self.steam_icon.clone());
+        let g = (found.0, found.1, icon);
+        self.games.insert(id, g.clone());
+        g
+    }
+
+    fn downloads(&mut self) -> Vec<Download> {
+        self.read_log();
+        let active: Vec<(u32, Active)> = self.updates.active.iter().map(|(k, v)| (*k, *v)).collect();
+        let mut out = Vec::new();
+        for (id, a) in active {
+            let (name, lib, icon) = self.game(id);
+            let total = if a.stage > 0 { a.stage } else { a.total };
+            let done = match a.phase {
+                Phase::Downloading | Phase::Preparing => bytes_on_disk(&std::path::Path::new(&lib).join("steamapps").join("downloading").join(id.to_string())).min(total),
+                _ => total,
+            };
+            let frac = if total == 0 { 0.0 } else { (done as f64 / total as f64).clamp(0.0, 0.99) as f32 };
+            out.push(Download { id, name, phase: a.phase, frac, done, total, icon });
+        }
+        out.sort_by(|a, b| b.frac.total_cmp(&a.frac).then(a.id.cmp(&b.id)));
+        out
+    }
 }
 
 static DOWNLOADS: Mutex<Vec<Download>> = Mutex::new(Vec::new());
+static STARTED: AtomicBool = AtomicBool::new(false);
 /// Watching for downloads: on while the Steam switch is (the widget itself only exists
 /// while something downloads, so it can't be what keeps the watch going).
 static WATCH: AtomicBool = AtomicBool::new(false);
@@ -141,40 +328,62 @@ pub fn keep_watching(on: bool) {
         start();
     }
 }
-static STARTED: AtomicBool = AtomicBool::new(false);
+
+fn publish(now: Vec<Download>) {
+    let changed = DOWNLOADS.lock().map(|mut d| {
+        if *d == now {
+            return false;
+        }
+        *d = now;
+        true
+    });
+    if changed.unwrap_or(false) {
+        crate::media::poke();
+    }
+}
 
 fn start() {
     if STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(|| loop {
-        if !WATCH.load(Ordering::Relaxed) {
-            STARTED.store(false, Ordering::Relaxed);
-            return;
+    std::thread::spawn(|| {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
-        let now = read_downloads();
-        let changed = DOWNLOADS.lock().map(|mut d| {
-            if *d == now {
-                return false;
+        let mut watch: Option<Watch> = None;
+        loop {
+            if !WATCH.load(Ordering::Relaxed) {
+                STARTED.store(false, Ordering::Relaxed);
+                publish(Vec::new());
+                // Switched back on just now (and nothing else took over): carry on.
+                if !WATCH.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+                    return;
+                }
             }
-            *d = now;
-            true
-        });
-        if changed.unwrap_or(false) {
-            crate::media::poke();
+            if !super::dock_shown() {
+                std::thread::sleep(Duration::from_secs(3));
+                continue;
+            }
+            if steam_running() {
+                if watch.is_none() {
+                    watch = steam_dir().map(Watch::new);
+                }
+                let now = watch.as_mut().map(|w| w.downloads()).unwrap_or_default();
+                let busy = !now.is_empty();
+                publish(now);
+                std::thread::sleep(Duration::from_secs(if busy { 1 } else { 3 }));
+            } else {
+                watch = None;
+                publish(Vec::new());
+                std::thread::sleep(Duration::from_secs(5));
+            }
         }
-        std::thread::sleep(Duration::from_secs(3));
     });
 }
 
+#[derive(Default)]
 pub struct SteamWidget {
     downloads: Vec<Download>,
-}
-
-impl Default for SteamWidget {
-    fn default() -> Self {
-        SteamWidget { downloads: Vec::new() }
-    }
 }
 
 impl Widget for SteamWidget {
@@ -183,7 +392,6 @@ impl Widget for SteamWidget {
     }
 
     fn update(&mut self, _cfg: &Config) -> bool {
-        start();
         if let Ok(d) = DOWNLOADS.lock() {
             self.downloads = d.clone();
         }
@@ -191,50 +399,57 @@ impl Widget for SteamWidget {
     }
 
     fn key(&self, _ctx: &Ctx) -> String {
-        self.downloads.iter().map(|d| format!("{}={}", d.name, (d.fraction() * 100.0).floor())).collect::<Vec<_>>().join(",")
+        self.downloads.iter().map(|d| format!("{}={:?}{}", d.id, d.phase, (d.frac * 100.0).floor())).collect::<Vec<_>>().join(",")
     }
 
     fn draw(&mut self, ctx: &Ctx, surface: &CompositionDrawingSurface) -> Result<Drawn> {
         let s = ctx.s;
-        let (pad, size, icon) = (14.0 * s, 13.0 * s, 22.0 * s);
+        let (pad, size, icon) = (12.0 * s, 13.0 * s, 26.0 * s);
         let Some(first) = self.downloads.first().cloned() else {
             return Ok(Drawn { w: 0.0, zones: vec![], min: 0.0, max: 0.0 });
         };
-        let pct = format!("{}%", (first.fraction() * 100.0).floor() as u32);
+        let status = if first.phase == Phase::Downloading { format!("{}%", (first.frac * 100.0).floor() as u32) } else { first.phase.label().to_string() };
         let more = if self.downloads.len() > 1 { format!("+{}", self.downloads.len() - 1) } else { String::new() };
-        let pct_w = measure(ctx, &pct, Face::Bold, size).ceil();
+        let status_w = measure(ctx, &status, Face::Bold, size).ceil();
         let more_w = if more.is_empty() { 0.0 } else { measure(ctx, &more, Face::Text, size).ceil() + 6.0 * s };
         let name_w = measure(ctx, &first.name, Face::Text, size).ceil().min(200.0 * s);
-        let min = (2.0 * pad + icon + pct_w + more_w).ceil();
-        let natural = 2.0 * pad + icon + name_w.max(90.0 * s) + 8.0 * s + pct_w + more_w;
+        let gap = 10.0 * s;
+        let min = (2.0 * pad + icon + gap + status_w + more_w).ceil();
+        let natural = 2.0 * pad + icon + gap + name_w.max(90.0 * s) + 8.0 * s + status_w + more_w;
         let max = (520.0 * s).max(min);
         let w = ctx.width.unwrap_or(natural).clamp(min, max).round();
         let (hover, pressed) = (ctx.hover == Some(0), ctx.pressed == Some(0));
-        let frac = first.fraction();
+        let frac = match first.phase {
+            Phase::Downloading => first.frac,
+            Phase::Installing | Phase::Verifying => 1.0,
+            Phase::Preparing => 0.0,
+        };
         paint(ctx, surface, w, |p| {
             if hover {
                 p.hover(4.0 * s, w - 4.0 * s, pressed)?;
             }
             let mid = (p.h / 2.0).round();
-            let x = pad;
-            // A download arrow.
-            p.text("\u{E896}", x, mid, x + icon, Face::Icon, 16.0 * s, p.ink(), 0.9)?;
-            let left = x + icon;
+            // The game's icon (Steam's when the game has none).
+            match first.icon.as_deref() {
+                Some(pic) => p.image(pic, pad, mid - icon / 2.0, icon, 6.0 * s)?,
+                None => p.text("\u{E896}", pad, mid, pad + icon, Face::Icon, 16.0 * s, p.ink(), 0.9).map(|_| ())?,
+            }
+            let left = pad + icon + gap;
             let right = w - pad;
-            let text_room = right - left - pct_w - more_w;
+            let text_room = right - left - status_w - more_w;
             if text_room >= 40.0 * s {
-                // Name and % above, the bar below.
+                // Name and progress above, the bar below.
                 let top = mid - 6.0 * s;
                 p.text(&first.name, left, top, left + text_room - 8.0 * s, Face::Text, size, p.ink(), 0.9)?;
-                p.text(&pct, right - more_w - pct_w, top, right - more_w + 2.0, Face::Bold, size, p.ink(), 0.96)?;
+                p.text(&status, right - more_w - status_w, top, right - more_w + 2.0, Face::Bold, size, p.ink(), 0.96)?;
                 if !more.is_empty() {
                     p.text(&more, right - more_w + 6.0 * s, top, right + 2.0, Face::Text, size, p.ink(), 0.6)?;
                 }
                 p.bar(left, mid + 7.0 * s, right - left, frac, (0.40, 0.65, 1.0))?;
             } else {
-                p.text(&pct, left, mid, left + pct_w + 2.0, Face::Bold, size, p.ink(), 0.96)?;
+                p.text(&status, left, mid, left + status_w + 2.0, Face::Bold, size, p.ink(), 0.96)?;
                 if !more.is_empty() {
-                    p.text(&more, left + pct_w + 6.0 * s, mid, right + 2.0, Face::Text, size, p.ink(), 0.6)?;
+                    p.text(&more, left + status_w + 6.0 * s, mid, right + 2.0, Face::Text, size, p.ink(), 0.6)?;
                 }
             }
             Ok(())
@@ -247,10 +462,13 @@ impl Widget for SteamWidget {
     }
 
     fn tip(&self, _zone: usize) -> String {
-        let gb = |b: u64| b as f64 / 1_073_741_824.0;
+        let mb = |b: u64| b as f64 / 1_048_576.0;
         self.downloads
             .iter()
-            .map(|d| format!("{} \u{B7} {}% \u{B7} {:.1} of {:.1} GB", d.name, (d.fraction() * 100.0).floor(), gb(d.done), gb(d.total)))
+            .map(|d| match d.phase {
+                Phase::Downloading => format!("{} \u{B7} {}% \u{B7} {:.0} of {:.0} MB", d.name, (d.frac * 100.0).floor(), mb(d.done), mb(d.total)),
+                p => format!("{} \u{B7} {}", d.name, p.label()),
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -260,46 +478,53 @@ impl Widget for SteamWidget {
 mod tests {
     use super::*;
 
-    const DOWNLOADING: &str = r#""AppState"
-{
-	"appid"		"1174180"
-	"name"		"Red Dead Redemption 2"
-	"StateFlags"		"1026"
-	"BytesToDownload"		"2000000000"
-	"BytesDownloaded"		"500000000"
-	"InstalledDepots"
-	{
-		"1174181"
-		{
-			"manifest"		"1"
-			"size"		"2"
-		}
-	}
-}"#;
+    const WILDLANDS: &str = "[2026-12-09 03:18:14] AppID 460930 state changed : Update Required,Fully Installed,Update Queued,Update Running,
+[2026-12-09 03:18:14] AppID 460930 App update changed : Running Update,Reconfiguring,
+[2026-12-09 03:18:16] AppID 460930 App update changed : Running Update,Preallocating,
+[2026-12-09 03:18:16] AppID 460930 update started : download 0/204502592, store 0/0, reuse 0/58556278, delta 0/7004106, stage 0/263174264
+[2026-12-09 03:18:16] AppID 460930 App update changed : Running Update,Downloading,Staging,
+[2026-12-09 03:18:23] AppID 460930 App update changed : Running Update,Verifying Staged,
+[2026-12-09 03:18:28] AppID 460930 App update changed : Running Update,Committing,
+[2026-12-09 03:18:28] AppID 460930 App update changed : None
+";
 
-    const IDLE: &str = r#""AppState"
-{
-	"appid"		"228980"
-	"name"		"Steamworks Common Redistributables"
-	"StateFlags"		"4"
-	"BytesToDownload"		"0"
-	"BytesDownloaded"		"0"
-}"#;
-
-    #[test]
-    fn parse_manifest_progress() {
-        let d = parse_manifest(DOWNLOADING).expect("downloading");
-        assert_eq!(d.name, "Red Dead Redemption 2");
-        assert_eq!(d.done, 500_000_000);
-        assert_eq!(d.total, 2_000_000_000);
-        assert!((d.fraction() - 0.25).abs() < 1e-6);
+    fn feed_until(log: &str, n: usize) -> Updates {
+        let mut u = Updates::default();
+        for line in log.lines().take(n) {
+            u.feed(line);
+        }
+        u
     }
 
     #[test]
-    fn idle_manifest_is_not_downloading() {
-        assert!(parse_manifest(IDLE).is_none());
-        // Queued but paused: not shown either.
-        assert!(parse_manifest(&DOWNLOADING.replace("\"1026\"", "\"1542\"")).is_none());
+    fn log_tracks_an_update_from_start_to_end() {
+        let u = feed_until(WILDLANDS, 2);
+        assert_eq!(u.active.get(&460930).map(|a| a.phase), Some(Phase::Preparing));
+        let u = feed_until(WILDLANDS, 5);
+        let a = u.active.get(&460930).expect("active");
+        assert_eq!((a.phase, a.total, a.stage), (Phase::Downloading, 204502592, 263174264));
+        let u = feed_until(WILDLANDS, 6);
+        assert_eq!(u.active.get(&460930).map(|a| a.phase), Some(Phase::Verifying));
+        let u = feed_until(WILDLANDS, 7);
+        assert_eq!(u.active.get(&460930).map(|a| a.phase), Some(Phase::Installing));
+        let u = feed_until(WILDLANDS, 8);
+        assert!(u.active.is_empty());
+    }
+
+    #[test]
+    fn paused_update_is_dropped() {
+        let mut u = feed_until(WILDLANDS, 5);
+        u.feed("[2026-12-09 03:18:20] AppID 460930 state changed : Update Required,Fully Installed,Update Paused,");
+        assert!(u.active.is_empty());
+    }
+
+    #[test]
+    fn other_lines_are_ignored() {
+        let mut u = Updates::default();
+        u.feed("[2026-12-09 03:18:20] Some other line");
+        u.feed("garbage");
+        u.feed("[2026-12-09 03:18:20] AppID notanumber App update changed : Running Update,Downloading,");
+        assert!(u.active.is_empty());
     }
 
     #[test]
