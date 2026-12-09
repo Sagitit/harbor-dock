@@ -1,9 +1,8 @@
 //! Dock widgets: glanceable bits of information on the dock bar (now playing, weather,
-//! resources, stocks, notifications), each in its own glass island beside the apps.
+//! resources, stocks, BatteryHub, Steam), each in its own glass island beside the apps.
 
 pub mod battery;
 pub mod music;
-pub mod notices;
 pub mod paint;
 pub mod resources;
 pub mod slot;
@@ -110,7 +109,6 @@ pub fn make(id: WidgetId) -> Option<Box<dyn Widget>> {
         WidgetId::Resources => Some(Box::new(resources::ResourcesWidget::default())),
         WidgetId::Weather => Some(Box::new(weather::WeatherWidget::default())),
         WidgetId::Stocks => Some(Box::new(stocks::StocksWidget::default())),
-        WidgetId::Notices => Some(Box::new(notices::NoticesWidget::default())),
         WidgetId::Battery => Some(Box::new(battery::BatteryWidget::default())),
         WidgetId::Steam => Some(Box::new(steam::SteamWidget::default())),
     }
@@ -123,13 +121,12 @@ pub enum WidgetId {
     Weather,
     Resources,
     Stocks,
-    Notices,
     Battery,
     Steam,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; 7] = [WidgetId::Music, WidgetId::Weather, WidgetId::Resources, WidgetId::Stocks, WidgetId::Notices, WidgetId::Battery, WidgetId::Steam];
+    pub const ALL: [WidgetId; 6] = [WidgetId::Music, WidgetId::Weather, WidgetId::Resources, WidgetId::Stocks, WidgetId::Battery, WidgetId::Steam];
 
     /// Its name in the settings file.
     /// Its name, as menus show it.
@@ -139,7 +136,6 @@ impl WidgetId {
             WidgetId::Weather => "Weather",
             WidgetId::Resources => "Resources",
             WidgetId::Stocks => "Stocks",
-            WidgetId::Notices => "Notifications",
             WidgetId::Battery => "BatteryHub",
             WidgetId::Steam => "Steam downloads",
         }
@@ -151,7 +147,6 @@ impl WidgetId {
             WidgetId::Weather => "weather",
             WidgetId::Resources => "resources",
             WidgetId::Stocks => "stocks",
-            WidgetId::Notices => "notifications",
             WidgetId::Battery => "battery",
             WidgetId::Steam => "steam",
         }
@@ -177,7 +172,6 @@ pub fn set_enabled(cfg: &mut Config, id: WidgetId, on: bool) {
         WidgetId::Weather => cfg.weather = on,
         WidgetId::Resources => cfg.resources = on,
         WidgetId::Stocks => cfg.stocks = on,
-        WidgetId::Notices => cfg.notices = on,
         WidgetId::Battery => cfg.battery_hub = on,
         WidgetId::Steam => cfg.steam_downloads = on,
     }
@@ -189,7 +183,6 @@ pub fn enabled(cfg: &Config, id: WidgetId) -> bool {
         WidgetId::Weather => cfg.weather,
         WidgetId::Resources => cfg.resources,
         WidgetId::Stocks => cfg.stocks,
-        WidgetId::Notices => cfg.notices,
         WidgetId::Battery => cfg.battery_hub,
         WidgetId::Steam => cfg.steam_downloads,
     }

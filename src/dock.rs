@@ -3195,13 +3195,7 @@ impl Dock {
                     self.relayout_islands();
                 }
                 if let Some(zone) = pressed.filter(|&z| self.widget_at(x, y) == Some((i, Some(z)))) {
-                    if self.widgets[i].widget.id() == crate::widgets::WidgetId::Notices {
-                        // The dock's own notifications (above the calendar), rising out of the
-                        // widget, as from the clock.
-                        self.open_notices_from(i);
-                    } else {
-                        self.widgets[i].widget.click(zone);
-                    }
+                    self.widgets[i].widget.click(zone);
                 }
             }
         }
@@ -3947,27 +3941,6 @@ impl Dock {
         let top = wr.top + (m.win_h - m.plate_h) as i32;
         let left = wr.left + (self.layout.status_left + z[0]) as i32;
         (RECT { left, top, right: left + (z[1] - z[0]) as i32, bottom: top + m.plate_h as i32 }, top)
-    }
-
-    /// Opens the calendar and notifications panel out of widget `i`.
-    fn open_notices_from(&mut self, i: usize) {
-        let m = self.metrics();
-        let Some(&left) = self.layout.widget_left.get(i) else { return };
-        if left.is_nan() {
-            return;
-        }
-        let w = self.widgets[i].state.w;
-        let mut wr = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut wr);
-        }
-        let top = wr.top + (m.win_h - m.plate_h) as i32;
-        let l = wr.left + left as i32;
-        let zone = RECT { left: l, top, right: l + w as i32, bottom: top + m.plate_h as i32 };
-        let inset = (4.0 * m.s) as i32;
-        let from = RECT { left: zone.left + inset, top: zone.top + inset, right: zone.right - inset, bottom: zone.bottom - inset };
-        self.on_mouse_leave();
-        crate::calendar::toggle(&self.gfx.engine(), zone, top, from, 10.0 * m.s);
     }
 
     /// A zone's hover highlight on screen, and how round its corners are (pixels): the shape a

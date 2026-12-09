@@ -551,8 +551,6 @@ impl Settings {
             "resources_gpu" => c.resources_gpu,
             "resources_network" => c.resources_network,
             "stocks" => c.stocks,
-            "notices" => c.notices,
-            "notices_text" => c.notices_text,
             "battery_hub" => c.battery_hub,
             "steam_downloads" => c.steam_downloads,
             "preview_title_bold" => c.preview_title_bold,
@@ -599,8 +597,6 @@ impl Settings {
             "resources_gpu" => c.resources_gpu = v,
             "resources_network" => c.resources_network = v,
             "stocks" => c.stocks = v,
-            "notices" => c.notices = v,
-            "notices_text" => c.notices_text = v,
             "battery_hub" => c.battery_hub = v,
             "steam_downloads" => c.steam_downloads = v,
             "preview_title_bold" => c.preview_title_bold = v,
@@ -943,8 +939,6 @@ impl Settings {
                 c.resources_network = d.resources_network;
                 c.stocks = d.stocks;
                 c.stocks_symbols = d.stocks_symbols.clone();
-                c.notices = d.notices;
-                c.notices_text = d.notices_text;
                 c.battery_hub = d.battery_hub;
                 c.steam_downloads = d.steam_downloads;
                 c.widget_widths = d.widget_widths.clone();
@@ -1260,14 +1254,6 @@ impl Settings {
                             row("stocks", "\u{E9D2}", "Show stocks", "Prices and how much they moved today", Toggle),
                             sub(c.stocks, row("stocks_symbols", "\u{E8EC}", "Symbols", "Separated by commas", Text("AAPL, MSFT"))),
                             sub(c.stocks, width("width:stocks")),
-                        ],
-                    },
-                    Section {
-                        header: Some("Notifications"),
-                        rows: vec![
-                            row("notices", "\u{EA8F}", "Show notifications", "How many you have, and from which apps", Toggle),
-                            sub(c.notices, row("notices_text", "\u{E8BD}", "Show the newest one", "Its text on the dock (off: only the app and the count)", Toggle)),
-                            sub(c.notices, width("width:notifications")),
                         ],
                     },
                     Section {

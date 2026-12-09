@@ -118,8 +118,6 @@ pub struct Config {
     pub stocks: bool,
     pub stocks_symbols: String,
     /// Notifications widget: on, and showing the newest notification's text.
-    pub notices: bool,
-    pub notices_text: bool,
     /// BatteryHub widget (wireless devices' batteries) and Steam downloads widget.
     pub battery_hub: bool,
     pub steam_downloads: bool,
@@ -222,8 +220,6 @@ impl Default for Config {
             resources_network: false,
             stocks: false,
             stocks_symbols: "AAPL, MSFT".into(),
-            notices: false,
-            notices_text: false,
             battery_hub: false,
             steam_downloads: false,
             tip_delay_ms: 500,
@@ -722,8 +718,6 @@ SETTINGS
   resources          true/false (default false): CPU and memory widget. resources_cpu,
                      resources_memory, resources_gpu, resources_network choose what it shows.
   stocks             true/false (default false): stocks widget. stocks_symbols = "AAPL, MSFT".
-  notices            true/false (default false): notifications widget. notices_text = true to
-                     show the newest notification's text.
   battery_hub        true/false (default false): BatteryHub widget (your wireless devices'
                      batteries, from the BatteryHub app).
   steam_downloads    true/false (default false): Steam downloads widget (shows while a game
