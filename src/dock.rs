@@ -3000,6 +3000,8 @@ impl Dock {
                 false
             }
             Some(Held::Slider(i)) => {
+                // Kept up to date: if the drag loses the mouse, it ends here.
+                self.mouse = (x, y);
                 let left = self.layout.widget_left.get(i).copied().unwrap_or(0.0);
                 if let Some(w) = self.widgets.get_mut(i) {
                     w.widget.on_drag(x - left);
@@ -3215,6 +3217,7 @@ impl Dock {
             Some(Held::Press { i, .. }) => {
                 self.widget_held = None;
                 if i < self.widgets.len() {
+                    self.widgets[i].pressed = None;
                     self.redraw_widget(i);
                 }
             }

@@ -226,13 +226,17 @@ pub fn order_entries(order: &[(Strip, WidgetId)]) -> Vec<String> {
 pub fn merge_order(saved: &[String], shown: &[(Strip, WidgetId)]) -> Vec<String> {
     let new = order_entries(shown);
     let mut next = new.iter();
-    let is_shown = |e: &String| {
-        let name = e.split_once(':').map_or(e.as_str(), |p| p.1).trim().to_ascii_lowercase();
-        shown.iter().any(|(_, id)| id.key() == name)
-    };
+    let name_of = |e: &String| e.split_once(':').map_or(e.as_str(), |p| p.1).trim().to_ascii_lowercase();
+    let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for e in saved {
-        if is_shown(e) {
+        // The same widget written twice (in two spellings) keeps only its first place.
+        let name = name_of(e);
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name.clone());
+        if shown.iter().any(|(_, id)| id.key() == name) {
             if let Some(n) = next.next() {
                 out.push(n.clone());
             }
@@ -424,6 +428,12 @@ mod tests {
         // Hand-written spellings count as the same widget.
         let saved = vec!["left: MUSIC ".to_string(), "left:weather".to_string()];
         let shown = vec![(Strip::Right, WidgetId::Music)];
+        assert_eq!(merge_order(&saved, &shown), vec!["right:music", "left:weather"]);
+        // The same widget written twice keeps one place.
+        let two = vec![(Strip::Left, WidgetId::Music), (Strip::Left, WidgetId::Stocks)];
+        let dup = vec!["left: MUSIC ".to_string(), "left:music".to_string(), "left:weather".to_string(), "left:stocks".to_string()];
+        assert_eq!(merge_order(&dup, &two), vec!["left:music", "left:weather", "left:stocks"]);
+        let saved = vec!["left: MUSIC ".to_string(), "left:music".to_string(), "left:weather".to_string()];
         assert_eq!(merge_order(&saved, &shown), vec!["right:music", "left:weather"]);
     }
 
