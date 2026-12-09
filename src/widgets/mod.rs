@@ -7,6 +7,7 @@ pub mod notices;
 pub mod paint;
 pub mod resources;
 pub mod slot;
+pub mod steam;
 pub mod stocks;
 pub mod weather;
 
@@ -87,7 +88,7 @@ pub fn make(id: WidgetId) -> Option<Box<dyn Widget>> {
         WidgetId::Stocks => Some(Box::new(stocks::StocksWidget::default())),
         WidgetId::Notices => Some(Box::new(notices::NoticesWidget::default())),
         WidgetId::Battery => Some(Box::new(battery::BatteryWidget::default())),
-        WidgetId::Steam => None,
+        WidgetId::Steam => Some(Box::new(steam::SteamWidget::default())),
     }
 }
 

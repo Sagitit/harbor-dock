@@ -2690,6 +2690,7 @@ impl Dock {
             self.pin_moving();
             return;
         }
+        crate::widgets::steam::keep_watching(self.cfg.steam_downloads);
         let order = crate::widgets::order(&self.cfg);
         let mut old = std::mem::take(&mut self.widgets);
         let mut changed = false;
