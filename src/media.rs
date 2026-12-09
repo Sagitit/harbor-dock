@@ -34,6 +34,8 @@ pub struct Now {
     pub can_seek: bool,
     pub can_toggle: bool,
     pub art: Option<Art>,
+    /// The logo of the app playing it.
+    pub app_icon: Option<Art>,
     /// Where the song was (seconds) at `at`, and how long it is (0: the app doesn't say).
     pub position: f64,
     pub length: f64,
@@ -255,6 +257,7 @@ fn read(s: &GlobalSystemMediaTransportControlsSession) -> Result<Now> {
     Ok(Now {
         title,
         artist,
+        app_icon: app_icon(&app),
         app,
         playing,
         can_prev: controls.IsPreviousEnabled().unwrap_or(false),
@@ -357,5 +360,93 @@ pub fn open_player() {
     }
     if !now.app.to_ascii_lowercase().ends_with(".exe") {
         crate::apps::launch(&format!("shell:AppsFolder\\{}", now.app), "");
+    }
+}
+
+/// Where a playing app's logo comes from.
+#[derive(Debug, PartialEq)]
+enum IconSource {
+    /// A program: the logo of the running program by this name.
+    Process(String),
+    /// A Store app (or another registered app ID): its entry in the shell's app list.
+    Shell(String),
+    None,
+}
+
+fn icon_source(app: &str) -> IconSource {
+    let app = app.trim();
+    if app.is_empty() {
+        IconSource::None
+    } else if app.to_ascii_lowercase().ends_with(".exe") {
+        IconSource::Process(app.to_string())
+    } else {
+        IconSource::Shell(format!("shell:AppsFolder\\{app}"))
+    }
+}
+
+/// The full path of a running program, found by its file name.
+fn process_path(exe: &str) -> Option<String> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = None;
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+                if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case(exe) {
+                    if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
+                            found = Some(String::from_utf16_lossy(&buf[..len as usize]));
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+/// The playing app's logo (kept per app: looking it up is slow).
+fn app_icon(app: &str) -> Option<Art> {
+    static CACHE: Mutex<Vec<(String, Option<Art>)>> = Mutex::new(Vec::new());
+    if let Some(hit) = CACHE.lock().ok().and_then(|c| c.iter().find(|(a, _)| a == app).map(|(_, i)| i.clone())) {
+        return hit;
+    }
+    let path = match icon_source(app) {
+        IconSource::Process(exe) => process_path(&exe),
+        IconSource::Shell(p) => Some(p),
+        IconSource::None => None,
+    };
+    let icon = path.and_then(|p| crate::apps::load_icon(&p, 64)).map(Arc::new);
+    if let Ok(mut c) = CACHE.lock() {
+        if c.len() > 16 {
+            c.clear();
+        }
+        c.push((app.to_string(), icon.clone()));
+    }
+    icon
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_source_by_app_kind() {
+        assert_eq!(icon_source("Spotify.exe"), IconSource::Process("Spotify.exe".into()));
+        assert_eq!(icon_source("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), IconSource::Shell("shell:AppsFolder\\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into()));
+        assert_eq!(icon_source(""), IconSource::None);
     }
 }

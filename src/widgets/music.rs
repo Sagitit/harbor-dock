@@ -102,7 +102,8 @@ impl Widget for MusicWidget {
 
     fn key(&self, ctx: &Ctx) -> String {
         let cfg = ctx.cfg;
-        format!("{}|{}|{}|{}", self.now.key(), cfg.now_playing_art, cfg.now_playing_controls, self.shows_bar(cfg))
+        let icon = cfg.now_playing_app_icon && self.now.app_icon.is_some();
+        format!("{}|{}|{}|{}|{}", self.now.key(), cfg.now_playing_art, cfg.now_playing_controls, self.shows_bar(cfg), icon)
     }
 
     fn draw(&mut self, ctx: &Ctx, surface: &CompositionDrawingSurface) -> Result<Drawn> {
@@ -113,6 +114,7 @@ impl Widget for MusicWidget {
             playing: n.playing,
             art: n.art.as_deref(),
             show_art: ctx.cfg.now_playing_art,
+            app_icon: if ctx.cfg.now_playing_app_icon { n.app_icon.as_deref() } else { None },
             controls: ctx.cfg.now_playing_controls,
             enabled: [n.can_prev, n.can_toggle, n.can_next],
             bar: self.shows_bar(ctx.cfg),

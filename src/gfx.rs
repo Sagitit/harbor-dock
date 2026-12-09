@@ -911,6 +911,8 @@ pub struct MusicLook<'a> {
     /// The album art (None: a music note instead), or no picture at all (`show_art` off).
     pub art: Option<&'a (Vec<u8>, u32, u32)>,
     pub show_art: bool,
+    /// The playing app's logo, as a small badge on the cover's corner (None: no badge).
+    pub app_icon: Option<&'a (Vec<u8>, u32, u32)>,
     /// The buttons, and which of them work: previous, play/pause, next.
     pub controls: bool,
     pub enabled: [bool; 3],
@@ -1077,6 +1079,35 @@ impl Gfx {
                     }
                     let edge = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 }, radiusX: 6.0 * s, radiusY: 6.0 * s };
                     ctx.DrawRoundedRectangle(&edge, &ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }, None)?, 1.0, None);
+                    // The playing app's logo: a small badge on the bottom-right corner, over a
+                    // soft dark shadow so it shows on any cover.
+                    if let Some((px, iw, ih)) = look.app_icon {
+                        let side = (a * 0.42).round();
+                        let (bl, bt) = (r.right - side + 3.0 * s, r.bottom - side + 3.0 * s);
+                        for (grow, alpha) in [(3.0 * s, 0.18), (1.5 * s, 0.30)] {
+                            let shadow = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: bl - grow, top: bt - grow + 1.0 * s, right: bl + side + grow, bottom: bt + side + grow + 1.0 * s },
+                                radiusX: side * 0.3 + grow,
+                                radiusY: side * 0.3 + grow,
+                            };
+                            ctx.FillRoundedRectangle(&shadow, &ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: alpha }, None)?);
+                        }
+                        let props = D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                            colorContext: ManuallyDrop::new(None),
+                        };
+                        if *iw > 0 && *ih > 0 && px.len() >= (iw * ih * 4) as usize {
+                            if let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(px.as_ptr() as *const _), iw * 4, &props) {
+                                let k = side / (*iw).max(*ih) as f32;
+                                let (dw, dh) = (*iw as f32 * k, *ih as f32 * k);
+                                let dest = D2D_RECT_F { left: bl + (side - dw) / 2.0, top: bt + (side - dh) / 2.0, right: bl + (side + dw) / 2.0, bottom: bt + (side + dh) / 2.0 };
+                                ctx.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                            }
+                        }
+                    }
                 }
                 // The song and the artist, one above the other.
                 if place.text[1] > place.text[0] {
