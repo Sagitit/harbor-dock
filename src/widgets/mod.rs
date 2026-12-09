@@ -1,6 +1,7 @@
 //! Dock widgets: glanceable bits of information on the dock bar (now playing, weather,
 //! resources, stocks, notifications), each in its own glass island beside the apps.
 
+pub mod battery;
 pub mod music;
 pub mod notices;
 pub mod paint;
@@ -85,6 +86,8 @@ pub fn make(id: WidgetId) -> Option<Box<dyn Widget>> {
         WidgetId::Weather => Some(Box::new(weather::WeatherWidget::default())),
         WidgetId::Stocks => Some(Box::new(stocks::StocksWidget::default())),
         WidgetId::Notices => Some(Box::new(notices::NoticesWidget::default())),
+        WidgetId::Battery => Some(Box::new(battery::BatteryWidget::default())),
+        WidgetId::Steam => None,
     }
 }
 
@@ -96,10 +99,12 @@ pub enum WidgetId {
     Resources,
     Stocks,
     Notices,
+    Battery,
+    Steam,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; 5] = [WidgetId::Music, WidgetId::Weather, WidgetId::Resources, WidgetId::Stocks, WidgetId::Notices];
+    pub const ALL: [WidgetId; 7] = [WidgetId::Music, WidgetId::Weather, WidgetId::Resources, WidgetId::Stocks, WidgetId::Notices, WidgetId::Battery, WidgetId::Steam];
 
     /// Its name in the settings file.
     pub fn key(self) -> &'static str {
@@ -109,6 +114,8 @@ impl WidgetId {
             WidgetId::Resources => "resources",
             WidgetId::Stocks => "stocks",
             WidgetId::Notices => "notifications",
+            WidgetId::Battery => "battery",
+            WidgetId::Steam => "steam",
         }
     }
 
@@ -132,6 +139,8 @@ pub fn enabled(cfg: &Config, id: WidgetId) -> bool {
         WidgetId::Resources => cfg.resources,
         WidgetId::Stocks => cfg.stocks,
         WidgetId::Notices => cfg.notices,
+        WidgetId::Battery => cfg.battery_hub,
+        WidgetId::Steam => cfg.steam_downloads,
     }
 }
 

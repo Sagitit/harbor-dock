@@ -3159,6 +3159,8 @@ impl Dock {
                     crate::widgets::WidgetId::Resources => c.resources = false,
                     crate::widgets::WidgetId::Stocks => c.stocks = false,
                     crate::widgets::WidgetId::Notices => c.notices = false,
+                    crate::widgets::WidgetId::Battery => c.battery_hub = false,
+                    crate::widgets::WidgetId::Steam => c.steam_downloads = false,
                 }) {
                     self.widgets_changed();
                 }

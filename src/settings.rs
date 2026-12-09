@@ -548,6 +548,8 @@ impl Settings {
             "stocks" => c.stocks,
             "notices" => c.notices,
             "notices_text" => c.notices_text,
+            "battery_hub" => c.battery_hub,
+            "steam_downloads" => c.steam_downloads,
             "preview_title_bold" => c.preview_title_bold,
             "hide_taskbar" => c.hide_taskbar,
             "magic_lamp" => c.magic_lamp,
@@ -594,6 +596,8 @@ impl Settings {
             "stocks" => c.stocks = v,
             "notices" => c.notices = v,
             "notices_text" => c.notices_text = v,
+            "battery_hub" => c.battery_hub = v,
+            "steam_downloads" => c.steam_downloads = v,
             "preview_title_bold" => c.preview_title_bold = v,
             "hide_taskbar" => c.hide_taskbar = v,
             "magic_lamp" => c.magic_lamp = v,
@@ -936,6 +940,8 @@ impl Settings {
                 c.stocks_symbols = d.stocks_symbols.clone();
                 c.notices = d.notices;
                 c.notices_text = d.notices_text;
+                c.battery_hub = d.battery_hub;
+                c.steam_downloads = d.steam_downloads;
                 c.widget_widths = d.widget_widths.clone();
                 c.widget_order = d.widget_order.clone();
                 self.editing = None;
@@ -1257,6 +1263,20 @@ impl Settings {
                             row("notices", "\u{EA8F}", "Show notifications", "How many you have, and from which apps", Toggle),
                             sub(c.notices, row("notices_text", "\u{E8BD}", "Show the newest one", "Its text on the dock (off: only the app and the count)", Toggle)),
                             sub(c.notices, width("width:notifications")),
+                        ],
+                    },
+                    Section {
+                        header: Some("BatteryHub"),
+                        rows: vec![
+                            row("battery_hub", "\u{E83F}", "Show device batteries", "Your wireless keyboard, mouse and headset, from the BatteryHub app", Toggle),
+                            sub(c.battery_hub, width("width:battery")),
+                        ],
+                    },
+                    Section {
+                        header: Some("Steam"),
+                        rows: vec![
+                            row("steam_downloads", "\u{E896}", "Show Steam downloads", "Only while a game downloads or updates", Toggle),
+                            sub(c.steam_downloads, width("width:steam")),
                         ],
                     },
                     Section {
