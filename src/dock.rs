@@ -177,6 +177,9 @@ pub struct Dock {
     pub hwnd: HWND,
     cfg: Config,
     cfg_text: String,
+    /// A menu change was saved on top of someone else's newer one: the next reload applies the
+    /// whole file (a rebuild), not just what differs from `cfg`.
+    reload_all: bool,
     gfx: Gfx,
     scale: f32,
     win_w: f32,
@@ -276,6 +279,7 @@ impl Dock {
             hwnd,
             cfg,
             cfg_text,
+            reload_all: false,
             gfx,
             scale: 1.0,
             win_w: 0.0,
@@ -2505,12 +2509,19 @@ impl Dock {
         // holds reloads back): change the file as it is now, not this dock's older copy, so
         // their changes aren't lost. Only a file that reads cleanly counts.
         let on_disk = Config::read_clean().filter(|(_, text)| *text != self.cfg_text).map(|(cfg, _)| cfg);
+        let newer = on_disk.is_some();
         let mut next = on_disk.unwrap_or_else(|| self.cfg.clone());
         edit(&mut next);
         match next.save() {
             Ok(text) => {
                 self.cfg = next;
-                self.cfg_text = text;
+                // Built on someone else's newer save: this dock hasn't applied their part yet, so
+                // the file is left marked as unread and the reload that follows applies all of it.
+                if newer {
+                    self.reload_all = true;
+                } else {
+                    self.cfg_text = text;
+                }
                 true
             }
             Err(error) => {
@@ -2528,7 +2539,7 @@ impl Dock {
         }
         // If only the pinned list changed (e.g. another dock pinned an app), update in place
         // so icons glide instead of the whole dock being rebuilt.
-        let looks_same = Config { pinned: Vec::new(), ..cfg.clone() } == Config { pinned: Vec::new(), ..self.cfg.clone() };
+        let looks_same = !std::mem::take(&mut self.reload_all) && Config { pinned: Vec::new(), ..cfg.clone() } == Config { pinned: Vec::new(), ..self.cfg.clone() };
         crate::minanim::set_enabled(cfg.lamp());
         self.cfg = cfg;
         self.cfg_text = text;
@@ -3256,12 +3267,7 @@ impl Dock {
                 if crate::widgets::enabled(&self.cfg, new) {
                     return true;
                 }
-                // It goes right after the widget clicked, on its side.
-                let side = if strip == crate::widgets::Strip::Right { "right" } else { "left" };
-                let entry = format!("{side}:{}", new.key());
                 let is = |e: &String, w: crate::widgets::WidgetId| e.split_once(':').map_or(e.as_str(), |p| p.1).trim().eq_ignore_ascii_case(w.key());
-                // Every widget showing gets its saved place first (one switched on in Settings
-                // may have none yet), so "after the one clicked" means where it really is.
                 let showing: Vec<_> = self.widgets.iter().map(|w| (w.strip, w.widget.id())).collect();
                 if self.edit_config(|c| {
                     // Switched on elsewhere since the menu opened (the file as it is now): left
@@ -3269,11 +3275,27 @@ impl Dock {
                     if crate::widgets::enabled(c, new) {
                         return;
                     }
-                    c.widget_order = crate::widgets::merge_order(&c.widget_order, &showing);
+                    // A widget showing with no saved place (switched on in Settings) gets one,
+                    // so "after the one clicked" means where it really is. Places already
+                    // saved are kept as the file has them (they may be newer than the dock).
+                    if showing.iter().any(|(_, w)| !c.widget_order.iter().any(|e| is(e, *w))) {
+                        let name = |e: &String| e.split_once(':').map_or(e.as_str(), |p| p.1).trim().to_ascii_lowercase();
+                        let saved: Vec<String> = c.widget_order.iter().map(name).collect();
+                        let merged = crate::widgets::merge_order(&c.widget_order, &showing);
+                        c.widget_order.extend(merged.into_iter().filter(|e| !saved.contains(&name(e))));
+                    }
                     crate::widgets::set_enabled(c, new, true);
                     c.widget_order.retain(|e| !is(e, new));
-                    let at = c.widget_order.iter().position(|e| is(e, id)).map_or(c.widget_order.len(), |p| p + 1);
-                    c.widget_order.insert(at, entry);
+                    // It goes right after the widget clicked, on that widget's side in the file.
+                    let at = c.widget_order.iter().position(|e| is(e, id));
+                    let side = match at.and_then(|p| c.widget_order[p].split_once(':')) {
+                        Some((s, _)) if s.trim().eq_ignore_ascii_case("right") => "right",
+                        Some(_) => "left",
+                        None if strip == crate::widgets::Strip::Right => "right",
+                        None => "left",
+                    };
+                    let at = at.map_or(c.widget_order.len(), |p| p + 1);
+                    c.widget_order.insert(at, format!("{side}:{}", new.key()));
                 }) {
                     self.widgets_changed();
                 }
