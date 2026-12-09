@@ -35,16 +35,18 @@ const NAV_W: f32 = 280.0;
 /// card starts than the one above it.
 const ENTER_MS: f32 = 340.0;
 const ENTER_STAGGER_MS: f32 = 24.0;
+/// How long a setting found by search stays lit (it fades over the second half).
+const FLASH_MS: f32 = 1600.0;
 
-const PAGES: [(&str, &str); 8] = [
-    ("\u{E771}", "Appearance"),
-    ("\u{E713}", "Behaviour"),
-    ("\u{E823}", "Clock & tray"),
-    ("\u{E945}", "Animations"),
-    ("\u{E7F4}", "Displays"),
-    ("\u{E9E9}", "Quick Settings"),
-    ("\u{ECA5}", "Widgets"),
-    ("\u{E946}", "About"),
+/// The pages: icon, name, and the colour of the little square behind the icon.
+const PAGES: [(&str, &str, (f32, f32, f32)); 7] = [
+    ("\u{E771}", "Look", (0.89, 0.36, 0.56)),
+    ("\u{E713}", "Behaviour", (0.27, 0.52, 0.93)),
+    ("\u{E945}", "Animations", (0.58, 0.40, 0.92)),
+    ("\u{E823}", "Clock & tray", (0.13, 0.64, 0.74)),
+    ("\u{E9E9}", "Quick Settings", (0.93, 0.55, 0.16)),
+    ("\u{ECA5}", "Widgets", (0.24, 0.68, 0.36)),
+    ("\u{E946}", "About", (0.50, 0.53, 0.58)),
 ];
 
 /// Dock background presets: id, name, colour, blur.
@@ -103,6 +105,11 @@ enum Kind {
     Slider { min: f32, max: f32, step: f32, unit: &'static str, decimals: usize },
     Choice(Vec<(String, String)>),
     Button(&'static str),
+    /// A card that opens its own page (`card` of the page's cards); `switch`: the card carries
+    /// its feature's on/off switch (the row's key).
+    Open { card: usize, switch: bool },
+    /// A search result: opens the page (and card) the setting is on, and shows it.
+    Jump { page: usize, card: Option<usize> },
     /// A one-line text box (what it shows while empty).
     Text(&'static str),
     Note,
@@ -130,6 +137,23 @@ struct Section {
     rows: Vec<Row>,
 }
 
+/// A card on a page: it opens a page of its own.
+struct Card {
+    icon: &'static str,
+    title: &'static str,
+    /// The setting that switches its feature on or off, shown on the card itself.
+    switch: Option<&'static str>,
+    /// How it's set now, in a few words.
+    summary: String,
+    sections: Vec<Section>,
+}
+
+/// A page: its cards, then what's on the page itself.
+struct Page {
+    cards: Vec<Card>,
+    sections: Vec<Section>,
+}
+
 /// A card on the page, where it was laid out (unscrolled pixels).
 struct Placed {
     row: Row,
@@ -143,6 +167,12 @@ struct Placed {
 enum Hit {
     Nav(usize),
     Row(usize),
+    /// A card (anywhere but its switch): opens its own page.
+    Open(usize),
+    /// The back arrow or the page's name in the title, on a card's own page.
+    Back,
+    /// The search box.
+    Search,
 }
 
 /// What a click asks for that must happen outside the window's own state (menus run their own loop).
@@ -296,6 +326,13 @@ struct Settings {
     startup: bool,
     displays: Vec<String>,
     page: usize,
+    /// The card whose own page is open (of the page's cards), and where the page was
+    /// scrolled to before it opened.
+    sub: Option<usize>,
+    parent_scroll: f32,
+    /// Which way the page on show came in: 1 from the right (a card opened), -1 from the left
+    /// (back from one), 0 from below.
+    slide: f32,
     scroll: f32,
     scroll_to: f32,
     max_scroll: f32,
@@ -307,6 +344,8 @@ struct Settings {
     bar_drag: Option<f32>,
     bar_hover: bool,
     placed: Vec<Placed>,
+    /// On a card's own page: see [`Settings::find_breadcrumb`].
+    crumb: Option<(&'static str, f32)>,
     headers: Vec<(&'static str, f32)>,
     /// Toggle knobs mid-slide: key and position 0 (off) .. 1 (on).
     knobs: Vec<(&'static str, f32)>,
@@ -332,6 +371,10 @@ struct Settings {
     /// The settings file as it was before this drag's quick saves (it becomes the backup).
     committed: Option<String>,
     tracking: bool,
+    /// What's typed in the search box (the page shows what it finds while there's any).
+    query: String,
+    /// A setting just found by search, lit up for a moment: its key and since when.
+    flash: Option<(&'static str, Instant)>,
     /// The text box being typed in: its setting and what's in it so far.
     editing: Option<(&'static str, crate::textedit::TextEdit)>,
 }
@@ -349,23 +392,25 @@ fn with<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
     })
 }
 
-/// The Widgets page (for "Widget settings…" on a widget's menu).
-pub const WIDGETS_PAGE: usize = 6;
+/// The Widgets page.
+pub const WIDGETS_PAGE: usize = 5;
 
-/// Opens the settings window on page `page`.
-pub fn open_on(engine: &Rc<Engine>, page: usize) {
+/// Opens the settings window on page `page`, or on the own page of its card `card`.
+pub fn open_on(engine: &Rc<Engine>, page: usize, card: Option<usize>) {
     open(engine);
     with(|s| {
-        if s.page != page && page < PAGES.len() {
-            s.page = page;
-            s.scroll = 0.0;
-            s.scroll_to = 0.0;
+        if (s.page != page || s.sub != card || !s.query_now().is_empty()) && page < PAGES.len() {
+            s.go(page, card, 0.0);
             s.indicator = s.nav_rect(page).top + 10.0 * s.s;
-            s.enter_page();
-            s.start_anim();
             s.draw();
         }
     });
+}
+
+/// Opens the settings window on widget `id`'s own page.
+pub fn open_widget(engine: &Rc<Engine>, id: crate::widgets::WidgetId) {
+    let card = crate::widgets::WidgetId::ALL.iter().position(|w| *w == id);
+    open_on(engine, WIDGETS_PAGE, card);
 }
 
 /// Opens the settings window, or brings it to the front if it's already open.
@@ -482,6 +527,9 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             startup: crate::dock::startup_enabled(),
             displays: display_names(),
             page: 0,
+            sub: None,
+            parent_scroll: 0.0,
+            slide: 0.0,
             scroll: 0.0,
             scroll_to: 0.0,
             max_scroll: 0.0,
@@ -492,6 +540,7 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             bar_drag: None,
             bar_hover: false,
             placed: Vec::new(),
+            crumb: None,
             headers: Vec::new(),
             knobs: Vec::new(),
             glows: Vec::new(),
@@ -509,6 +558,8 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
             unsynced: false,
             committed: None,
             tracking: false,
+            query: String::new(),
+            flash: None,
             editing: None,
         })
     }
@@ -521,9 +572,15 @@ pub(crate) fn apply_window_theme(hwnd: HWND, dark: bool) {
     }
 }
 
-impl Settings {
-    // ------------------------------------------------------------------ values
+/// What the pages are built from: the settings, plus what Windows says (start with Windows,
+/// the displays). Kept apart from the window so the pages can be checked in tests.
+struct View<'a> {
+    cfg: &'a Config,
+    startup: bool,
+    displays: &'a [String],
+}
 
+impl View<'_> {
     fn get_bool(&self, key: &str) -> bool {
         let c = &self.cfg;
         match key {
@@ -569,6 +626,638 @@ impl Settings {
             "reduce_motion" => c.reduce_motion,
             _ => false,
         }
+    }
+
+    fn get_num(&self, key: &str) -> f32 {
+        let c = &self.cfg;
+        match key {
+            "icon_size" => c.icon_size,
+            "preview_title_size" => c.preview_title_size,
+            "liquid_blur" => c.liquid_blur,
+            "liquid_vivid" => c.liquid_vivid,
+            "liquid_bend" => c.liquid_bend,
+            "liquid_rim" => c.liquid_rim,
+            "liquid_dark" => c.liquid_dark,
+            "magnification" => c.magnification,
+            "magnify_range" => c.magnify_range,
+            "corner_radius" => c.corner_radius,
+            "spacing" => c.spacing,
+            "bottom_margin" => c.bottom_margin,
+            "animation_ms" => c.animation_ms as f32,
+            "auto_hide_delay_ms" => c.auto_hide_delay_ms as f32,
+            "tip_delay_ms" => c.tip_delay_ms as f32,
+            "anim_speed" => c.anim_speed,
+            "popup_speed" => c.popup_speed,
+            "lamp_speed" => c.lamp_speed,
+            "preview_speed" => c.preview_speed,
+            "padding" => c.padding,
+            "background_opacity" => (crate::config::parse_color(&c.background_color, (0, 0, 0, 0x66)).3 as f32 * 100.0 / 255.0).round(),
+            k if k.starts_with("width:") => c.widget_widths.get(&k[6..]).copied().unwrap_or(WIDTH_AUTO).max(WIDTH_AUTO),
+            _ => 0.0,
+        }
+    }
+
+    fn get_text(&self, key: &str) -> String {
+        match key {
+            "weather_city" => self.cfg.weather_city.clone(),
+            "stocks_symbols" => self.cfg.stocks_symbols.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn get_choice(&self, key: &str) -> String {
+        let c = &self.cfg;
+        match key {
+            "icon_shape" => crate::gfx::IconShape::from_setting(&c.icon_shape).setting().into(),
+            "icon_style" => {
+                let st = c.effective_icon_style();
+                crate::gfx::IconStyle::ALL.iter().find(|s| s.0 == st).map_or("flat", |s| s.1).into()
+            }
+            "icon_tint" => crate::gfx::IconTint::from_setting(&c.icon_tint).setting().into(),
+            "icon_background" => preset(&TILES, if c.icon_background.trim().is_empty() { "auto" } else { &c.icon_background }),
+            "indicator_color" => preset(&MARK_COLORS, &c.indicator_color),
+            "indicator_style" => match c.indicator_style.trim().to_lowercase().as_str() {
+                "line" | "bar" => "line".into(),
+                "none" | "off" | "hidden" => "none".into(),
+                _ => "dot".into(),
+            },
+            // A colour preset is still that preset at another opacity.
+            "background" => {
+                let rgb = |v: &str| {
+                    let v = v.trim();
+                    if v.starts_with('#') { v.get(..7).unwrap_or(v).to_ascii_uppercase() } else { v.to_ascii_lowercase() }
+                };
+                BACKGROUNDS.iter().find(|b| rgb(b.2) == rgb(&c.background_color)).map_or("custom".into(), |b| b.0.to_string())
+            }
+            "border" => {
+                if crate::config::parse_color(&c.border_color, (255, 255, 255, 0x2E)).3 == 0 { "none".into() } else { preset(&OUTLINES, &c.border_color) }
+            }
+            "startup_mode" => crate::startup::mode(),
+            "icon_theme" => match c.icon_theme.trim().to_ascii_lowercase().as_str() {
+                "light" => "light".into(),
+                "dark" => "dark".into(),
+                _ => "auto".into(),
+            },
+            "display" => {
+                let d = c.display.trim().to_lowercase();
+                if d == "all" || d.parse::<usize>().is_ok_and(|n| n >= 1 && n <= self.displays.len()) { d } else { "main".into() }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// How setting `key` is set now, as its row shows it: a drop-down's choice, a slider's value.
+    fn shown(&self, sections: &[Section], key: &str) -> String {
+        let Some(r) = sections.iter().flat_map(|s| s.rows.iter()).find(|r| r.key == key) else { return String::new() };
+        match &r.kind {
+            Kind::Choice(options) => {
+                let cur = self.get_choice(key);
+                options.iter().find(|o| o.0 == cur).map_or(cur, |o| o.1.clone())
+            }
+            Kind::Slider { unit, decimals, .. } => {
+                let v = self.get_num(key);
+                if key.starts_with("width:") && v <= WIDTH_AUTO { "Auto".into() } else { format!("{v:.prec$}{unit}", prec = *decimals) }
+            }
+            Kind::Toggle => if self.get_bool(key) { "On" } else { "Off" }.into(),
+            Kind::Text(_) => self.get_text(key),
+            _ => String::new(),
+        }
+    }
+
+    /// The parts of `parts` that are switched on, joined with " · " (or `none` if none is).
+    fn list(parts: &[(bool, &str)], none: &str) -> String {
+        let on: Vec<&str> = parts.iter().filter(|p| p.0).map(|p| p.1).collect();
+        if on.is_empty() { none.into() } else { on.join(" · ") }
+    }
+
+    /// Page `page`: its cards (each opens its own page), then what's on the page itself.
+    fn page(&self, page: usize) -> Page {
+        use Kind::*;
+        let px = |min: f32, max: f32| Slider { min, max, step: 1.0, unit: " px", decimals: 0 };
+        let c = self.cfg;
+        let card = |icon: &'static str, title: &'static str, switch: Option<&'static str>, sections: Vec<Section>| Card { icon, title, switch, summary: String::new(), sections };
+        let one = |rows: Vec<Row>| vec![Section { header: None, rows }];
+        match page {
+            0 => {
+                let mut backgrounds: Vec<(String, String)> = BACKGROUNDS.iter().map(|b| (b.0.to_string(), b.1.to_string())).collect();
+                if self.get_choice("background") == "custom" {
+                    backgrounds.push(("custom".into(), "Custom".into()));
+                }
+                let freeform = c.effective_icon_style() == crate::gfx::IconStyle::Freeform;
+                let glyphs = matches!(c.effective_icon_style(), crate::gfx::IconStyle::Mono | crate::gfx::IconStyle::Material);
+                let mut icons = card(
+                    "\u{E71D}",
+                    "Icons",
+                    None,
+                    one(vec![
+                        row("icon_size", "\u{E71D}", "Icon size", "How big the app icons are", px(32.0, 96.0)),
+                        row("magnification", "\u{E71E}", "Magnification", "How much the icon under the mouse grows", Slider { min: 1.0, max: 3.0, step: 0.05, unit: "×", decimals: 2 }),
+                        row("magnify_range", "\u{E8A9}", "Magnification spread", "How many neighbouring icons grow with it", Slider { min: 1.0, max: 5.0, step: 0.25, unit: " icons", decimals: 2 }),
+                        row("icon_style", "\u{E7F7}", "Icon style", "How the tiles are drawn", Choice(crate::gfx::IconStyle::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect())),
+                        row(
+                            "icon_theme",
+                            "\u{E793}",
+                            "Icon theme",
+                            "Draw the icons for light or dark mode, or follow Windows",
+                            Choice(vec![("auto".into(), "Follow Windows".into()), ("light".into(), "Light".into()), ("dark".into(), "Dark".into())]),
+                        ),
+                        Row {
+                            enabled: glyphs,
+                            ..row(
+                                "icon_tint",
+                                "\u{E2B1}",
+                                "Glyph colour",
+                                "For Monochrome and Material You: plain, the Windows accent colour, or each app's own colour",
+                                Choice(crate::gfx::IconTint::ALL.iter().map(|t| (t.1.to_string(), t.2.to_string())).collect()),
+                            )
+                        },
+                        Row {
+                            enabled: !freeform,
+                            ..row(
+                                "icon_shape",
+                                "\u{E790}",
+                                "Icon shape",
+                                "Give every app icon the same outline",
+                                Choice(crate::gfx::IconShape::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
+                            )
+                        },
+                        Row { enabled: !freeform, ..row("icon_background", "\u{E771}", "Tile colour", "The colour behind each icon", Choice(choices(&TILES, &self.get_choice("icon_background")))) },
+                        row("show_labels", "\u{E8EC}", "Show app names", "Show the name above the icon under the mouse", Toggle),
+                    ]),
+                );
+                let shape = if freeform { String::new() } else { format!(" · {}", self.shown(&icons.sections, "icon_shape")) };
+                icons.summary = format!("{} · {}{shape}", self.shown(&icons.sections, "icon_size"), self.shown(&icons.sections, "icon_style"));
+                let mut mark = card(
+                    "\u{E7C8}",
+                    "Running app mark",
+                    None,
+                    one(vec![
+                        row(
+                            "indicator_style",
+                            "\u{E7C8}",
+                            "Running app mark",
+                            "What shows under apps that are open",
+                            Choice(vec![("dot".into(), "Dot".into()), ("line".into(), "Line".into()), ("none".into(), "None".into())]),
+                        ),
+                        Row {
+                            enabled: self.get_choice("indicator_style") != "none",
+                            ..row("indicator_color", "\u{E790}", "Mark colour", "", Choice(choices(&MARK_COLORS, &self.get_choice("indicator_color"))))
+                        },
+                    ]),
+                );
+                mark.summary = if self.get_choice("indicator_style") == "none" {
+                    "None".into()
+                } else {
+                    format!("{} · {}", self.shown(&mark.sections, "indicator_style"), self.shown(&mark.sections, "indicator_color"))
+                };
+                let mut background = vec![Section {
+                    header: None,
+                    rows: vec![
+                        row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock. Acrylic is frosted like Windows' menus, Mica shows your wallpaper softly. Liquid glass bends what's behind it", Choice(backgrounds)),
+                        Row {
+                            enabled: c.background_blur && self.get_choice("background") != "liquid",
+                            ..row("steady_blur", "\u{E7B3}", "Steady blur", "Harbor Dock draws the blur itself, so it never flickers to see-through. The dock won't show in screenshots", Toggle)
+                        },
+                        Row {
+                            enabled: c.background_color.trim().starts_with('#'),
+                            ..row(
+                                "background_opacity",
+                                "\u{E706}",
+                                "Background opacity",
+                                "Lower lets more of what's behind the dock show through",
+                                Slider { min: 0.0, max: 100.0, step: 1.0, unit: " %", decimals: 0 },
+                            )
+                        },
+                    ],
+                }];
+                // Fine-tuning for liquid glass, while it's the chosen background.
+                if self.get_choice("background") == "liquid" {
+                    let pct = Slider { min: 0.0, max: 100.0, step: 1.0, unit: " %", decimals: 0 };
+                    background.push(Section {
+                        header: Some("Liquid glass"),
+                        rows: vec![
+                            row("liquid_bend", "\u{E7AD}", "Edge bending", "How strongly the glass bends what's behind its edges", Slider { min: 0.0, max: 40.0, step: 1.0, unit: " px", decimals: 0 }),
+                            row("liquid_blur", "\u{E7B3}", "Blur", "0 = crystal clear", Slider { min: 0.0, max: 12.0, step: 0.2, unit: " px", decimals: 1 }),
+                            row("liquid_vivid", "\u{E790}", "Colour boost", "How vivid things behind the glass look (1 = as they are)", Slider { min: 0.5, max: 2.5, step: 0.05, unit: "×", decimals: 2 }),
+                            row("liquid_dark", "\u{E706}", "Darkness", "Darken the glass so the clock and icons stand out", Slider { min: 0.0, max: 80.0, step: 1.0, unit: " %", decimals: 0 }),
+                            row("liquid_rim", "\u{E7E6}", "Edge highlight", "How bright the light along the glass edge is", pct),
+                        ],
+                    });
+                }
+                let mut background = card("\u{E771}", "Background", None, background);
+                background.summary = self.shown(&background.sections, "background");
+                let mut shape = card(
+                    "\u{E81E}",
+                    "Shape & spacing",
+                    None,
+                    one(vec![
+                        row("border", "\u{E81E}", "Outline", "The thin line around the dock", Choice(choices(&OUTLINES, &self.get_choice("border")))),
+                        row("corner_radius", "\u{E81E}", "Corner roundness", "", px(0.0, 40.0)),
+                        row("padding", "\u{E740}", "Dock thickness", "Space between the icons and the dock's edge", px(0.0, 30.0)),
+                        row("spacing", "\u{E7C4}", "Space between icons", "", px(0.0, 30.0)),
+                        row("bottom_margin", "\u{E740}", "Gap below the dock", "Distance from the bottom of the screen", px(0.0, 60.0)),
+                    ]),
+                );
+                shape.summary = format!("Corners {} · Outline {}", self.shown(&shape.sections, "corner_radius"), self.shown(&shape.sections, "border").to_lowercase());
+                Page { cards: vec![icons, mark, background, shape], sections: Vec::new() }
+            }
+            1 => {
+                let auto = c.auto_hide;
+                let mut hiding = card(
+                    "\u{E7C4}",
+                    "Hiding",
+                    Some("auto_hide"),
+                    one(vec![
+                        row("auto_hide", "\u{E7C4}", "Automatically hide the dock", "Push the mouse to the bottom edge of the screen to bring it back", Toggle),
+                        Row { enabled: auto, ..row("smart_hide", "\u{E7C4}", "Only hide when a window is in the way", "When nothing covers the dock, it stays visible", Toggle) },
+                        Row {
+                            enabled: auto,
+                            ..row("auto_hide_delay_ms", "\u{E916}", "Hide delay", "How long to wait after the mouse leaves", Slider { min: 0.0, max: 2000.0, step: 50.0, unit: " ms", decimals: 0 })
+                        },
+                        row("hide_in_fullscreen", "\u{E740}", "Hide during full-screen apps", "Games and videos get the whole screen", Toggle),
+                    ]),
+                );
+                hiding.summary = match (auto, c.smart_hide) {
+                    (false, _) => "Always shown".into(),
+                    (true, true) => "Hides when a window is in the way".into(),
+                    (true, false) => "Hides when the mouse leaves".into(),
+                };
+                let mut apps = card(
+                    "\u{E890}",
+                    "Apps & previews",
+                    None,
+                    one(vec![
+                        row("show_running_apps", "\u{E71D}", "Show open apps that aren't pinned", "They appear after a divider", Toggle),
+                        row("window_previews", "\u{E890}", "Window previews", "Rest the mouse on an open app to see each of its windows", Toggle),
+                        row("preview_title_size", "\u{E8D2}", "Preview title size", "How big window names are over the previews", Slider { min: 9.0, max: 20.0, step: 1.0, unit: " pt", decimals: 0 }),
+                        row("preview_title_bold", "\u{E8DD}", "Bold preview titles", "Window names over the previews in bold", Toggle),
+                    ]),
+                );
+                apps.summary = Self::list(&[(c.show_running_apps, "Open apps shown"), (c.window_previews, "Window previews")], "Pinned apps only");
+                let mut starting = card(
+                    "\u{E7E8}",
+                    "Starting",
+                    Some("startup"),
+                    one(vec![
+                        row("startup", "\u{E7E8}", "Start with Windows", "Open Harbor Dock when you sign in", Toggle),
+                        Row {
+                            enabled: self.startup,
+                            ..row(
+                                "startup_mode",
+                                "\u{E945}",
+                                "How it starts",
+                                crate::startup::MODES.iter().find(|m| m.0 == crate::startup::mode()).map_or("", |m| m.3),
+                                Choice(crate::startup::MODES.iter().map(|m| (m.0.to_string(), m.1.to_string())).collect()),
+                            )
+                        },
+                        row(
+                            "startup_tips",
+                            "\u{E946}",
+                            "About the ways to start",
+                            "Normal starts with your other startup apps. Early starts first, without their wait. Service starts the dock the moment you sign in, before anything else. Early and Service may show a Windows prompt asking for your OK.",
+                            Note,
+                        ),
+                    ]),
+                );
+                starting.summary = if self.startup { format!("Starts with Windows · {}", self.shown(&starting.sections, "startup_mode")) } else { "Doesn't start with Windows".into() };
+                let mut options = vec![("main".to_string(), "Main display".to_string()), ("all".to_string(), "All displays".to_string())];
+                for (i, name) in self.displays.iter().enumerate() {
+                    options.push(((i + 1).to_string(), name.clone()));
+                }
+                let all = self.get_choice("display") == "all" && self.displays.len() > 1;
+                let mut displays = card(
+                    "\u{E7F4}",
+                    "Displays",
+                    None,
+                    one(vec![
+                        row("display", "\u{E7F4}", "Show the dock on", "", Choice(options)),
+                        Row { enabled: all, ..row("only_this_display_apps", "\u{E7F4}", "Each dock shows only apps on its display", "With the dock on all displays", Toggle) },
+                    ]),
+                );
+                displays.summary = self.shown(&displays.sections, "display");
+                let oled = Card {
+                    summary: "Drifts and dims so the dock can't burn into an OLED screen".into(),
+                    ..card(
+                        "\u{E706}",
+                        "OLED care",
+                        Some("oled_care"),
+                        one(vec![row(
+                            "oled_care",
+                            "\u{E706}",
+                            "OLED care",
+                            "The dock drifts a few pixels every couple of minutes and dims when you're away, so it can't burn into an OLED screen",
+                            Toggle,
+                        )]),
+                    )
+                };
+                Page { cards: vec![hiding, apps, starting, displays, oled], sections: Vec::new() }
+            }
+            2 => {
+                let reduce = c.reduce_motion;
+                let speed = Slider { min: 50.0, max: 200.0, step: 5.0, unit: " %", decimals: 0 };
+                let effects = Card {
+                    summary: if reduce { "Reduced motion".into() } else { Self::list(&[(c.magic_lamp, "Magic lamp"), (c.bounce_on_launch, "Bounce")], "No effects") },
+                    ..card(
+                        "\u{E945}",
+                        "Effects",
+                        None,
+                        one(vec![
+                            Row {
+                                enabled: !reduce,
+                                ..row("magic_lamp", "\u{E945}", "Magic-lamp minimize", "Windows pour into their dock icon when minimized, and back out when restored", Toggle)
+                            },
+                            Row { enabled: !reduce, ..row("bounce_on_launch", "\u{E768}", "Bounce when opening an app", "", Toggle) },
+                            row("reduce_motion", "\u{E7B3}", "Reduce motion", "Short fades instead of big moves: pop-ups fade in place, no magic lamp, no bouncing", Toggle),
+                        ]),
+                    )
+                };
+                let mut speeds = card(
+                    "\u{EC4A}",
+                    "Speed",
+                    None,
+                    one(vec![
+                        row("anim_speed", "\u{EC4A}", "Overall speed", "Every animation at once. Higher is faster: 200 % takes half the time", speed.clone()),
+                        row("animation_ms", "\u{E916}", "Dock icons", "How long icons take to grow, slide and settle. Lower is snappier, 0 turns it off", Slider { min: 0.0, max: 400.0, step: 10.0, unit: " ms", decimals: 0 }),
+                        row("popup_speed", "\u{E8A7}", "Pop-ups", "Quick Settings, the calendar and menus opening and closing", speed.clone()),
+                        Row { enabled: !reduce && c.magic_lamp, ..row("lamp_speed", "\u{E945}", "Magic lamp", "Windows minimizing into the dock and coming back", speed.clone()) },
+                        row("preview_speed", "\u{E890}", "Window previews", "Previews opening, closing and gliding between apps", speed),
+                    ]),
+                );
+                speeds.summary = format!("Overall {}", self.shown(&speeds.sections, "anim_speed"));
+                Page { cards: vec![effects, speeds], sections: Vec::new() }
+            }
+            3 => Page {
+                cards: Vec::new(),
+                sections: vec![
+                    Section {
+                        header: None,
+                        rows: vec![
+                            row("status_area", "\u{E823}", "Show clock and tray icons", "Time, date, tray icons, network, sound and battery at the right end of the dock", Toggle),
+                            row("clock_seconds", "\u{E916}", "Show seconds", "The clock shows seconds too", Toggle),
+                            row("tip_delay_ms", "\u{E823}", "Label delay", "How long to rest the mouse on the clock or a tray icon before its label shows", Slider { min: 0.0, max: 2000.0, step: 50.0, unit: " ms", decimals: 0 }),
+                            row("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "It comes back when you quit Harbor Dock", Toggle),
+                        ],
+                    },
+                    Section {
+                        header: Some("Tips"),
+                        rows: vec![row(
+                            "tips",
+                            "\u{E946}",
+                            "Using the clock and tray",
+                            "Click the clock for notifications and the calendar. Click the network or volume icons for Quick Settings, or scroll over them to change the volume. Right-click either one for more.",
+                            Note,
+                        )],
+                    },
+                ],
+            },
+            4 => {
+                let bright = c.qs_brightness;
+                let sound = c.qs_volume || c.qs_mic;
+                Page {
+                    cards: Vec::new(),
+                    sections: vec![
+                        Section {
+                            header: Some("Sliders"),
+                            rows: vec![
+                                row("qs_brightness", "\u{E706}", "Brightness", "For screens whose brightness can be set from Windows", Toggle),
+                                Row { enabled: bright, ..row("qs_brightness_all", "\u{E7F4}", "A slider for every display", "Off: only the display Quick Settings opens on", Toggle) },
+                                row("qs_volume", "\u{E995}", "Volume", "", Toggle),
+                                row("qs_mic", "\u{E720}", "Microphone", "Its level; click its icon to mute it", Toggle),
+                                Row { enabled: sound, ..row("qs_devices", "\u{E76C}", "Choose the sound device", "An arrow by the volume and microphone sliders to pick the speakers or microphone", Toggle) },
+                            ],
+                        },
+                        Section {
+                            header: Some("Bottom bar"),
+                            rows: vec![row("qs_battery", "\u{EBA7}", "Battery", "On PCs with a battery", Toggle)],
+                        },
+                        Section {
+                            header: Some("Tips"),
+                            rows: vec![row(
+                                "qs_tips",
+                                "\u{E946}",
+                                "Choosing the tiles",
+                                "Click the pencil at the bottom of Quick Settings to add or take away tiles. Drag a tile to move it.",
+                                Note,
+                            )],
+                        },
+                    ],
+                }
+            }
+            5 => {
+                let width = |key: &'static str| row(key, "\u{E9A6}", "Width", "Or drag its outer edge on the dock. All the way left: Auto (fits what it shows)", Slider { min: WIDTH_AUTO, max: 520.0, step: 10.0, unit: " px", decimals: 0 });
+                let sub = |on: bool, r: Row| Row { enabled: on, ..r };
+                let widget = |icon: &'static str, id: crate::widgets::WidgetId, switch: &'static str, summary: String, rows: Vec<Row>| Card { summary, ..card(icon, id.title(), Some(switch), one(rows)) };
+                use crate::widgets::WidgetId as W;
+                let city = c.weather_city.trim();
+                let unit = if c.weather_fahrenheit { "°F" } else { "°C" };
+                let symbols = c.stocks_symbols.trim();
+                Page {
+                    cards: vec![
+                        widget(
+                            "\u{E8D6}",
+                            W::Music,
+                            "now_playing",
+                            "The song from any music app".into(),
+                            vec![
+                                row("now_playing", "\u{E8D6}", "Show what's playing", "The song from any music app (Spotify, a browser, Apple Music…) on the dock", Toggle),
+                                sub(c.now_playing, row("now_playing_art", "\u{EB9F}", "Album art", "The cover next to the song", Toggle)),
+                                sub(c.now_playing, row("now_playing_app_icon", "\u{ECAA}", "App logo", "A small logo of the app that's playing, on the cover", Toggle)),
+                                sub(c.now_playing, row("now_playing_controls", "\u{E768}", "Play buttons", "Previous, play/pause and next", Toggle)),
+                                sub(c.now_playing, row("now_playing_bar", "\u{E9D2}", "Progress bar", "A thin bar showing how far through the song it is", Toggle)),
+                                sub(c.now_playing, row("now_playing_paused", "\u{E769}", "Keep it when paused", "Off: it goes away when the music stops", Toggle)),
+                                sub(c.now_playing, width("width:music")),
+                            ],
+                        ),
+                        widget(
+                            "\u{E9CA}",
+                            W::Weather,
+                            "weather",
+                            format!("{} · {unit}", if city.is_empty() { "Where you are" } else { city }),
+                            vec![
+                                row("weather", "\u{E9CA}", "Show the weather", "The temperature and sky where you are", Toggle),
+                                sub(c.weather, row("weather_city", "\u{E707}", "City", "Where to show the weather for", Text("Type a city, like London"))),
+                                sub(c.weather, row("weather_fahrenheit", "\u{E9CA}", "Fahrenheit", "Off: Celsius", Toggle)),
+                                sub(c.weather, width("width:weather")),
+                            ],
+                        ),
+                        widget(
+                            "\u{E9D9}",
+                            W::Resources,
+                            "resources",
+                            Self::list(&[(c.resources_cpu, "Processor"), (c.resources_memory, "Memory"), (c.resources_gpu, "Graphics"), (c.resources_network, "Network")], "Nothing chosen"),
+                            vec![
+                                row("resources", "\u{E9D9}", "Show resources", "How busy your PC is", Toggle),
+                                sub(c.resources, row("resources_cpu", "\u{E950}", "Processor", "CPU use", Toggle)),
+                                sub(c.resources, row("resources_memory", "\u{E964}", "Memory", "How much memory is in use", Toggle)),
+                                sub(c.resources, row("resources_gpu", "\u{E7F4}", "Graphics", "GPU use", Toggle)),
+                                sub(c.resources, row("resources_network", "\u{E839}", "Network", "Download and upload speed", Toggle)),
+                                sub(c.resources, width("width:resources")),
+                            ],
+                        ),
+                        widget(
+                            "\u{E9D2}",
+                            W::Stocks,
+                            "stocks",
+                            if symbols.is_empty() { "No symbols yet".into() } else { symbols.to_string() },
+                            vec![
+                                row("stocks", "\u{E9D2}", "Show stocks", "Prices and how much they moved today", Toggle),
+                                sub(c.stocks, row("stocks_symbols", "\u{E8EC}", "Symbols", "Separated by commas", Text("AAPL, MSFT"))),
+                                sub(c.stocks, width("width:stocks")),
+                            ],
+                        ),
+                        widget(
+                            "\u{E83F}",
+                            W::Battery,
+                            "battery_hub",
+                            "Your wireless devices, from the BatteryHub app".into(),
+                            vec![
+                                row("battery_hub", "\u{E83F}", "Show device batteries", "Your wireless keyboard, mouse and headset, from the BatteryHub app", Toggle),
+                                sub(c.battery_hub, width("width:battery")),
+                            ],
+                        ),
+                        widget(
+                            "\u{E896}",
+                            W::Steam,
+                            "steam_downloads",
+                            "Only while a game downloads or updates".into(),
+                            vec![
+                                row("steam_downloads", "\u{E896}", "Show Steam downloads", "Only while a game downloads or updates", Toggle),
+                                sub(c.steam_downloads, width("width:steam")),
+                            ],
+                        ),
+                    ],
+                    sections: vec![Section {
+                        header: Some("Tips"),
+                        rows: vec![
+                            row(
+                                "widgets_tips",
+                                "\u{E946}",
+                                "Moving and sizing widgets",
+                                "Drag a widget on the dock to move it to either side of the apps. Drag its outer edge to make it wider or narrower. Right-click it for its options.",
+                                Note,
+                            ),
+                            row(
+                                "widgets_tips2",
+                                "\u{E946}",
+                                "Using Now playing",
+                                "Click the song to go to the app that's playing it. It works with any app that shows in Windows' own media controls.",
+                                Note,
+                            ),
+                        ],
+                    }],
+                }
+            }
+            _ => Page {
+                cards: Vec::new(),
+                sections: vec![
+                    Section {
+                        header: None,
+                        rows: vec![row("about", "\u{E946}", &format!("Harbor Dock {}", env!("CARGO_PKG_VERSION")), "A lightweight macOS-style dock for Windows", Note)],
+                    },
+                    Section {
+                        header: Some("Updates"),
+                        rows: vec![
+                            row(
+                                "auto_update",
+                                "\u{E896}",
+                                "Automatic updates",
+                                "Download new versions in the background and switch over when you're away from the PC",
+                                Toggle,
+                            ),
+                            row("check_update", "\u{E895}", "Check for updates", &crate::update::status_text(), Button("Check now")),
+                        ],
+                    },
+                    Section {
+                        header: Some("More"),
+                        rows: vec![
+                            row("setup", "\u{E8FC}", "Run setup again", "The short guide from the first start: look, taskbar and extras", Button("Open")),
+                            row("open_file", "\u{E8E5}", "Settings file", "Every option, including your pinned apps, is in config.json", Button("Open")),
+                            row("quit", "\u{E7E8}", "Quit Harbor Dock", "The Windows taskbar comes back", Button("Quit")),
+                        ],
+                    },
+                ],
+            },
+        }
+    }
+}
+
+/// A setting found by the search box: where it lives, and its row.
+struct Found {
+    page: usize,
+    card: Option<usize>,
+    key: &'static str,
+    icon: &'static str,
+    title: String,
+    /// "Page › Card".
+    place: String,
+}
+
+/// The settings whose name (or, after those, description) has every word of `query`.
+fn search(v: &View, query: &str) -> Vec<Found> {
+    let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let has_all = |t: &str| {
+        let t = t.to_lowercase();
+        words.iter().all(|w| t.contains(w.as_str()))
+    };
+    let mut found: Vec<(u8, Found)> = Vec::new();
+    for p in 0..PAGES.len() {
+        let page = v.page(p);
+        let mut groups: Vec<(Option<usize>, String, Vec<Section>)> = vec![(None, PAGES[p].1.to_string(), page.sections)];
+        for (k, c) in page.cards.into_iter().enumerate() {
+            groups.push((Some(k), format!("{} › {}", PAGES[p].1, c.title), c.sections));
+        }
+        for (card, place, sections) in groups {
+            for r in sections.into_iter().flat_map(|s| s.rows) {
+                if matches!(r.kind, Kind::Note) {
+                    continue;
+                }
+                let exact = r.title.trim().eq_ignore_ascii_case(query.trim());
+                let rank = if exact {
+                    0
+                } else if has_all(&r.title) {
+                    2
+                } else if has_all(&format!("{} {}", r.title, r.desc)) {
+                    4
+                } else {
+                    continue;
+                };
+                found.push((rank + !r.enabled as u8, Found { page: p, card, key: r.key, icon: r.icon, title: r.title, place: place.clone() }));
+            }
+        }
+    }
+    // Stable: in page order within each rank (an exact name first, then names, then
+    // descriptions; greyed-out settings after the ones you can change).
+    found.sort_by_key(|f| f.0);
+    found.into_iter().map(|f| f.1).collect()
+}
+
+impl Settings {
+    // ------------------------------------------------------------------ values
+
+    fn view(&self) -> View<'_> {
+        View { cfg: &self.cfg, startup: self.startup, displays: &self.displays }
+    }
+
+    fn get_bool(&self, key: &str) -> bool {
+        self.view().get_bool(key)
+    }
+
+    fn get_num(&self, key: &str) -> f32 {
+        self.view().get_num(key)
+    }
+
+    fn get_text(&self, key: &str) -> String {
+        if key == "search" {
+            return self.query.clone();
+        }
+        self.view().get_text(key)
+    }
+
+    fn get_choice(&self, key: &str) -> String {
+        self.view().get_choice(key)
     }
 
     fn set_bool(&mut self, key: &str, v: bool) {
@@ -624,35 +1313,6 @@ impl Settings {
         self.save(false);
     }
 
-    fn get_num(&self, key: &str) -> f32 {
-        let c = &self.cfg;
-        match key {
-            "icon_size" => c.icon_size,
-            "preview_title_size" => c.preview_title_size,
-            "liquid_blur" => c.liquid_blur,
-            "liquid_vivid" => c.liquid_vivid,
-            "liquid_bend" => c.liquid_bend,
-            "liquid_rim" => c.liquid_rim,
-            "liquid_dark" => c.liquid_dark,
-            "magnification" => c.magnification,
-            "magnify_range" => c.magnify_range,
-            "corner_radius" => c.corner_radius,
-            "spacing" => c.spacing,
-            "bottom_margin" => c.bottom_margin,
-            "animation_ms" => c.animation_ms as f32,
-            "auto_hide_delay_ms" => c.auto_hide_delay_ms as f32,
-            "tip_delay_ms" => c.tip_delay_ms as f32,
-            "anim_speed" => c.anim_speed,
-            "popup_speed" => c.popup_speed,
-            "lamp_speed" => c.lamp_speed,
-            "preview_speed" => c.preview_speed,
-            "padding" => c.padding,
-            "background_opacity" => (crate::config::parse_color(&c.background_color, (0, 0, 0, 0x66)).3 as f32 * 100.0 / 255.0).round(),
-            k if k.starts_with("width:") => c.widget_widths.get(&k[6..]).copied().unwrap_or(WIDTH_AUTO).max(WIDTH_AUTO),
-            _ => 0.0,
-        }
-    }
-
     fn set_num(&mut self, key: &str, v: f32) {
         let c = &mut self.cfg;
         match key {
@@ -695,15 +1355,11 @@ impl Settings {
         }
     }
 
-    fn get_text(&self, key: &str) -> String {
-        match key {
-            "weather_city" => self.cfg.weather_city.clone(),
-            "stocks_symbols" => self.cfg.stocks_symbols.clone(),
-            _ => String::new(),
-        }
-    }
-
     fn set_text(&mut self, key: &str, v: &str) {
+        if key == "search" {
+            self.query = v.to_string();
+            return;
+        }
         let v = v.trim().to_string();
         match key {
             "weather_city" => self.cfg.weather_city = v,
@@ -711,47 +1367,6 @@ impl Settings {
             _ => return,
         }
         self.save(false);
-    }
-
-    fn get_choice(&self, key: &str) -> String {
-        let c = &self.cfg;
-        match key {
-            "icon_shape" => crate::gfx::IconShape::from_setting(&c.icon_shape).setting().into(),
-            "icon_style" => {
-                let st = c.effective_icon_style();
-                crate::gfx::IconStyle::ALL.iter().find(|s| s.0 == st).map_or("flat", |s| s.1).into()
-            }
-            "icon_tint" => crate::gfx::IconTint::from_setting(&c.icon_tint).setting().into(),
-            "icon_background" => preset(&TILES, if c.icon_background.trim().is_empty() { "auto" } else { &c.icon_background }),
-            "indicator_color" => preset(&MARK_COLORS, &c.indicator_color),
-            "indicator_style" => match c.indicator_style.trim().to_lowercase().as_str() {
-                "line" | "bar" => "line".into(),
-                "none" | "off" | "hidden" => "none".into(),
-                _ => "dot".into(),
-            },
-            // A colour preset is still that preset at another opacity.
-            "background" => {
-                let rgb = |v: &str| {
-                    let v = v.trim();
-                    if v.starts_with('#') { v.get(..7).unwrap_or(v).to_ascii_uppercase() } else { v.to_ascii_lowercase() }
-                };
-                BACKGROUNDS.iter().find(|b| rgb(b.2) == rgb(&c.background_color)).map_or("custom".into(), |b| b.0.to_string())
-            }
-            "border" => {
-                if crate::config::parse_color(&c.border_color, (255, 255, 255, 0x2E)).3 == 0 { "none".into() } else { preset(&OUTLINES, &c.border_color) }
-            }
-            "startup_mode" => crate::startup::mode(),
-            "icon_theme" => match c.icon_theme.trim().to_ascii_lowercase().as_str() {
-                "light" => "light".into(),
-                "dark" => "dark".into(),
-                _ => "auto".into(),
-            },
-            "display" => {
-                let d = c.display.trim().to_lowercase();
-                if d == "all" || d.parse::<usize>().is_ok_and(|n| n >= 1 && n <= self.displays.len()) { d } else { "main".into() }
-            }
-            _ => String::new(),
-        }
     }
 
     fn set_choice(&mut self, key: &str, v: &str) {
@@ -835,8 +1450,43 @@ impl Settings {
 
     // ------------------------------------------------------------------ pages
 
+    /// The search box's text as it is now (while typing in it too).
+    fn query_now(&self) -> String {
+        match &self.editing {
+            Some(("search", t)) => t.text(),
+            _ => self.query.clone(),
+        }
+    }
+
     fn sections(&self) -> Vec<Section> {
-        let mut sections = self.page_sections();
+        // Searching: what's found, instead of the page.
+        let query = self.query_now();
+        if !query.trim().is_empty() {
+            let rows: Vec<Row> = search(&self.view(), &query)
+                .into_iter()
+                .map(|f| row(f.key, f.icon, &f.title, &f.place, Kind::Jump { page: f.page, card: f.card }))
+                .collect();
+            if rows.is_empty() {
+                return vec![Section { header: None, rows: vec![row("none", "\u{E721}", "Nothing found", "Try another word, like \"blur\" or \"weather\"", Kind::Note)] }];
+            }
+            return vec![Section { header: None, rows }];
+        }
+        let page = self.view().page(self.page);
+        // A card's own page.
+        if let Some(k) = self.sub.filter(|k| *k < page.cards.len()) {
+            return page.cards.into_iter().nth(k).map(|c| c.sections).unwrap_or_default();
+        }
+        let mut sections = Vec::new();
+        if !page.cards.is_empty() {
+            let rows = page
+                .cards
+                .iter()
+                .enumerate()
+                .map(|(k, c)| row(c.switch.unwrap_or("card"), c.icon, c.title, &c.summary, Kind::Open { card: k, switch: c.switch.is_some() }))
+                .collect();
+            sections.push(Section { header: None, rows });
+        }
+        sections.extend(page.sections);
         // Every page of settings ends with a way back to how they started.
         if self.page < PAGES.len() - 1 {
             sections.push(Section {
@@ -893,14 +1543,16 @@ impl Settings {
                 c.preview_title_size = d.preview_title_size;
                 c.preview_title_bold = d.preview_title_bold;
                 c.oled_care = d.oled_care;
+                c.display = d.display.clone();
+                c.only_this_display_apps = d.only_this_display_apps;
             }
-            2 => {
+            3 => {
                 c.status_area = d.status_area;
                 c.clock_seconds = d.clock_seconds;
                 c.tip_delay_ms = d.tip_delay_ms;
                 c.hide_taskbar = d.hide_taskbar;
             }
-            3 => {
+            2 => {
                 c.magic_lamp = d.magic_lamp;
                 c.bounce_on_launch = d.bounce_on_launch;
                 c.reduce_motion = d.reduce_motion;
@@ -911,10 +1563,6 @@ impl Settings {
                 c.preview_speed = d.preview_speed;
             }
             4 => {
-                c.display = d.display;
-                c.only_this_display_apps = d.only_this_display_apps;
-            }
-            5 => {
                 c.qs_brightness = d.qs_brightness;
                 c.qs_brightness_all = d.qs_brightness_all;
                 c.qs_volume = d.qs_volume;
@@ -922,7 +1570,7 @@ impl Settings {
                 c.qs_devices = d.qs_devices;
                 c.qs_battery = d.qs_battery;
             }
-            6 => {
+            5 => {
                 c.now_playing = d.now_playing;
                 c.now_playing_art = d.now_playing_art;
                 c.now_playing_controls = d.now_playing_controls;
@@ -951,381 +1599,17 @@ impl Settings {
         self.enter_page();
     }
 
-    fn page_sections(&self) -> Vec<Section> {
-        use Kind::*;
-        let px = |min: f32, max: f32| Slider { min, max, step: 1.0, unit: " px", decimals: 0 };
-        match self.page {
-            0 => {
-                let mut backgrounds: Vec<(String, String)> = BACKGROUNDS.iter().map(|b| (b.0.to_string(), b.1.to_string())).collect();
-                if self.get_choice("background") == "custom" {
-                    backgrounds.push(("custom".into(), "Custom".into()));
-                }
-                let freeform = self.cfg.effective_icon_style() == crate::gfx::IconStyle::Freeform;
-                let glyphs = matches!(self.cfg.effective_icon_style(), crate::gfx::IconStyle::Mono | crate::gfx::IconStyle::Material);
-                let mut sections = vec![
-                    Section {
-                        header: None,
-                        rows: vec![
-                            row("icon_size", "\u{E71D}", "Icon size", "How big the app icons are", px(32.0, 96.0)),
-                            row("magnification", "\u{E71E}", "Magnification", "How much the icon under the mouse grows", Slider { min: 1.0, max: 3.0, step: 0.05, unit: "×", decimals: 2 }),
-                            row("magnify_range", "\u{E8A9}", "Magnification spread", "How many neighbouring icons grow with it", Slider { min: 1.0, max: 5.0, step: 0.25, unit: " icons", decimals: 2 }),
-                        ],
-                    },
-                    Section {
-                        header: Some("Look"),
-                        rows: vec![
-                            row(
-                                "icon_style",
-                                "\u{E7F7}",
-                                "Icon style",
-                                "How the tiles are drawn",
-                                Choice(crate::gfx::IconStyle::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
-                            ),
-                            row(
-                                "icon_theme",
-                                "\u{E793}",
-                                "Icon theme",
-                                "Draw the icons for light or dark mode, or follow Windows",
-                                Choice(vec![("auto".into(), "Follow Windows".into()), ("light".into(), "Light".into()), ("dark".into(), "Dark".into())]),
-                            ),
-                            Row {
-                                enabled: glyphs,
-                                ..row(
-                                    "icon_tint",
-                                    "\u{E2B1}",
-                                    "Glyph colour",
-                                    "For Monochrome and Material You: plain, the Windows accent colour, or each app's own colour",
-                                    Choice(crate::gfx::IconTint::ALL.iter().map(|t| (t.1.to_string(), t.2.to_string())).collect()),
-                                )
-                            },
-                            Row {
-                                enabled: !freeform,
-                                ..row(
-                                    "icon_shape",
-                                    "\u{E790}",
-                                    "Icon shape",
-                                    "Give every app icon the same outline",
-                                    Choice(crate::gfx::IconShape::ALL.iter().map(|s| (s.1.to_string(), s.2.to_string())).collect()),
-                                )
-                            },
-                            Row { enabled: !freeform, ..row("icon_background", "\u{E771}", "Tile colour", "The colour behind each icon", Choice(choices(&TILES, &self.get_choice("icon_background")))) },
-                            row(
-                                "indicator_style",
-                                "\u{E7C8}",
-                                "Running app mark",
-                                "What shows under apps that are open",
-                                Choice(vec![("dot".into(), "Dot".into()), ("line".into(), "Line".into()), ("none".into(), "None".into())]),
-                            ),
-                            Row {
-                                enabled: self.get_choice("indicator_style") != "none",
-                                ..row("indicator_color", "\u{E790}", "Mark colour", "", Choice(choices(&MARK_COLORS, &self.get_choice("indicator_color"))))
-                            },
-                            row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock. Acrylic is frosted like Windows' menus, Mica shows your wallpaper softly. Liquid glass bends what's behind it", Choice(backgrounds)),
-                            Row {
-                                enabled: self.cfg.background_blur && self.get_choice("background") != "liquid",
-                                ..row("steady_blur", "\u{E7B3}", "Steady blur", "Harbor Dock draws the blur itself, so it never flickers to see-through. The dock won't show in screenshots", Toggle)
-                            },
-                            Row {
-                                enabled: self.cfg.background_color.trim().starts_with('#'),
-                                ..row(
-                                    "background_opacity",
-                                    "\u{E706}",
-                                    "Background opacity",
-                                    "Lower lets more of what's behind the dock show through",
-                                    Slider { min: 0.0, max: 100.0, step: 1.0, unit: " %", decimals: 0 },
-                                )
-                            },
-                            row("border", "\u{E81E}", "Outline", "The thin line around the dock", Choice(choices(&OUTLINES, &self.get_choice("border")))),
-                            row("corner_radius", "\u{E81E}", "Corner roundness", "", px(0.0, 40.0)),
-                            row("padding", "\u{E740}", "Dock thickness", "Space between the icons and the dock's edge", px(0.0, 30.0)),
-                            row("spacing", "\u{E7C4}", "Space between icons", "", px(0.0, 30.0)),
-                            row("bottom_margin", "\u{E740}", "Gap below the dock", "Distance from the bottom of the screen", px(0.0, 60.0)),
-                            row("show_labels", "\u{E8EC}", "Show app names", "Show the name above the icon under the mouse", Toggle),
-                        ],
-                    },
-                ];
-                // Fine-tuning for liquid glass, while it's the chosen background.
-                if self.get_choice("background") == "liquid" {
-                    let pct = Slider { min: 0.0, max: 100.0, step: 1.0, unit: " %", decimals: 0 };
-                    sections.push(Section {
-                        header: Some("Liquid glass"),
-                        rows: vec![
-                            row("liquid_bend", "\u{E7AD}", "Edge bending", "How strongly the glass bends what's behind its edges", Slider { min: 0.0, max: 40.0, step: 1.0, unit: " px", decimals: 0 }),
-                            row("liquid_blur", "\u{E7B3}", "Blur", "0 = crystal clear", Slider { min: 0.0, max: 12.0, step: 0.2, unit: " px", decimals: 1 }),
-                            row("liquid_vivid", "\u{E790}", "Colour boost", "How vivid things behind the glass look (1 = as they are)", Slider { min: 0.5, max: 2.5, step: 0.05, unit: "×", decimals: 2 }),
-                            row("liquid_dark", "\u{E706}", "Darkness", "Darken the glass so the clock and icons stand out", Slider { min: 0.0, max: 80.0, step: 1.0, unit: " %", decimals: 0 }),
-                            row("liquid_rim", "\u{E7E6}", "Edge highlight", "How bright the light along the glass edge is", pct),
-                        ],
-                    });
-                }
-                sections
-            }
-            1 => {
-                let auto = self.cfg.auto_hide;
-                vec![
-                    Section {
-                        header: Some("Hiding"),
-                        rows: vec![
-                            row("auto_hide", "\u{E7C4}", "Automatically hide the dock", "Push the mouse to the bottom edge of the screen to bring it back", Toggle),
-                            Row { enabled: auto, ..row("smart_hide", "\u{E7C4}", "Only hide when a window is in the way", "When nothing covers the dock, it stays visible", Toggle) },
-                            Row {
-                                enabled: auto,
-                                ..row("auto_hide_delay_ms", "\u{E916}", "Hide delay", "How long to wait after the mouse leaves", Slider { min: 0.0, max: 2000.0, step: 50.0, unit: " ms", decimals: 0 })
-                            },
-                            row("hide_in_fullscreen", "\u{E740}", "Hide during full-screen apps", "Games and videos get the whole screen", Toggle),
-                        ],
-                    },
-                    Section {
-                        header: Some("Apps"),
-                        rows: vec![
-                            row("show_running_apps", "\u{E71D}", "Show open apps that aren't pinned", "They appear after a divider", Toggle),
-                            row("window_previews", "\u{E890}", "Window previews", "Rest the mouse on an open app to see each of its windows", Toggle),
-                            row("preview_title_size", "\u{E8D2}", "Preview title size", "How big window names are over the previews", Slider { min: 9.0, max: 20.0, step: 1.0, unit: " pt", decimals: 0 }),
-                            row("preview_title_bold", "\u{E8DD}", "Bold preview titles", "Window names over the previews in bold", Toggle),
-                        ],
-                    },
-                    Section {
-                        header: Some("Starting"),
-                        rows: vec![
-                            row("startup", "\u{E7E8}", "Start with Windows", "Open Harbor Dock when you sign in", Toggle),
-                            Row {
-                                enabled: self.startup,
-                                ..row(
-                                    "startup_mode",
-                                    "\u{E945}",
-                                    "How it starts",
-                                    crate::startup::MODES.iter().find(|m| m.0 == crate::startup::mode()).map_or("", |m| m.3),
-                                    Choice(crate::startup::MODES.iter().map(|m| (m.0.to_string(), m.1.to_string())).collect()),
-                                )
-                            },
-                            row(
-                                "startup_tips",
-                                "\u{E946}",
-                                "About the ways to start",
-                                "Normal starts with your other startup apps. Early starts first, without their wait. Service starts the dock the moment you sign in, before anything else. Early and Service may show a Windows prompt asking for your OK.",
-                                Note,
-                            ),
-                        ],
-                    },
-                    Section {
-                        header: Some("Screen"),
-                        rows: vec![row(
-                            "oled_care",
-                            "\u{E7F4}",
-                            "OLED care",
-                            "The dock drifts a few pixels every couple of minutes and dims when you're away, so it can't burn into an OLED screen",
-                            Toggle,
-                        )],
-                    },
-                ]
-            }
-            2 => vec![
-                Section {
-                    header: None,
-                    rows: vec![
-                        row("status_area", "\u{E823}", "Show clock and tray icons", "Time, date, tray icons, network, sound and battery at the right end of the dock", Toggle),
-                        row("clock_seconds", "\u{E916}", "Show seconds", "The clock shows seconds too", Toggle),
-                        row("tip_delay_ms", "\u{E823}", "Label delay", "How long to rest the mouse on the clock or a tray icon before its label shows", Slider { min: 0.0, max: 2000.0, step: 50.0, unit: " ms", decimals: 0 }),
-                        row("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "It comes back when you quit Harbor Dock", Toggle),
-                    ],
-                },
-                Section {
-                    header: Some("Tips"),
-                    rows: vec![row(
-                        "tips",
-                        "\u{E946}",
-                        "Using the clock and tray",
-                        "Click the clock for notifications and the calendar. Click the network or volume icons for Quick Settings, or scroll over them to change the volume. Right-click either one for more.",
-                        Note,
-                    )],
-                },
-            ],
-            3 => {
-                let reduce = self.cfg.reduce_motion;
-                let speed = Slider { min: 50.0, max: 200.0, step: 5.0, unit: " %", decimals: 0 };
-                vec![
-                    Section {
-                        header: None,
-                        rows: vec![
-                            Row {
-                                enabled: !reduce,
-                                ..row("magic_lamp", "\u{E945}", "Magic-lamp minimize", "Windows pour into their dock icon when minimized, and back out when restored", Toggle)
-                            },
-                            Row { enabled: !reduce, ..row("bounce_on_launch", "\u{E768}", "Bounce when opening an app", "", Toggle) },
-                            row("reduce_motion", "\u{E7B3}", "Reduce motion", "Short fades instead of big moves: pop-ups fade in place, no magic lamp, no bouncing", Toggle),
-                        ],
-                    },
-                    Section {
-                        header: Some("Speed"),
-                        rows: vec![
-                            row("anim_speed", "\u{EC4A}", "Overall speed", "Every animation at once. Higher is faster: 200 % takes half the time", speed.clone()),
-                            row("animation_ms", "\u{E916}", "Dock icons", "How long icons take to grow, slide and settle. Lower is snappier, 0 turns it off", Slider { min: 0.0, max: 400.0, step: 10.0, unit: " ms", decimals: 0 }),
-                            row("popup_speed", "\u{E8A7}", "Pop-ups", "Quick Settings, the calendar and menus opening and closing", speed.clone()),
-                            Row { enabled: !reduce && self.cfg.magic_lamp, ..row("lamp_speed", "\u{E945}", "Magic lamp", "Windows minimizing into the dock and coming back", speed.clone()) },
-                            row("preview_speed", "\u{E890}", "Window previews", "Previews opening, closing and gliding between apps", speed),
-                        ],
-                    },
-                ]
-            }
-            4 => {
-                let mut options = vec![("main".to_string(), "Main display".to_string()), ("all".to_string(), "All displays".to_string())];
-                for (i, name) in self.displays.iter().enumerate() {
-                    options.push(((i + 1).to_string(), name.clone()));
-                }
-                let all = self.get_choice("display") == "all" && self.displays.len() > 1;
-                vec![Section {
-                    header: None,
-                    rows: vec![
-                        row("display", "\u{E7F4}", "Show the dock on", "", Choice(options)),
-                        Row { enabled: all, ..row("only_this_display_apps", "\u{E7F4}", "Each dock shows only apps on its display", "With the dock on all displays", Toggle) },
-                    ],
-                }]
-            }
-            5 => {
-                let bright = self.cfg.qs_brightness;
-                let sound = self.cfg.qs_volume || self.cfg.qs_mic;
-                vec![
-                    Section {
-                        header: Some("Sliders"),
-                        rows: vec![
-                            row("qs_brightness", "\u{E706}", "Brightness", "For screens whose brightness can be set from Windows", Toggle),
-                            Row { enabled: bright, ..row("qs_brightness_all", "\u{E7F4}", "A slider for every display", "Off: only the display Quick Settings opens on", Toggle) },
-                            row("qs_volume", "\u{E995}", "Volume", "", Toggle),
-                            row("qs_mic", "\u{E720}", "Microphone", "Its level; click its icon to mute it", Toggle),
-                            Row { enabled: sound, ..row("qs_devices", "\u{E76C}", "Choose the sound device", "An arrow by the volume and microphone sliders to pick the speakers or microphone", Toggle) },
-                        ],
-                    },
-                    Section {
-                        header: Some("Bottom bar"),
-                        rows: vec![row("qs_battery", "\u{EBA7}", "Battery", "On PCs with a battery", Toggle)],
-                    },
-                    Section {
-                        header: Some("Tips"),
-                        rows: vec![row(
-                            "qs_tips",
-                            "\u{E946}",
-                            "Choosing the tiles",
-                            "Click the pencil at the bottom of Quick Settings to add or take away tiles. Drag a tile to move it.",
-                            Note,
-                        )],
-                    },
-                ]
-            }
-            6 => {
-                let c = &self.cfg;
-                let width = |key: &'static str| row(key, "\u{E9A6}", "Width", "Or drag its outer edge on the dock. All the way left: Auto (fits what it shows)", Slider { min: WIDTH_AUTO, max: 520.0, step: 10.0, unit: " px", decimals: 0 });
-                let sub = |on: bool, r: Row| Row { enabled: on, ..r };
-                vec![
-                    Section {
-                        header: Some("Now playing"),
-                        rows: vec![
-                            row("now_playing", "\u{E8D6}", "Show what's playing", "The song from any music app (Spotify, a browser, Apple Music…) on the dock", Toggle),
-                            sub(c.now_playing, row("now_playing_art", "\u{EB9F}", "Album art", "The cover next to the song", Toggle)),
-                            sub(c.now_playing, row("now_playing_app_icon", "\u{ECAA}", "App logo", "A small logo of the app that's playing, on the cover", Toggle)),
-                            sub(c.now_playing, row("now_playing_controls", "\u{E768}", "Play buttons", "Previous, play/pause and next", Toggle)),
-                            sub(c.now_playing, row("now_playing_bar", "\u{E9D2}", "Progress bar", "A thin bar showing how far through the song it is", Toggle)),
-                            sub(c.now_playing, row("now_playing_paused", "\u{E769}", "Keep it when paused", "Off: it goes away when the music stops", Toggle)),
-                            sub(c.now_playing, width("width:music")),
-                        ],
-                    },
-                    Section {
-                        header: Some("Weather"),
-                        rows: vec![
-                            row("weather", "\u{E9CA}", "Show the weather", "The temperature and sky where you are", Toggle),
-                            sub(c.weather, row("weather_city", "\u{E707}", "City", "Where to show the weather for", Text("Type a city, like London"))),
-                            sub(c.weather, row("weather_fahrenheit", "\u{E9CA}", "Fahrenheit", "Off: Celsius", Toggle)),
-                            sub(c.weather, width("width:weather")),
-                        ],
-                    },
-                    Section {
-                        header: Some("Resources"),
-                        rows: vec![
-                            row("resources", "\u{E9D9}", "Show resources", "How busy your PC is", Toggle),
-                            sub(c.resources, row("resources_cpu", "\u{E950}", "Processor", "CPU use", Toggle)),
-                            sub(c.resources, row("resources_memory", "\u{E964}", "Memory", "How much memory is in use", Toggle)),
-                            sub(c.resources, row("resources_gpu", "\u{E7F4}", "Graphics", "GPU use", Toggle)),
-                            sub(c.resources, row("resources_network", "\u{E839}", "Network", "Download and upload speed", Toggle)),
-                            sub(c.resources, width("width:resources")),
-                        ],
-                    },
-                    Section {
-                        header: Some("Stocks"),
-                        rows: vec![
-                            row("stocks", "\u{E9D2}", "Show stocks", "Prices and how much they moved today", Toggle),
-                            sub(c.stocks, row("stocks_symbols", "\u{E8EC}", "Symbols", "Separated by commas", Text("AAPL, MSFT"))),
-                            sub(c.stocks, width("width:stocks")),
-                        ],
-                    },
-                    Section {
-                        header: Some("BatteryHub"),
-                        rows: vec![
-                            row("battery_hub", "\u{E83F}", "Show device batteries", "Your wireless keyboard, mouse and headset, from the BatteryHub app", Toggle),
-                            sub(c.battery_hub, width("width:battery")),
-                        ],
-                    },
-                    Section {
-                        header: Some("Steam"),
-                        rows: vec![
-                            row("steam_downloads", "\u{E896}", "Show Steam downloads", "Only while a game downloads or updates", Toggle),
-                            sub(c.steam_downloads, width("width:steam")),
-                        ],
-                    },
-                    Section {
-                        header: Some("Tips"),
-                        rows: vec![
-                            row(
-                                "widgets_tips",
-                                "\u{E946}",
-                                "Moving and sizing widgets",
-                                "Drag a widget on the dock to move it to either side of the apps. Drag its outer edge to make it wider or narrower. Right-click it for its options.",
-                                Note,
-                            ),
-                            row(
-                                "widgets_tips2",
-                                "\u{E946}",
-                                "Using Now playing",
-                                "Click the song to go to the app that's playing it. It works with any app that shows in Windows' own media controls.",
-                                Note,
-                            ),
-                        ],
-                    },
-                ]
-            }
-            _ => vec![
-                Section {
-                    header: None,
-                    rows: vec![row("about", "\u{E946}", &format!("Harbor Dock {}", env!("CARGO_PKG_VERSION")), "A lightweight macOS-style dock for Windows", Note)],
-                },
-                Section {
-                    header: Some("Updates"),
-                    rows: vec![
-                        row(
-                            "auto_update",
-                            "\u{E896}",
-                            "Automatic updates",
-                            "Download new versions in the background and switch over when you're away from the PC",
-                            Toggle,
-                        ),
-                        row("check_update", "\u{E895}", "Check for updates", &crate::update::status_text(), Button("Check now")),
-                    ],
-                },
-                Section {
-                    header: Some("More"),
-                    rows: vec![
-                        row("setup", "\u{E8FC}", "Run setup again", "The short guide from the first start: look, taskbar and extras", Button("Open")),
-                        row("open_file", "\u{E8E5}", "Settings file", "Every option, including your pinned apps, is in config.json", Button("Open")),
-                        row("quit", "\u{E7E8}", "Quit Harbor Dock", "The Windows taskbar comes back", Button("Quit")),
-                    ],
-                },
-            ],
-        }
-    }
-
     // ------------------------------------------------------------------ layout
+
+    /// The search box, above the pages.
+    fn search_rect(&self) -> D2D_RECT_F {
+        let s = self.s;
+        rect(10.0 * s, 10.0 * s, NAV_W * s - 10.0 * s, 42.0 * s)
+    }
 
     fn nav_rect(&self, i: usize) -> D2D_RECT_F {
         let s = self.s;
-        let top = 8.0 * s + i as f32 * 40.0 * s;
+        let top =  56.0 * s + i as f32 * 40.0 * s;
         rect(6.0 * s, top, NAV_W * s - 6.0 * s, top + 36.0 * s)
     }
 
@@ -1399,6 +1683,8 @@ impl Settings {
                     Kind::Button(_) => 140.0,
                     Kind::Text(_) => 240.0,
                     Kind::Note => 0.0,
+                    Kind::Open { switch, .. } => if switch { 110.0 + 28.0 } else { 28.0 },
+                    Kind::Jump { .. } => 28.0,
                 } * s;
                 let text_w = card_w - 58.0 * s - 16.0 * s - ctl_w - if ctl_w > 0.0 { 24.0 * s } else { 0.0 };
                 let title_h = self.measure(&r.title, &fonts.body, text_w);
@@ -1414,12 +1700,15 @@ impl Settings {
                     Kind::Text(_) => rect(xr - 240.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
                     Kind::Button(_) => rect(xr - 120.0 * s, cy - 16.0 * s, xr, cy + 16.0 * s),
                     Kind::Note => rect(0.0, 0.0, 0.0, 0.0),
+                    Kind::Open { switch, .. } => if switch { rect(xr - 138.0 * s, cy - 16.0 * s, xr - 28.0 * s, cy + 16.0 * s) } else { rect(xr - 28.0 * s, cy, xr - 28.0 * s, cy) },
+                    Kind::Jump { .. } => rect(xr - 28.0 * s, cy, xr - 28.0 * s, cy),
                 };
                 placed.push(Placed { row: r, card, ctl, title_h, desc_h });
                 y += card_h + 4.0 * s;
             }
         }
         self.placed = placed;
+        self.crumb = self.find_breadcrumb();
         self.headers = headers;
         self.content_h = y + 36.0 * s;
         self.max_scroll = (self.content_h - self.h).max(0.0);
@@ -1453,15 +1742,46 @@ impl Settings {
         self.scroll_to = v;
     }
 
+    /// On a card's own page: the card's name, and how wide the page's name before it is.
+    fn find_breadcrumb(&self) -> Option<(&'static str, f32)> {
+        if !self.query_now().trim().is_empty() {
+            return None;
+        }
+        let k = self.sub?;
+        let title = self.view().page(self.page).cards.get(k)?.title;
+        let f = self.fonts.as_ref()?;
+        Some((title, self.text_width(PAGES[self.page].1, &f.title)))
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let s = self.s;
         if x < NAV_W * s {
+            if inside(&self.search_rect(), x, y) {
+                return Some(Hit::Search);
+            }
             return (0..PAGES.len()).find(|&i| inside(&self.nav_rect(i), x, y)).map(Hit::Nav);
+        }
+        if let Some((_, parent_w)) = self.crumb {
+            let left = NAV_W * s + 40.0 * s;
+            let back = shifted(&rect(left, 28.0 * s, left + 48.0 * s + parent_w, 68.0 * s), -self.scroll + self.entrance(0).0);
+            if inside(&back, x, y) && self.entrance_x(0).abs() < 1.0 {
+                return Some(Hit::Back);
+            }
         }
         self.placed.iter().enumerate().find_map(|(i, p)| {
             let (entrance_y, opacity) = self.entrance(i + 1);
-            if opacity <= 0.0 || !p.row.enabled || matches!(p.row.kind, Kind::Note) {
+            if opacity <= 0.0 || !p.row.enabled || matches!(p.row.kind, Kind::Note) || self.entrance_x(i + 1).abs() >= 1.0 {
                 return None;
+            }
+            if matches!(p.row.kind, Kind::Jump { .. }) {
+                return inside(&shifted(&p.card, -self.scroll + entrance_y), x, y).then_some(Hit::Open(i));
+            }
+            // A card: its switch switches, anywhere else on it opens its page.
+            if let Kind::Open { switch, .. } = p.row.kind {
+                if switch && inside(&shifted(&p.ctl, -self.scroll + entrance_y), x, y) {
+                    return Some(Hit::Row(i));
+                }
+                return inside(&shifted(&p.card, -self.scroll + entrance_y), x, y).then_some(Hit::Open(i));
             }
             let mut r = shifted(&p.ctl, -self.scroll + entrance_y);
             if matches!(p.row.kind, Kind::Slider { .. }) {
@@ -1519,6 +1839,73 @@ impl Settings {
         }
     }
 
+    /// Shows page `page`, or its card `sub`'s own page, coming in from `slide` (see
+    /// [`Settings::slide`]). Back from a card's page, the page is scrolled where it was.
+    fn go(&mut self, page: usize, sub: Option<usize>, slide: f32) {
+        self.commit_text();
+        // A slider or the scroll bar held: let go of it first (its row is about to go).
+        if self.dragging.take().is_some() || self.bar_drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.save(false);
+        }
+        // From search results there's no page scroll to come back to.
+        let searched = !self.query.is_empty();
+        self.query.clear();
+        let same = page == self.page;
+        let y = if same && sub.is_none() && self.sub.is_some() { self.parent_scroll } else { 0.0 };
+        self.parent_scroll = if same && sub.is_some() && self.sub.is_none() && !searched { self.scroll_to } else if searched { 0.0 } else if sub.is_some() { self.parent_scroll } else { 0.0 };
+        self.page = page;
+        self.sub = sub;
+        self.slide = slide;
+        self.scroll = y;
+        self.scroll_to = y;
+        self.hover = None;
+        self.pressed = None;
+        self.glows.retain(|g| matches!(g.0, Hit::Nav(_)));
+        self.enter_page();
+        self.start_anim();
+    }
+
+    /// A search result was clicked: show setting `key` where it lives, lit up for a moment.
+    fn jump(&mut self, page: usize, card: Option<usize>, key: &'static str) {
+        self.go(page, card, 0.0);
+        self.draw();
+        if let Some(p) = self.placed.iter().find(|p| p.row.key == key) {
+            // Only as far as it takes to show it (the title and back arrow stay in view if they can).
+            let y = (p.card.bottom + 24.0 * self.s - self.h).clamp(0.0, self.max_scroll);
+            self.scroll = y;
+            self.scroll_to = y;
+        }
+        self.flash = Some((key, Instant::now()));
+        self.start_anim();
+    }
+
+    /// Empties the search box (the page shows again). False if it was empty.
+    fn clear_search(&mut self) -> bool {
+        if self.query.is_empty() {
+            return false;
+        }
+        self.pressed = None;
+        self.query.clear();
+        self.scroll = 0.0;
+        self.scroll_to = 0.0;
+        self.hover = None;
+        self.draw();
+        true
+    }
+
+    /// Back from a card's own page to the page it's on.
+    fn back(&mut self) -> bool {
+        if self.sub.is_none() {
+            return false;
+        }
+        self.go(self.page, None, -1.0);
+        self.draw();
+        true
+    }
+
     /// The page on show comes in: its title and cards slide up and fade in, one after another.
     fn enter_page(&mut self) {
         if self.cfg.animation_ms > 0 {
@@ -1530,11 +1917,23 @@ impl Settings {
     /// How far card `i` (0 = the page title) has come in: (how far below its place it still
     /// is, in pixels; how opaque it is).
     fn entrance(&self, i: usize) -> (f32, f32) {
-        let Some(t0) = self.entered else { return (0.0, 1.0) };
+        let e = self.entered_by(i);
+        // Sideways pages come in level.
+        let rise = if self.slide == 0.0 { (1.0 - e) * 28.0 * self.s } else { 0.0 };
+        (rise, e)
+    }
+
+    /// How far card `i` still is to the side of its place, sliding in (pixels).
+    fn entrance_x(&self, i: usize) -> f32 {
+        (1.0 - self.entered_by(i)) * 48.0 * self.s * self.slide
+    }
+
+    /// How far card `i` has come in, eased (0..1).
+    fn entered_by(&self, i: usize) -> f32 {
+        let Some(t0) = self.entered else { return 1.0 };
         let ms = t0.elapsed().as_secs_f32() * 1000.0 - (i.min(12) as f32) * ENTER_STAGGER_MS;
         let p = (ms / ENTER_MS).clamp(0.0, 1.0);
-        let e = 1.0 - (1.0 - p).powi(3);
-        ((1.0 - e) * 28.0 * self.s, e)
+        1.0 - (1.0 - p).powi(3)
     }
 
     /// How lit the hover highlight of `hit` is (0..1), fading in and out.
@@ -1610,19 +2009,71 @@ impl Settings {
         }
     }
 
+    /// A click in the search box: type there, the caret at the end.
+    fn click_search(&mut self, x: f32) {
+        if !matches!(self.editing, Some(("search", _))) {
+            self.commit_text();
+            let mut t = crate::textedit::TextEdit::new(&self.query);
+            t.end(false);
+            self.editing = Some(("search", t));
+            unsafe {
+                let _ = SetFocus(self.hwnd);
+            }
+        }
+        // Already typing there: the caret goes where it was clicked (as the box draws it).
+        let s = self.s;
+        let r = self.search_rect();
+        let Some(f) = self.fonts.as_ref() else { return };
+        let Some(("search", t)) = self.editing.as_ref() else { return };
+        let room = r.right - r.left - 48.0 * s;
+        let shift = (self.text_width(&t.before(t.caret()), &f.body) - room).max(0.0);
+        let x_of = |a: usize| r.left + 10.0 * s - shift + self.text_width(&t.before(a), &f.body);
+        // The first place at or past the click, by halving (each place is measured once).
+        let (mut lo, mut hi) = (0usize, t.text().chars().count());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if x_of(mid) < x {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let at = if lo > 0 && (x - x_of(lo - 1)).abs() <= (x_of(lo) - x).abs() { lo - 1 } else { lo };
+        let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        if let Some((_, t)) = self.editing.as_mut() {
+            t.place(at, extend);
+        }
+    }
+
     /// A typed character (WM_CHAR) while a text box has the caret. False if none has it.
     fn on_char(&mut self, c: u32) -> bool {
         let hwnd = self.hwnd;
-        let Some((_, t)) = self.editing.as_mut() else { return false };
+        let Some((key, t)) = self.editing.as_mut() else { return false };
+        let searching = *key == "search";
         match c {
             0x08 => t.backspace(),
+            0x0D if searching => {
+                // Enter in the search box: go to the best match (nothing found: keep typing).
+                let q = t.text();
+                if let Some(f) = search(&self.view(), &q).into_iter().next() {
+                    self.commit_text();
+                    self.jump(f.page, f.card, f.key);
+                }
+                self.draw();
+                return true;
+            }
             0x0D => {
                 self.commit_text();
                 return true;
             }
             0x1B => {
-                // Esc: leave it as it was.
+                // Esc: leave it as it was (the search box: empty it).
                 self.editing = None;
+                if searching {
+                    self.query.clear();
+                    self.scroll = 0.0;
+                    self.scroll_to = 0.0;
+                }
             }
             0x01 => t.select_all(),
             0x03 => {
@@ -1650,6 +2101,12 @@ impl Settings {
             }
             _ => return true,
         }
+        // What's found changes as you type: start from the top.
+        if searching {
+            self.scroll = 0.0;
+            self.scroll_to = 0.0;
+            self.hover = None;
+        }
         self.draw();
         true
     }
@@ -1657,13 +2114,22 @@ impl Settings {
     /// A key (WM_KEYDOWN) while a text box has the caret: arrows, Home, End, Delete.
     fn on_key(&mut self, vk: u16) -> bool {
         let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-        let Some((_, t)) = self.editing.as_mut() else { return false };
+        let Some((key, t)) = self.editing.as_mut() else { return false };
+        let searching = *key == "search";
         match VIRTUAL_KEY(vk) {
             VK_LEFT => t.left(extend),
             VK_RIGHT => t.right(extend),
             VK_HOME => t.home(extend),
             VK_END => t.end(extend),
-            VK_DELETE => t.delete(),
+            VK_DELETE => {
+                t.delete();
+                // What's found changes: start from the top.
+                if searching {
+                    self.scroll = 0.0;
+                    self.scroll_to = 0.0;
+                    self.hover = None;
+                }
+            }
             _ => return false,
         }
         self.draw();
@@ -1688,6 +2154,7 @@ impl Settings {
         self.pressed = self.hit(x, y);
         match self.pressed {
             Some(Hit::Row(i)) if matches!(self.placed[i].row.kind, Kind::Text(_)) => self.click_text(i, x),
+            Some(Hit::Search) => self.click_search(x),
             _ => self.commit_text(),
         }
         if let Some(Hit::Row(i)) = self.pressed {
@@ -1724,19 +2191,23 @@ impl Settings {
         let mut action = None;
         if pressed.is_some() && pressed == self.hit(x, y) {
             match pressed {
-                Some(Hit::Nav(i)) if i != self.page => {
-                    self.page = i;
-                    self.scroll = 0.0;
-                    self.scroll_to = 0.0;
+                Some(Hit::Nav(i)) if i != self.page || self.sub.is_some() || !self.query.is_empty() => {
+                    self.go(i, None, 0.0);
                     self.hover = Some(Hit::Nav(i));
-                    self.glows.retain(|g| matches!(g.0, Hit::Nav(_)));
-                    self.enter_page();
-                    self.start_anim();
+                }
+                Some(Hit::Open(i)) => match self.placed[i].row.kind {
+                    Kind::Open { card, .. } => self.go(self.page, Some(card), 1.0),
+                    Kind::Jump { page, card } => self.jump(page, card, self.placed[i].row.key),
+                    _ => {}
+                },
+                Some(Hit::Search) => {}
+                Some(Hit::Back) => {
+                    self.back();
                 }
                 Some(Hit::Row(i)) => {
                     let (key, kind, ctl) = (self.placed[i].row.key, self.placed[i].row.kind.clone(), self.placed[i].ctl);
                     match kind {
-                        Kind::Toggle => {
+                        Kind::Toggle | Kind::Open { switch: true, .. } => {
                             let was = self.get_bool(key);
                             if !self.knobs.iter().any(|k| k.0 == key) {
                                 self.knobs.push((key, was as u8 as f32));
@@ -1836,6 +2307,14 @@ impl Settings {
         }
         let hover = self.hover;
         self.glows.retain(|g| g.1 > 0.0 || Some(g.0) == hover);
+        // A setting found by search, lit up.
+        if let Some((_, t0)) = self.flash {
+            if t0.elapsed().as_secs_f32() * 1000.0 >= FLASH_MS {
+                self.flash = None;
+            } else {
+                busy = true;
+            }
+        }
         // The page coming in.
         if let Some(t0) = self.entered {
             let total = ENTER_MS + 12.0 * ENTER_STAGGER_MS;
@@ -1914,8 +2393,50 @@ impl Settings {
                 let centre = DWRITE_TEXT_ALIGNMENT_CENTER;
                 let trail = DWRITE_TEXT_ALIGNMENT_TRAILING;
 
+                // The search box, like Windows Settings' "Find a setting".
+                {
+                    let r = self.search_rect();
+                    let typing = match &self.editing {
+                        Some(("search", t)) => Some(t),
+                        _ => None,
+                    };
+                    fill_rr(r, 4.0 * s, pal.ctl, 1.0)?;
+                    if typing.is_none() {
+                        fill_rr(r, 4.0 * s, pal.subtle, self.glow(Hit::Search) * 0.6)?;
+                    }
+                    stroke_rr(r, 4.0 * s, pal.ctl_stroke, 1.0)?;
+                    if typing.is_some() {
+                        fill_rr(rect(r.left + 1.0 * s, r.bottom - 2.0 * s, r.right - 1.0 * s, r.bottom), 1.0 * s, pal.accent, 1.0)?;
+                    }
+                    text("\u{E721}", &f.chevron, rect(r.right - 34.0 * s, r.top, r.right - 8.0 * s, r.bottom), pal.text2, 1.0, centre, true)?;
+                    let inner = rect(r.left + 8.0 * s, r.top + 2.0 * s, r.right - 36.0 * s, r.bottom - 2.0 * s);
+                    let fmt = &f.body;
+                    let room = inner.right - inner.left - 4.0 * s;
+                    let shift = typing.map_or(0.0, |t| (self.text_width(&t.before(t.caret()), fmt) - room).max(0.0));
+                    let x0 = r.left + 10.0 * s - shift;
+                    let cy = (r.top + r.bottom) / 2.0;
+                    ctx.PushAxisAlignedClip(&inner, D2D1_ANTIALIAS_MODE_ALIASED);
+                    if let Some(t) = typing {
+                        let (sa, sb) = t.selection();
+                        if sa != sb {
+                            let (xa, xb) = (x0 + self.text_width(&t.before(sa), fmt), x0 + self.text_width(&t.before(sb), fmt));
+                            fill_rr(rect(xa, cy - 10.0 * s, xb, cy + 10.0 * s), 2.0 * s, pal.accent, 0.45)?;
+                        }
+                    }
+                    let value = self.query_now();
+                    let (shown, colour) = if value.is_empty() && typing.is_none() { ("Find a setting".to_string(), pal.text2) } else { (value, pal.text) };
+                    fmt.SetTextAlignment(lead)?;
+                    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    ctx.DrawText(&wide(&shown), fmt, &rect(x0, r.top, x0 + 10_000.0, r.bottom), &brush(colour, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    if let Some(t) = typing {
+                        let cx = (x0 + self.text_width(&t.before(t.caret()), fmt)).round();
+                        fill_rr(rect(cx, cy - 9.0 * s, cx + (1.5 * s).max(1.0), cy + 9.0 * s), 0.0, pal.text, 1.0)?;
+                    }
+                    ctx.PopAxisAlignedClip();
+                }
                 // Navigation pane, straight on the Mica.
-                for (i, (icon, name)) in PAGES.iter().enumerate() {
+                for (i, (icon, name, colour)) in PAGES.iter().enumerate() {
                     let r = self.nav_rect(i);
                     // The hover highlight fades in and out; the page on show keeps it.
                     let lit = if i == self.page { 1.0 } else { self.glow(Hit::Nav(i)) };
@@ -1925,7 +2446,11 @@ impl Settings {
                     }
                     // Pressed: the icon nudges in, like WinUI's.
                     let nudge = if self.pressed == Some(Hit::Nav(i)) { 2.0 * s } else { 0.0 };
-                    text(icon, &f.nav_icon, rect(r.left + 12.0 * s + nudge, r.top, r.left + 36.0 * s + nudge, r.bottom), pal.text, 1.0, centre, true)?;
+                    // The icon, white on a small square in the page's own colour (like Windows 11's).
+                    let (cx, cy) = (r.left + 24.0 * s + nudge, (r.top + r.bottom) / 2.0);
+                    let tile = rect(cx - 13.0 * s, cy - 13.0 * s, cx + 13.0 * s, cy + 13.0 * s);
+                    fill_rr(tile, 6.0 * s, rgba(colour.0, colour.1, colour.2, 1.0), 1.0)?;
+                    text(icon, &f.nav_icon, tile, rgba(1.0, 1.0, 1.0, 1.0), 1.0, centre, true)?;
                     text(name, &f.body, rect(r.left + 48.0 * s, r.top, r.right, r.bottom), pal.text, 1.0, lead, true)?;
                 }
                 // The selection pill stretches while it glides to another page, and settles back.
@@ -1944,15 +2469,41 @@ impl Settings {
                 let dy = -self.scroll;
                 let left = nav_w + 40.0 * s;
                 let (ty0, ta) = self.entrance(0);
-                text(PAGES[self.page].1, &f.title, rect(left, 28.0 * s + dy + ty0, self.w, 68.0 * s + dy + ty0), pal.text, ta, lead, true)?;
+                // Sliding in sideways (a card's page opening, or back from one).
+                let slide_to = |i: usize| ctx.SetTransform(&Matrix3x2::translation(off.x as f32 + self.entrance_x(i), off.y as f32));
+                slide_to(0);
+                let (t0, t1) = (28.0 * s + dy + ty0, 68.0 * s + dy + ty0);
+                match self.crumb {
+                    // On a card's own page: a back arrow, then "Page › Card".
+                    Some((child, parent_w)) => {
+                        let lit = self.glow(Hit::Back);
+                        let arrow = rect(left, t0 + 2.0 * s, left + 36.0 * s, t1 - 2.0 * s);
+                        if lit > 0.0 {
+                            let c = if self.pressed == Some(Hit::Back) { pal.subtle_press } else { pal.subtle };
+                            fill_rr(arrow, 4.0 * s, c, lit * ta)?;
+                        }
+                        text("\u{E72B}", &f.nav_icon, arrow, pal.text, ta, centre, true)?;
+                        let x = left + 48.0 * s;
+                        text(PAGES[self.page].1, &f.title, rect(x, t0, x + parent_w + 4.0 * s, t1), if lit > 0.5 { pal.text } else { pal.text2 }, ta, lead, true)?;
+                        let x = x + parent_w;
+                        text("\u{E76C}", &f.nav_icon, rect(x + 6.0 * s, t0 + 4.0 * s, x + 34.0 * s, t1), pal.text2, ta, centre, true)?;
+                        text(child, &f.title, rect(x + 40.0 * s, t0, self.w, t1), pal.text, ta, lead, true)?;
+                    }
+                    None => {
+                        let title = if self.query_now().trim().is_empty() { PAGES[self.page].1 } else { "Search results" };
+                        text(title, &f.title, rect(left, t0, self.w, t1), pal.text, ta, lead, true)?
+                    }
+                }
                 for (hd, y) in &self.headers {
                     // A section header comes in with the card under it.
                     let below = self.placed.iter().position(|p| p.card.top > *y).unwrap_or(self.placed.len());
+                    slide_to(below + 1);
                     let (hy, ha) = self.entrance(below + 1);
                     text(hd, &f.section, rect(left, y + dy + hy, self.w, y + 20.0 * s + dy + hy), pal.text, ha, lead, false)?;
                 }
                 for (i, p) in self.placed.iter().enumerate() {
                     let (ey, ea) = self.entrance(i + 1);
+                    slide_to(i + 1);
                     let card = shifted(&p.card, dy + ey);
                     if card.bottom < 0.0 || card.top > self.h {
                         continue;
@@ -1960,11 +2511,18 @@ impl Settings {
                     let a = if p.row.enabled { 1.0 } else { 0.4 } * ea;
                     fill_rr(card, 4.0 * s, pal.card, ea)?;
                     // Cards you can use light up softly under the mouse.
-                    let g = if p.row.enabled && !matches!(p.row.kind, Kind::Note) { self.glow(Hit::Row(i)) } else { 0.0 };
-                    if g > 0.0 {
+                    let g = if p.row.enabled && !matches!(p.row.kind, Kind::Note) { self.glow(Hit::Row(i)).max(self.glow(Hit::Open(i))) } else { 0.0 };
+                    if self.pressed == Some(Hit::Open(i)) {
+                        fill_rr(card, 4.0 * s, pal.subtle_press, ea)?;
+                    } else if g > 0.0 {
                         fill_rr(card, 4.0 * s, pal.subtle, g * 0.7 * ea)?;
                     }
                     stroke_rr(card, 4.0 * s, pal.card_stroke, ea)?;
+                    // Just found by search: lit up in the accent colour, then fading.
+                    if let Some(lit) = self.flash.filter(|f| f.0 == p.row.key).map(|f| 1.0 - ((f.1.elapsed().as_secs_f32() * 1000.0 - FLASH_MS / 2.0) / (FLASH_MS / 2.0)).clamp(0.0, 1.0)) {
+                        fill_rr(card, 4.0 * s, pal.accent, 0.14 * lit * ea)?;
+                        stroke_rr(card, 4.0 * s, pal.accent, lit * ea)?;
+                    }
                     text(p.row.icon, &f.card_icon, rect(card.left + 14.0 * s, card.top, card.left + 44.0 * s, card.bottom), pal.text, a, centre, true)?;
                     let ctl = shifted(&p.ctl, dy + ey);
                     let text_right = if matches!(p.row.kind, Kind::Note) { card.right - 16.0 * s } else { ctl.left - 24.0 * s };
@@ -1981,8 +2539,12 @@ impl Settings {
                     }
                     let pressed = self.pressed == Some(Hit::Row(i));
                     let cy = (ctl.top + ctl.bottom) / 2.0;
+                    // A card that opens its own page: an arrow at its right end.
+                    if matches!(p.row.kind, Kind::Open { .. } | Kind::Jump { .. }) {
+                        text("\u{E76C}", &f.chevron, rect(card.right - 40.0 * s, card.top, card.right - 16.0 * s, card.bottom), pal.text2, a, centre, true)?;
+                    }
                     match &p.row.kind {
-                        Kind::Toggle => {
+                        Kind::Toggle | Kind::Open { switch: true, .. } => {
                             let on = self.get_bool(p.row.key);
                             let t = self.knob(p.row.key);
                             let sw = rect(ctl.right - 40.0 * s, cy - 10.0 * s, ctl.right, cy + 10.0 * s);
@@ -2091,9 +2653,10 @@ impl Settings {
                             stroke_rr(ctl, 4.0 * s, pal.ctl_stroke, a)?;
                             text(label, &f.body, ctl, if pressed { pal.text2 } else { pal.text }, a, centre, true)?;
                         }
-                        Kind::Note => {}
+                        Kind::Note | Kind::Open { .. } | Kind::Jump { .. } => {}
                     }
                 }
+                ctx.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32));
                 // A slim scroll bar when the page is taller than the window.
                 // Thin until the mouse is near it, then wide enough to grab (like Windows 11's).
                 if let Some((y, bar, _)) = self.bar() {
@@ -2191,7 +2754,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if with(|s| s.on_key(wp.0 as u16)) == Some(true) {
                     return LRESULT(0);
                 }
+                // Esc (when not typing) or the keyboard's Back key: back from a card's page.
+                let vk = VIRTUAL_KEY(wp.0 as u16);
+                if (vk == VK_ESCAPE || vk == VK_BROWSER_BACK) && with(|s| s.editing.is_none() && (s.clear_search() || s.back())) == Some(true) {
+                    return LRESULT(0);
+                }
                 DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            // Alt+Left: back, like a browser.
+            WM_SYSKEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_LEFT => {
+                if with(|s| s.back()) == Some(true) {
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            // The mouse's back button.
+            WM_XBUTTONUP => {
+                if ((wp.0 >> 16) & 0xFFFF) as u16 == XBUTTON1 {
+                    with(|s| s.back());
+                }
+                LRESULT(1)
             }
             // Another window took the keyboard: keep what was typed.
             WM_KILLFOCUS => {
@@ -2258,5 +2840,102 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every setting the window had before the pages were split into cards.
+    const ALL_KEYS: &[&str] = &[
+        "icon_size", "magnification", "magnify_range", "icon_style", "icon_theme", "icon_tint", "icon_shape", "icon_background", "indicator_style", "indicator_color",
+        "background", "steady_blur", "background_opacity", "border", "corner_radius", "padding", "spacing", "bottom_margin", "show_labels", "liquid_bend",
+        "liquid_blur", "liquid_vivid", "liquid_dark", "liquid_rim", "auto_hide", "smart_hide", "auto_hide_delay_ms", "hide_in_fullscreen", "show_running_apps",
+        "window_previews", "preview_title_size", "preview_title_bold", "startup", "startup_mode", "startup_tips", "oled_care", "status_area", "clock_seconds",
+        "tip_delay_ms", "hide_taskbar", "tips", "magic_lamp", "bounce_on_launch", "reduce_motion", "anim_speed", "animation_ms", "popup_speed", "lamp_speed",
+        "preview_speed", "display", "only_this_display_apps", "qs_brightness", "qs_brightness_all", "qs_volume", "qs_mic", "qs_devices", "qs_battery", "qs_tips",
+        "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
+        "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",
+        "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "width:battery", "steam_downloads", "width:steam", "widgets_tips",
+        "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit",
+    ];
+
+    fn liquid() -> Config {
+        Config { background_color: "liquid".into(), ..Config::default() }
+    }
+
+    #[test]
+    fn every_setting_is_on_exactly_one_page_or_card() {
+        let cfg = liquid();
+        let v = View { cfg: &cfg, startup: true, displays: &["Display 1".into(), "Display 2".into()] };
+        let mut seen: Vec<&str> = Vec::new();
+        for p in 0..PAGES.len() {
+            let page = v.page(p);
+            seen.extend(page.sections.iter().flat_map(|s| s.rows.iter().map(|r| r.key)));
+            for card in &page.cards {
+                seen.extend(card.sections.iter().flat_map(|s| s.rows.iter().map(|r| r.key)));
+            }
+        }
+        let mut sorted = seen.clone();
+        sorted.sort();
+        let mut want = ALL_KEYS.to_vec();
+        want.sort();
+        assert_eq!(sorted, want);
+    }
+
+    #[test]
+    fn a_cards_switch_is_also_its_first_row() {
+        let cfg = liquid();
+        let v = View { cfg: &cfg, startup: true, displays: &[] };
+        for p in 0..PAGES.len() {
+            for card in v.page(p).cards {
+                if let Some(key) = card.switch {
+                    assert_eq!(card.sections[0].rows[0].key, key, "{}", card.title);
+                    assert!(matches!(card.sections[0].rows[0].kind, Kind::Toggle));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_pages_are_cards_and_short_ones_stay_flat() {
+        let cfg = liquid();
+        let v = View { cfg: &cfg, startup: true, displays: &[] };
+        let titles = |p: usize| v.page(p).cards.iter().map(|c| c.title).collect::<Vec<_>>();
+        assert_eq!(titles(0), ["Icons", "Running app mark", "Background", "Shape & spacing"]);
+        assert_eq!(titles(1), ["Hiding", "Apps & previews", "Starting", "Displays", "OLED care"]);
+        assert_eq!(titles(2), ["Effects", "Speed"]);
+        assert!(titles(3).is_empty() && titles(4).is_empty() && titles(6).is_empty());
+        // One card per widget, in the dock's own order, each with its switch.
+        let widgets = v.page(WIDGETS_PAGE).cards;
+        assert_eq!(widgets.len(), crate::widgets::WidgetId::ALL.len());
+        for (card, id) in widgets.iter().zip(crate::widgets::WidgetId::ALL) {
+            assert_eq!(card.title, id.title());
+            assert!(card.switch.is_some());
+        }
+    }
+
+    #[test]
+    fn search_finds_titles_first_then_descriptions_and_skips_tips() {
+        let cfg = liquid();
+        let v = View { cfg: &cfg, startup: true, displays: &[] };
+        // Found in a card, with where it lives.
+        let hits = search(&v, "Corner");
+        assert_eq!((hits[0].key, hits[0].page, hits[0].card), ("corner_radius", 0, Some(3)));
+        // Descriptions count too, whatever the case.
+        assert!(search(&v, "cpu").iter().any(|h| h.key == "resources_cpu"));
+        // Every title match comes before any description-only match.
+        let hits = search(&v, "windows");
+        let in_title: Vec<bool> = hits.iter().map(|h| h.title.to_lowercase().contains("windows")).collect();
+        assert!(in_title.contains(&true) && in_title.contains(&false));
+        assert!(in_title.windows(2).all(|w| w[0] || !w[1]), "{in_title:?}");
+        // Tips are not settings.
+        assert!(search(&v, "using the clock").is_empty());
+        // Every word has to be there, in any order.
+        assert!(search(&v, "speed overall").iter().any(|h| h.key == "anim_speed"));
+        assert!(search(&v, "   ").is_empty());
+        // An exact name wins, and settings you can change come before greyed-out ones.
+        assert_eq!(search(&v, "blur")[0].key, "liquid_blur");
     }
 }

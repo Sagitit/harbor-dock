@@ -329,7 +329,7 @@ impl Widget for WeatherWidget {
         let city = self.look.city.trim().to_string();
         if city.is_empty() || self.look.unknown {
             if let Some(e) = &self.engine {
-                crate::settings::open_on(e, crate::settings::WIDGETS_PAGE);
+                crate::settings::open_widget(e, crate::widgets::WidgetId::Weather);
             }
             return;
         }

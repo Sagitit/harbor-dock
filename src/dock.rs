@@ -3263,7 +3263,7 @@ impl Dock {
         let picked = self.run_menu(entries, Some(centre), Some(Dock::widget_option_picked));
         MENU_WIDGET.with(|m| m.set(None));
         match picked {
-            Some(1) => crate::settings::open_on(&self.gfx.engine(), crate::settings::WIDGETS_PAGE),
+            Some(1) => crate::settings::open_widget(&self.gfx.engine(), id),
             Some(2) => {
                 if self.edit_config(|c| crate::widgets::set_enabled(c, id, false)) {
                     self.widgets_changed();
