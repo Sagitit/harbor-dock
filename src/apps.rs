@@ -446,6 +446,13 @@ pub fn activate(hwnd: HWND) {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+    }
+    focus(hwnd);
+}
+
+/// Brings a window to the front (without restoring it).
+fn focus(hwnd: HWND) {
+    unsafe {
         if !SetForegroundWindow(hwnd).as_bool() {
             // Windows sometimes refuses focus changes; a no-op Alt press lifts that lock.
             use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -705,10 +712,11 @@ pub fn main_windows(exe: &str, visible: bool) -> Vec<HWND> {
 pub fn show_hidden(exe: &str) -> bool {
     let Some(&h) = main_windows(exe, false).first() else { return false };
     unsafe {
-        // Asynchronously: a hung app mustn't hang the dock.
-        let _ = ShowWindowAsync(h, SW_SHOW);
+        // Asynchronously (a hung app mustn't hang the dock), restored if it was minimized,
+        // and brought forward.
+        let _ = ShowWindowAsync(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
     }
-    activate(h);
+    focus(h);
     true
 }
 

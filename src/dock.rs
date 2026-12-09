@@ -478,7 +478,7 @@ impl Dock {
         let border_col = self.cfg.glass().border;
         // The whole dock slides down/up as one piece for auto-hide.
         self.tucked = false;
-        crate::widgets::set_dock_shown(self.hwnd.0 as isize, true);
+        crate::widgets::set_dock_shown(self.hwnd.0 as isize, !self.hidden);
         if self.stowed {
             self.stowed = false;
             self.sync_liquid();
@@ -874,6 +874,8 @@ impl Dock {
         let hide = self.cfg.hide_in_fullscreen && apps::foreground_is_fullscreen(self.monitor);
         if hide != self.hidden {
             self.hidden = hide;
+            // Widgets reading things in the background pause when no dock is showing.
+            crate::widgets::set_dock_shown(self.hwnd.0 as isize, !hide && !self.tucked);
             // Liquid glass starts copying the screen again before the dock shows, and the dock
             // waits for its first new picture (see `finish_reveal`).
             self.sync_liquid();
@@ -1389,7 +1391,7 @@ impl Dock {
             return;
         }
         self.tucked = false;
-        crate::widgets::set_dock_shown(self.hwnd.0 as isize, true);
+        crate::widgets::set_dock_shown(self.hwnd.0 as isize, !self.hidden);
         self.stowed = false;
         self.sync_liquid();
         self.set_rest_region();
@@ -3204,11 +3206,19 @@ impl Dock {
     fn widget_lost_mouse(&mut self) {
         match self.widget_held {
             Some(Held::Move { .. }) => self.cancel_widget_move(),
-            Some(Held::Resize { .. }) => {
+            // A slider drag ends where the mouse last was, like letting go.
+            Some(Held::Resize { .. } | Held::Slider(_)) => {
                 let (x, y) = self.mouse;
                 self.widget_release(x, y);
             }
-            _ => {}
+            // A press that lost the mouse is no click (and mustn't turn into a move later).
+            Some(Held::Press { i, .. }) => {
+                self.widget_held = None;
+                if i < self.widgets.len() {
+                    self.redraw_widget(i);
+                }
+            }
+            None => {}
         }
     }
 

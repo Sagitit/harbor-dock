@@ -1646,9 +1646,10 @@ impl Settings {
                 }
             }
             0x18 => {
-                let s = t.cut();
-                if !s.is_empty() {
-                    crate::textedit::set_clipboard(hwnd, &s);
+                // Taken out only once it's safely on the clipboard.
+                let s = t.selected();
+                if !s.is_empty() && crate::textedit::set_clipboard(hwnd, &s) {
+                    t.cut();
                 }
             }
             0x16 => {

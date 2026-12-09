@@ -201,7 +201,7 @@ pub fn merge_order(saved: &[String], shown: &[(Strip, WidgetId)]) -> Vec<String>
     let new = order_entries(shown);
     let mut next = new.iter();
     let is_shown = |e: &String| {
-        let name = e.split_once(':').map_or(e.as_str(), |p| p.1);
+        let name = e.split_once(':').map_or(e.as_str(), |p| p.1).trim().to_ascii_lowercase();
         shown.iter().any(|(_, id)| id.key() == name)
     };
     let mut out: Vec<String> = Vec::new();
@@ -395,5 +395,9 @@ mod tests {
         // A shown widget the saved list lacks goes at the end.
         let shown = vec![(Strip::Left, WidgetId::Music), (Strip::Right, WidgetId::Battery)];
         assert_eq!(merge_order(&saved[..2], &shown), vec!["left:music", "left:weather", "right:battery"]);
+        // Hand-written spellings count as the same widget.
+        let saved = vec!["left: MUSIC ".to_string(), "left:weather".to_string()];
+        let shown = vec![(Strip::Right, WidgetId::Music)];
+        assert_eq!(merge_order(&saved, &shown), vec!["right:music", "left:weather"]);
     }
 }

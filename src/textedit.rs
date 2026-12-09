@@ -178,15 +178,17 @@ fn read_clipboard() -> Option<String> {
 }
 
 /// Puts `s` on the clipboard.
-pub fn set_clipboard(owner: windows::Win32::Foundation::HWND, s: &str) {
+/// True if it worked (another program may be holding the clipboard).
+pub fn set_clipboard(owner: windows::Win32::Foundation::HWND, s: &str) -> bool {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Memory::*;
     let wide: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     unsafe {
         if OpenClipboard(owner).is_err() {
-            return;
+            return false;
         }
+        let mut done = false;
         let _ = EmptyClipboard();
         if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
             let p = GlobalLock(g) as *mut u16;
@@ -196,10 +198,13 @@ pub fn set_clipboard(owner: windows::Win32::Foundation::HWND, s: &str) {
                 // The clipboard owns it now.
                 if SetClipboardData(13, HANDLE(g.0)).is_err() {
                     let _ = GlobalFree(g);
+                } else {
+                    done = true;
                 }
             }
         }
         let _ = CloseClipboard();
+        done
     }
 }
 
