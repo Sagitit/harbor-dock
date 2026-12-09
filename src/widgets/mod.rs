@@ -132,6 +132,19 @@ impl WidgetId {
     pub const ALL: [WidgetId; 7] = [WidgetId::Music, WidgetId::Weather, WidgetId::Resources, WidgetId::Stocks, WidgetId::Notices, WidgetId::Battery, WidgetId::Steam];
 
     /// Its name in the settings file.
+    /// Its name, as menus show it.
+    pub fn title(self) -> &'static str {
+        match self {
+            WidgetId::Music => "Now playing",
+            WidgetId::Weather => "Weather",
+            WidgetId::Resources => "Resources",
+            WidgetId::Stocks => "Stocks",
+            WidgetId::Notices => "Notifications",
+            WidgetId::Battery => "BatteryHub",
+            WidgetId::Steam => "Steam downloads",
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             WidgetId::Music => "music",
@@ -157,6 +170,19 @@ pub enum Strip {
 }
 
 /// The widget is switched on in Settings.
+/// Switches a widget on or off (its setting).
+pub fn set_enabled(cfg: &mut Config, id: WidgetId, on: bool) {
+    match id {
+        WidgetId::Music => cfg.now_playing = on,
+        WidgetId::Weather => cfg.weather = on,
+        WidgetId::Resources => cfg.resources = on,
+        WidgetId::Stocks => cfg.stocks = on,
+        WidgetId::Notices => cfg.notices = on,
+        WidgetId::Battery => cfg.battery_hub = on,
+        WidgetId::Steam => cfg.steam_downloads = on,
+    }
+}
+
 pub fn enabled(cfg: &Config, id: WidgetId) -> bool {
     match id {
         WidgetId::Music => cfg.now_playing,
@@ -399,5 +425,17 @@ mod tests {
         let saved = vec!["left: MUSIC ".to_string(), "left:weather".to_string()];
         let shown = vec![(Strip::Right, WidgetId::Music)];
         assert_eq!(merge_order(&saved, &shown), vec!["right:music", "left:weather"]);
+    }
+
+    #[test]
+    fn every_widget_can_be_switched_on_and_off() {
+        let mut c = Config::default();
+        for id in WidgetId::ALL {
+            set_enabled(&mut c, id, true);
+            assert!(enabled(&c, id), "{} on", id.key());
+            assert!(!id.title().is_empty());
+            set_enabled(&mut c, id, false);
+            assert!(!enabled(&c, id), "{} off", id.key());
+        }
     }
 }

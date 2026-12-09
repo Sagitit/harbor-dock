@@ -3233,18 +3233,36 @@ impl Dock {
             let _ = GetWindowRect(self.hwnd, &mut wr);
         }
         let centre = wr.left + (left + self.widgets[i].state.w / 2.0) as i32;
-        let entries = vec![Entry::item(1, "Widget settings\u{2026}", Some('\u{E713}')), Entry::item(2, "Remove widget", Some('\u{E711}'))];
+        // Widgets that are off, to add right here (ids from 100).
+        let off: Vec<crate::widgets::WidgetId> = crate::widgets::WidgetId::ALL.into_iter().filter(|w| !crate::widgets::enabled(&self.cfg, *w)).collect();
+        let mut entries = vec![Entry::item(1, "Widget settings\u{2026}", Some('\u{E713}')), Entry::item(2, "Remove widget", Some('\u{E711}'))];
+        if !off.is_empty() {
+            entries.push(Entry::Separator);
+            entries.push(Entry::Group {
+                text: "Add widget".into(),
+                glyph: Some('\u{E710}'),
+                entries: off.iter().enumerate().map(|(k, w)| Entry::item(100 + k, w.title(), None)).collect(),
+            });
+        }
+        let strip = self.widgets[i].strip;
         match self.run_menu(entries, Some(centre), None) {
             Some(1) => crate::settings::open_on(&self.gfx.engine(), crate::settings::WIDGETS_PAGE),
             Some(2) => {
-                if self.edit_config(|c| match id {
-                    crate::widgets::WidgetId::Music => c.now_playing = false,
-                    crate::widgets::WidgetId::Weather => c.weather = false,
-                    crate::widgets::WidgetId::Resources => c.resources = false,
-                    crate::widgets::WidgetId::Stocks => c.stocks = false,
-                    crate::widgets::WidgetId::Notices => c.notices = false,
-                    crate::widgets::WidgetId::Battery => c.battery_hub = false,
-                    crate::widgets::WidgetId::Steam => c.steam_downloads = false,
+                if self.edit_config(|c| crate::widgets::set_enabled(c, id, false)) {
+                    self.widgets_changed();
+                }
+            }
+            Some(k) if k >= 100 => {
+                let Some(&new) = off.get(k - 100) else { return true };
+                // It goes right after the widget clicked, on its side.
+                let side = if strip == crate::widgets::Strip::Right { "right" } else { "left" };
+                let entry = format!("{side}:{}", new.key());
+                let is = |e: &String, w: crate::widgets::WidgetId| e.split_once(':').map_or(e.as_str(), |p| p.1).trim().eq_ignore_ascii_case(w.key());
+                if self.edit_config(|c| {
+                    crate::widgets::set_enabled(c, new, true);
+                    c.widget_order.retain(|e| !is(e, new));
+                    let at = c.widget_order.iter().position(|e| is(e, id)).map_or(c.widget_order.len(), |p| p + 1);
+                    c.widget_order.insert(at, entry);
                 }) {
                     self.widgets_changed();
                 }
