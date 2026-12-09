@@ -256,7 +256,7 @@ impl Widget for StocksWidget {
                 Ok(())
             })?;
             self.shown.clear();
-            return Ok(Drawn { w, zones: vec![[0.0, w]], min: w, max: (520.0 * s).max(w) });
+            return Ok(Drawn { w, zones: vec![[0.0, w]], min: w, max: (520.0 * s).max(w), form: 0 });
         }
         // Each quote: the symbol and price over the change.
         let card = |q: &Quote| {
@@ -339,7 +339,7 @@ impl Widget for StocksWidget {
             }
             Ok(())
         })?;
-        Ok(Drawn { w, zones, min, max })
+        Ok(Drawn { w, zones, min, max, form: fit as u8 })
     }
 
     fn click(&mut self, zone: usize) {

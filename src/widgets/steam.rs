@@ -575,7 +575,7 @@ impl Widget for SteamWidget {
         let s = ctx.s;
         let (pad, size, icon) = (12.0 * s, 13.0 * s, 30.0 * s);
         let Some(first) = self.downloads.first().cloned() else {
-            return Ok(Drawn { w: 0.0, zones: vec![], min: 0.0, max: 0.0 });
+            return Ok(Drawn { w: 0.0, zones: vec![], min: 0.0, max: 0.0, form: 0 });
         };
         // A browser download's size isn't known: how much has come, and how fast, instead.
         let known = first.total > 0;
@@ -645,7 +645,7 @@ impl Widget for SteamWidget {
             }
             Ok(())
         })?;
-        Ok(Drawn { w, zones: vec![[0.0, w]], min, max })
+        Ok(Drawn { w, zones: vec![[0.0, w]], min, max, form: 0 })
     }
 
     fn click(&mut self, _zone: usize) {

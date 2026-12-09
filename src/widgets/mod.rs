@@ -43,6 +43,8 @@ pub struct Drawn {
     /// How narrow and how wide it can be made (resizing), its own pixels.
     pub min: f32,
     pub max: f32,
+    /// Which of its layouts it drew (how much fits at this width): a change fades in.
+    pub form: u8,
 }
 
 /// One kind of widget: what it shows and what it does. Its place on the dock, glass, hover

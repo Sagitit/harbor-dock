@@ -255,6 +255,9 @@ pub struct Dock {
     slot_seq: u32,
     /// A widget held down, and what the mouse is doing with it.
     widget_held: Option<Held>,
+    /// A widget is held, or gliding back after being let go: the window spans the whole screen
+    /// width until then, so it isn't cut off past the dock's ends.
+    widget_wide_until: Option<std::time::Instant>,
     sys: crate::status::State,
 }
 
@@ -328,6 +331,7 @@ impl Dock {
             widgets: Vec::new(),
             slot_seq: 0,
             widget_held: None,
+            widget_wide_until: None,
             sys: Default::default(),
         };
         config::write_help_file();
@@ -460,7 +464,7 @@ impl Dock {
         self.status = None;
         self.widgets.clear();
         self.widget_held = None;
-        for (k, v) in [("H", 0.0), ("L", mid), ("R", mid), ("ML", mid), ("MR", mid), ("SR", 0.0), ("SC", 0.0), ("TL", mid), ("TM", mid)] {
+        for (k, v) in [("H", 0.0), ("L", mid), ("R", mid), ("ML", 0.0), ("MR", 0.0), ("SR", 0.0), ("SC", 0.0), ("TL", mid), ("TM", 0.0)] {
             g.InsertScalar(&HSTRING::from(k), v)?;
         }
         self.h = 0.0;
@@ -473,8 +477,8 @@ impl Dock {
         let plate = self.glass()?;
         plate.SetOffset(v3(mid, m.win_h - m.plate_h, 0.0))?;
         plate.SetSize(v2(0.0, m.plate_h))?;
-        let left = "(g.L + g.H * (g.ML - g.L))";
-        let right = "(g.R + g.H * (g.MR - g.R))";
+        let left = "(g.L + g.H * g.ML)";
+        let right = "(g.R + g.H * g.MR)";
         bind(&c, &plate, "Offset", &format!("Vector3({left}, {}, 0)", m.win_h - m.plate_h), &[("g", &g)])?;
         bind(&c, &plate, "Size", &format!("Vector2({right} - {left}, {})", m.plate_h), &[("g", &g)])?;
         let border_col = self.cfg.glass().border;
@@ -496,7 +500,7 @@ impl Dock {
         sep.SetSize(sep_size)?;
         sep.SetOpacity(0.0)?;
         let sep_y = (m.win_h - m.plate_h / 2.0 - sep_size.Y / 2.0).round();
-        bind(&c, &sep, "Offset", &format!("Vector3(g.SR + g.H * (g.SC - g.SR) - {}, {sep_y}, 0)", sep_size.X / 2.0), &[("g", &g)])?;
+        bind(&c, &sep, "Offset", &format!("Vector3(g.SR + g.H * g.SC - {}, {sep_y}, 0)", sep_size.X / 2.0), &[("g", &g)])?;
         sep.SetImplicitAnimations(&anims)?;
         root.Children()?.InsertAtTop(&sep)?;
 
@@ -1093,7 +1097,8 @@ impl Dock {
         let (icon_y, _, _) = self.rows();
         let Some(g) = self.g.clone() else { return };
         let c = self.gfx.compositor.clone();
-        let dur = self.cfg.dock_ms();
+        // Resizing a widget: everything follows the mouse as it goes, nothing trails behind.
+        let dur = if matches!(self.widget_held, Some(Held::Resize { .. })) { 0 } else { self.cfg.dock_ms() };
         let anims = self.anims.clone();
         let drag = self.drag.filter(|d| d.active);
 
@@ -1150,7 +1155,7 @@ impl Dock {
                         snap(&g, "SR", &mut self.sr, rx);
                     }
                     if mouse.is_some() || !self.sep_visible {
-                        set(&g, "SC", x);
+                        set(&g, "SC", x - rx);
                     }
                     self.sep_visible = true;
                     let _ = sep.SetOpacity(1.0);
@@ -1177,7 +1182,7 @@ impl Dock {
                 glide(&c, &g, &w.left_name(), &mut w.rest_l, rest_l.round(), dur);
             }
             if mouse.is_some() {
-                set(&g, &w.mag_name(), mag_l);
+                set(&g, &w.mag_name(), mag_l - rest_l.round());
             }
         }
         self.pin_moving();
@@ -1188,14 +1193,14 @@ impl Dock {
                 glide(&c, &g, "TL", &mut st.tl, rest.status_left.round(), dur);
             }
             if mouse.is_some() {
-                set(&g, "TM", l.status_left);
+                set(&g, "TM", l.status_left - rest.status_left.round());
             }
         }
         glide_firm(&c, &g, "L", &mut self.pl, rest.left.round(), dur);
         glide_firm(&c, &g, "R", &mut self.pr, rest.right.round(), dur);
         if mouse.is_some() {
-            set(&g, "ML", l.left);
-            set(&g, "MR", l.right);
+            set(&g, "ML", l.left - rest.left.round());
+            set(&g, "MR", l.right - rest.right.round());
         }
         self.layout = l;
     }
@@ -1333,7 +1338,7 @@ impl Dock {
         let pad = (2.0 * m.s).ceil();
         let drift = self.rest_offset();
         let top = (m.win_h - m.plate_h - pad + drift.Y).max(0.0) as i32;
-        let (left, right) = ((l.outer_left - pad + drift.X).floor() as i32, (l.outer_right + pad + drift.X).ceil() as i32);
+        let (left, right) = if self.widget_wide() { (0, self.win_w as i32) } else { ((l.outer_left - pad + drift.X).floor() as i32, (l.outer_right + pad + drift.X).ceil() as i32) };
         unsafe {
             let rgn = if self.tucked {
                 let strip = (3.0 * m.s).round().max(2.0) as i32 + self.margin_px() as i32;
@@ -1583,6 +1588,9 @@ impl Dock {
             left = left.min(l.floor().max(0.0));
             right = right.max(r.ceil().min(self.win_w));
         }
+        if self.widget_wide() {
+            (left, right) = (0.0, self.win_w);
+        }
         unsafe {
             let rgn = CreateRectRgn(left as i32, 0, right as i32, (m.win_h + self.margin_px()) as i32);
             SetWindowRgn(self.hwnd, rgn, true);
@@ -1700,6 +1708,9 @@ impl Dock {
         }
         if !self.hovering {
             self.set_rest_region();
+        }
+        else if !self.widget_wide() {
+            self.set_hover_region();
         }
     }
 
@@ -2884,7 +2895,7 @@ impl Dock {
         let n = self.slot_seq;
         self.slot_seq += 1;
         let mid = self.win_w / 2.0;
-        for (k, v) in [("L", mid), ("M", mid), ("W", 1.0)] {
+        for (k, v) in [("L", mid), ("M", 0.0), ("W", 1.0)] {
             g.InsertScalar(&HSTRING::from(format!("W{n}{k}")), v)?;
         }
         let offset = format!("Vector3({}, {}, 0)", crate::widgets::slot::WidgetSlot::left_expr(n), m.win_h - m.plate_h);
@@ -2924,6 +2935,7 @@ impl Dock {
             pressed: None,
             rest_l: f32::NAN,
             gw: f32::NAN,
+            form: None,
         })
     }
 
@@ -2939,7 +2951,8 @@ impl Dock {
     fn redraw_widget(&mut self, i: usize) -> bool {
         let m = self.metrics();
         let c = self.gfx.compositor.clone();
-        let dur = self.cfg.dock_ms();
+        // Resizing a widget: everything follows the mouse as it goes, nothing trails behind.
+        let dur = if matches!(self.widget_held, Some(Held::Resize { .. })) { 0 } else { self.cfg.dock_ms() };
         let Some(slot) = self.widgets.get_mut(i) else { return false };
         let saved = self.cfg.widget_widths.get(slot.widget.id().key()).map(|w| crate::widgets::px(*w, m.s));
         let ctx = widget_ctx(&self.gfx, &self.cfg, &m, &c, slot.hover, slot.pressed, saved);
@@ -2950,6 +2963,19 @@ impl Dock {
                 slot.drawn = key;
                 let _ = slot.sprite.SetSize(v2(drawn.w.ceil(), ctx.h));
                 slot.zones = drawn.zones;
+                // It shows more or less than before (made wider or narrower): the new layout fades in
+                // rather than popping.
+                if slot.form.is_some_and(|f| f != drawn.form) && self.cfg.dock_ms() > 0 && !crate::motion::reduced() {
+                    let fade = || -> Result<()> {
+                        let a = c.CreateScalarKeyFrameAnimation()?;
+                        a.InsertKeyFrame(0.0, 0.25)?;
+                        a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &c.CreateCubicBezierEasingFunction(v2(0.2, 0.0), v2(0.2, 1.0))?)?;
+                        a.SetDuration(ms(180 * self.cfg.dock_ms() / 140))?;
+                        slot.sprite.StartAnimation(&HSTRING::from("Opacity"), &a)
+                    };
+                    let _ = fade();
+                }
+                slot.form = Some(drawn.form);
                 slot.state.min = drawn.min;
                 slot.state.max = drawn.max;
                 grew = (drawn.w - slot.state.w).abs() > 0.5;
@@ -3026,6 +3052,9 @@ impl Dock {
         if let Some((g, left_edge)) = self.on_grip(x, y) {
             if g == i {
                 self.widget_held = Some(Held::Resize { i, x0: x, w0: self.widgets[i].state.w, left: left_edge });
+                if let Some(l) = &self.label {
+                    let _ = l.SetOpacity(0.0);
+                }
                 return true;
             }
         }
@@ -3041,8 +3070,8 @@ impl Dock {
         true
     }
 
-    /// The widget whose left or right edge is under (x, y), give or take 6 px, and whether it's
-    /// the left one: dragging either edge makes the widget wider or narrower.
+    /// The widget whose outer edge is under (x, y), give or take 6 px, and whether that's its left
+    /// edge: dragging it makes the widget wider or narrower.
     fn on_grip(&self, x: f32, y: f32) -> Option<(usize, bool)> {
         let m = self.metrics();
         if !self.hovering || y < m.win_h - m.plate_h || y > m.win_h {
@@ -3054,9 +3083,12 @@ impl Dock {
             if left.is_nan() || w.state.max <= w.state.min {
                 return None;
             }
-            if (x - left).abs() <= reach {
+            // Only its outer edge (away from the apps): the edge you hold follows the mouse. Its
+            // inner edge stays by the apps, so pulling it would move the other side instead.
+            let outer_left = w.strip == crate::widgets::Strip::Left;
+            if outer_left && (x - left).abs() <= reach {
                 Some((i, true))
-            } else if (x - (left + w.state.w)).abs() <= reach {
+            } else if !outer_left && (x - (left + w.state.w)).abs() <= reach {
                 Some((i, false))
             } else {
                 None
@@ -3096,6 +3128,7 @@ impl Dock {
                     let _ = l.SetOpacity(0.0);
                 }
                 self.widget_held = Some(Held::Move { n: self.widgets[i].n, dx, left: x - dx, before });
+                self.set_hover_region();
                 self.widget_move_to(x);
                 true
             }
@@ -3167,7 +3200,23 @@ impl Dock {
             let _ = w.island.SetIsVisible(true);
             let _ = w.sprite.SetIsVisible(true);
             snap(&g, &w.left_name(), &mut w.rest_l, left.round());
-            set(&g, &w.mag_name(), left.round());
+            set(&g, &w.mag_name(), 0.0);
+        }
+    }
+
+    /// See `widget_wide_until`.
+    fn widget_wide(&self) -> bool {
+        matches!(self.widget_held, Some(Held::Move { .. })) || self.widget_wide_until.is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    /// A widget was let go: it may still be gliding in from past the dock's ends. The window stays
+    /// wide until it's there, then fits the dock again.
+    fn widget_landing(&mut self) {
+        let (_, total) = dock_spring();
+        let wait = (total * self.cfg.dock_ms() as f32 / 140.0).round() as u64 + 60;
+        self.widget_wide_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(wait));
+        unsafe {
+            SetTimer(self.hwnd, TIMER_REGION, wait as u32 + 20, None);
         }
     }
 
@@ -3175,11 +3224,38 @@ impl Dock {
     fn lift_widget(&mut self, i: usize, up: bool) {
         let m = self.metrics();
         let Some(w) = self.widgets.get(i) else { return };
-        let k = if up { 1.04 } else { 1.0 };
+        let k = if up { 1.06 } else { 1.0 };
         let centre = v3(w.state.w / 2.0, m.plate_h / 2.0, 0.0);
+        let c = self.gfx.compositor.clone();
+        // Picked up: it goes above the other widgets, so it passes over them, not under.
+        if up {
+            if let (Some(label), Ok(kids)) = (&self.label, self.gfx.root.Children()) {
+                for v in [w.island.cast::<Visual>(), w.sprite.cast::<Visual>()].into_iter().flatten() {
+                    let _ = kids.Remove(&v);
+                    let _ = kids.InsertBelow(&v, label);
+                }
+            }
+        }
+        // It grows a little as it lifts and settles back as it's put down, on the dock's spring.
+        let (frames, total) = dock_spring();
+        let dur = (total * self.cfg.dock_ms() as f32 / 140.0).round().max(1.0) as u32;
         for v in [w.island.cast::<Visual>(), w.sprite.cast::<Visual>()].into_iter().flatten() {
             let _ = v.SetCenterPoint(centre);
-            let _ = v.SetScale(v3(k, k, 1.0));
+            let run = || -> Result<()> {
+                if self.cfg.dock_ms() == 0 || crate::motion::reduced() {
+                    return Err(Error::from(E_FAIL));
+                }
+                let linear = c.CreateLinearEasingFunction()?;
+                let a = c.CreateVector3KeyFrameAnimation()?;
+                for &(t, x) in frames.iter().skip(1) {
+                    a.InsertExpressionKeyFrameWithEasingFunction(t, &HSTRING::from(format!("this.StartingValue + (Vector3({k}, {k}, 1) - this.StartingValue) * {x:.5}")), &linear)?;
+                }
+                a.SetDuration(ms(dur))?;
+                v.StartAnimation(&HSTRING::from("Scale"), &a)
+            };
+            if run().is_err() {
+                let _ = v.SetScale(v3(k, k, 1.0));
+            }
         }
     }
 
@@ -3193,6 +3269,7 @@ impl Dock {
         if let Some(i) = self.widgets.iter().position(|w| w.n == n) {
             self.lift_widget(i, false);
         }
+        self.widget_landing();
         self.relayout_islands();
         self.widgets_changed();
     }
@@ -3234,6 +3311,7 @@ impl Dock {
                 if let Some(i) = self.widgets.iter().position(|w| w.n == n) {
                     self.lift_widget(i, false);
                 }
+                self.widget_landing();
                 let order: Vec<_> = self.widgets.iter().map(|w| (w.strip, w.widget.id())).collect();
                 if order != before {
                     // Widgets switched off keep their places for when they come back.
@@ -3502,7 +3580,7 @@ pub struct StatusArea {
 
 /// The status island's left edge in the dock window, worked out by the compositor: resting,
 /// blended into its magnified place by the hover amount.
-const STATUS_LEFT: &str = "(g.TL + g.H * (g.TM - g.TL))";
+const STATUS_LEFT: &str = "(g.TL + g.H * g.TM)";
 
 /// One tray icon next to the clock: its picture and where it is heading.
 struct TrayPiece {

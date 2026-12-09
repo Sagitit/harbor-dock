@@ -76,7 +76,7 @@ pub const TIMER_SETTLE: usize = 0x4D50;
 /// (see [`Stage::start`]).
 pub const TIMER_START: usize = 0x4D51;
 /// How long that is: a frame or so, so Windows has drawn the screen once since the window showed.
-const START_AFTER_MS: u32 = 25;
+pub const START_AFTER_MS: u32 = 25;
 
 /// The layers that move: the panel (its blur, tint and outline stretch with it), its contents
 /// (which fade), and the contents' picture (shifted so the contents stay put as the panel moves).
@@ -361,6 +361,10 @@ impl Stage {
         // the screen has moved for a while, Windows stops drawing it, and an animation started then
         // counts from the last time it did: it would be over before it was ever seen (the panel
         // just appearing, open). Showing the window makes Windows draw again.
+        if open && !fresh && self.waiting.get() {
+            // Still waiting for that frame (its size changed meanwhile): it opens to the new size then.
+            return;
+        }
         unsafe {
             let _ = KillTimer(hwnd, TIMER_START);
         }

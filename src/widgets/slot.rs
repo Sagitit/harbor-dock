@@ -24,8 +24,9 @@ impl SlotState {
 }
 
 /// One widget on the dock with its glass. The glass and picture are placed by the compositor
-/// from three live values per slot (`W{n}L`, `W{n}M`, `W{n}W`: resting left edge, magnified
-/// left edge, width), blended by the hover amount like the apps.
+/// from three live values per slot (`W{n}L`, `W{n}M`, `W{n}W`: resting left edge, how far
+/// magnifying moves it, width): the resting edge glides when the layout changes, the
+/// magnifying shift follows the mouse at once, so a reorder or resize glides even while hovered.
 pub struct WidgetSlot {
     pub widget: Box<dyn Widget>,
     pub strip: Strip,
@@ -44,6 +45,8 @@ pub struct WidgetSlot {
     /// Resting left edge and width, as last given to the compositor.
     pub rest_l: f32,
     pub gw: f32,
+    /// The layout it last drew (see `Drawn::form`); None before its first picture.
+    pub form: Option<u8>,
 }
 
 impl WidgetSlot {
@@ -61,7 +64,7 @@ impl WidgetSlot {
 
     /// The compositor expression for its left edge (resting, blended into magnified on hover).
     pub fn left_expr(n: u32) -> String {
-        format!("(g.W{n}L + g.H * (g.W{n}M - g.W{n}L))")
+        format!("(g.W{n}L + g.H * g.W{n}M)")
     }
 
     /// The part at `u` (pixels from its left edge).

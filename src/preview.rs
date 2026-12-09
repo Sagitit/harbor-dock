@@ -366,7 +366,7 @@ impl Preview {
                 let _ = self.panel.SetOpacity(0.0);
             }
             self.closing_until = None;
-            self.growing_until = Some(Instant::now() + std::time::Duration::from_millis(open_ms() as u64 * 2 / 5));
+            self.growing_until = Some(Instant::now() + std::time::Duration::from_millis(25 + open_ms() as u64 * 3 / 5));
             if closing {
                 self.pop(true);
             } else {
@@ -415,6 +415,8 @@ impl Preview {
                     let _ = KillTimer(self.hwnd, TIMER_POP);
                 }
                 if self.key.is_some() {
+                    // Clicks wait until it has grown most of the way, counted from now it starts.
+                    self.growing_until = Some(Instant::now() + std::time::Duration::from_millis(open_ms() as u64 * 3 / 5));
                     self.pop(true);
                 }
             }

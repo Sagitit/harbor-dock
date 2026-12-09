@@ -269,7 +269,7 @@ impl Widget for BatteryWidget {
             }
             Ok(())
         })?;
-        Ok(Drawn { w, zones: vec![[0.0, w]], min, max })
+        Ok(Drawn { w, zones: vec![[0.0, w]], min, max, form: shown as u8 })
     }
 
     fn click(&mut self, _zone: usize) {

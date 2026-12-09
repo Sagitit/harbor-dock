@@ -447,7 +447,7 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.hover = None;
         m.pressed = None;
         m.deaf_until = careful.then(|| {
-            let wait = (unsafe { GetDoubleClickTime() }).max(crate::morph::open_ms());
+            let wait = (unsafe { GetDoubleClickTime() }).max(crate::morph::open_ms() + crate::morph::START_AFTER_MS);
             std::time::Instant::now() + std::time::Duration::from_millis(wait as u64)
         });
         m.scroll = 0.0;
