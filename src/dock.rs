@@ -2058,8 +2058,7 @@ impl Dock {
         // Another button while an icon or widget is held: the drag is called off (everything
         // goes back), and no menu opens. A menu over a drag would hold back the left button's
         // release and could rebuild the icons the drag points into.
-        let tray_drag = self.status.as_ref().is_some_and(|s| s.tray_drag.is_some());
-        if self.dragging() || tray_drag {
+        if self.dragging() {
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -2535,9 +2534,9 @@ impl Dock {
         }
     }
 
-    /// An app icon or a widget is being dragged (a reload waits for the drop).
+    /// An app icon, a widget or a tray icon is being dragged (a reload waits for the drop).
     pub fn dragging(&self) -> bool {
-        self.drag.is_some() || self.widget_held.is_some()
+        self.drag.is_some() || self.widget_held.is_some() || self.status.as_ref().is_some_and(|s| s.tray_drag.is_some())
     }
 
     /// Called (debounced) when config.json changes on disk.

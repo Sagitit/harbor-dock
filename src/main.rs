@@ -375,6 +375,9 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if matches!(id, TIMER_CONFIG | TIMER_REBUILD) && !main_button_down() {
                 for_each_dock(|d| {
                     if d.dragging() {
+                        unsafe {
+                            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                        }
                         d.cancel_drag();
                     }
                 });
