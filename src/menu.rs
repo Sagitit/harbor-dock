@@ -281,6 +281,9 @@ struct Menu {
     last_frame: Option<std::time::Instant>,
     /// The text box being typed in: its id and its text so far.
     editing: Option<(usize, crate::textedit::TextEdit)>,
+    /// The key that just opened a text box also types a character next (Space, Enter): it's
+    /// dropped, not typed.
+    skip_char: bool,
 }
 
 thread_local! {
@@ -416,6 +419,7 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.unfolding = None;
         m.folding.clear();
         m.editing = None;
+        m.skip_char = false;
         m.shown_px = (-1, -1);
         m.region = (-1, -1, -1);
         if !m.layout() {
@@ -596,6 +600,7 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             frames: crate::frames::FrameClock::new(),
             last_frame: None,
             editing: None,
+            skip_char: false,
         })
     }
 }
@@ -1212,6 +1217,9 @@ impl Menu {
     /// A typed character (WM_CHAR) while a text box has the caret. False if none has it.
     fn on_char(&mut self, c: u32) -> bool {
         let hwnd = self.hwnd;
+        if std::mem::take(&mut self.skip_char) && self.editing.is_some() && (c == 0x20 || c == 0x0D) {
+            return true;
+        }
         let Some((id, t)) = self.editing.as_mut() else { return false };
         match c {
             0x08 => t.backspace(),
@@ -1546,8 +1554,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     VK_RIGHT | VK_LEFT if with(|m| m.deaf_until.is_some()).unwrap_or(false) => {}
                     VK_RETURN | VK_SPACE
                         if with(|m| m.deaf_until.is_some_and(|t| lp.0 & (1 << 30) != 0 || std::time::Instant::now() < t)).unwrap_or(false) => {}
+                    // Enter or Space held down picks once, not again on the menu it leaves behind
+                    // (say, after a text box saved and the mouse rests on Remove).
+                    VK_RETURN | VK_SPACE if lp.0 & (1 << 30) != 0 => {}
                     VK_RETURN | VK_SPACE | VK_RIGHT | VK_LEFT => {
-                        picked_row(with(|m| m.hover.filter(|&r| m.visible(r, &m.placed(false).0)).and_then(|r| m.press(r))).flatten());
+                        picked_row(
+                            with(|m| {
+                                let was = m.editing.is_some();
+                                let p = m.hover.filter(|&r| m.visible(r, &m.placed(false).0)).and_then(|r| m.press(r));
+                                // A text box opened from the keyboard: this key's character isn't typed.
+                                m.skip_char = !was && m.editing.is_some();
+                                p
+                            })
+                            .flatten(),
+                        );
                     }
                     _ => {}
                 }

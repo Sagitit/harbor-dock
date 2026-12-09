@@ -3238,7 +3238,6 @@ impl Dock {
             let _ = GetWindowRect(self.hwnd, &mut wr);
         }
         let centre = wr.left + (left + self.widgets[i].state.w / 2.0) as i32;
-        let off = self.widgets_off();
         let entries = self.widget_menu_entries(id);
         let strip = self.widgets[i].strip;
         MENU_WIDGET.with(|m| m.set(Some(id)));
@@ -3251,8 +3250,12 @@ impl Dock {
                     self.widgets_changed();
                 }
             }
-            Some(k) if k >= 100 => {
-                let Some(&new) = off.get(k - 100) else { return true };
+            Some(k @ 100..300) => {
+                // Ids are 100 + its place in WidgetId::ALL, so a menu refreshed meanwhile still means it.
+                let Some(&new) = crate::widgets::WidgetId::ALL.get(k - 100) else { return true };
+                if crate::widgets::enabled(&self.cfg, new) {
+                    return true;
+                }
                 // It goes right after the widget clicked, on its side.
                 let side = if strip == crate::widgets::Strip::Right { "right" } else { "left" };
                 let entry = format!("{side}:{}", new.key());
@@ -3275,7 +3278,8 @@ impl Dock {
         true
     }
 
-    /// Widgets that are off (the menu's "Add widget" list, ids from 100).
+    /// Widgets that are off (the menu's "Add widget" list; each id is 100 + its place in
+    /// `WidgetId::ALL`).
     fn widgets_off(&self) -> Vec<crate::widgets::WidgetId> {
         crate::widgets::WidgetId::ALL.into_iter().filter(|w| !crate::widgets::enabled(&self.cfg, *w)).collect()
     }
@@ -3306,7 +3310,7 @@ impl Dock {
             entries.push(Entry::Group {
                 text: "Add widget".into(),
                 glyph: Some('\u{E710}'),
-                entries: off.iter().enumerate().map(|(k, w)| Entry::item(100 + k, w.title(), None)).collect(),
+                entries: off.iter().map(|w| Entry::item(100 + crate::widgets::WidgetId::ALL.iter().position(|a| a == w).unwrap_or(0), w.title(), None)).collect(),
             });
         }
         entries

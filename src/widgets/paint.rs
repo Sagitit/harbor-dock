@@ -121,7 +121,8 @@ impl Paint<'_> {
 fn hover_shape(glass_r: f32, s: f32, h: f32, w: f32) -> (f32, f32) {
     let gap = (5.0 * s).round();
     let most = ((h - 2.0 * gap) / 2.0).min((w - 2.0 * gap) / 2.0).max(0.0);
-    let r = (glass_r - gap).max(3.0 * s).min(most);
+    // Exactly concentric: on nearly square glass the pill is nearly square too.
+    let r = (glass_r - gap).max(0.0).min(most);
     (gap, r)
 }
 
@@ -186,6 +187,9 @@ mod tests {
         // A pill-shaped dock: the highlight is a pill too, never rounder than half its height.
         let (gap, r) = hover_shape(32.0, 1.0, 64.0, 200.0);
         assert!((r - (64.0 - 2.0 * gap) / 2.0).abs() < 0.01);
+        // Small corners stay concentric too (6 px glass: 5 px gap, 1 px curve).
+        let (gap, r) = hover_shape(6.0, 1.0, 64.0, 200.0);
+        assert!((gap + r - 6.0).abs() < 0.01, "gap {gap} + radius {r}");
         // Square corners: only slightly softened, not 10 px round.
         let (_, r) = hover_shape(0.0, 1.0, 64.0, 200.0);
         assert!(r <= 3.0);
