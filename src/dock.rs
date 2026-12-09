@@ -177,9 +177,6 @@ pub struct Dock {
     pub hwnd: HWND,
     cfg: Config,
     cfg_text: String,
-    /// A menu change was saved on top of someone else's newer one: the next reload applies the
-    /// whole file (a rebuild), not just what differs from `cfg`.
-    reload_all: bool,
     gfx: Gfx,
     scale: f32,
     win_w: f32,
@@ -279,7 +276,6 @@ impl Dock {
             hwnd,
             cfg,
             cfg_text,
-            reload_all: false,
             gfx,
             scale: 1.0,
             win_w: 0.0,
@@ -2505,23 +2501,20 @@ impl Dock {
 
     /// Applies an edit only after it has reached disk.
     fn edit_config(&mut self, edit: impl FnOnce(&mut Config)) -> bool {
-        // Settings (or another dock) may have saved since this dock last read the file (a menu
-        // holds reloads back): change the file as it is now, not this dock's older copy, so
-        // their changes aren't lost. Only a file that reads cleanly counts.
-        let on_disk = Config::read_clean().filter(|(_, text)| *text != self.cfg_text).map(|(cfg, _)| cfg);
-        let newer = on_disk.is_some();
-        let mut next = on_disk.unwrap_or_else(|| self.cfg.clone());
+        // Settings (or another dock) saved since this dock last read the file (a menu or a drag
+        // holds reloads back): this change was worked out from the older copy (which app is
+        // where, which side a widget is on), so it isn't saved over theirs. It's dropped, and
+        // the reload waiting to run shows their file. A file that doesn't read cleanly (a
+        // typo) doesn't count: the dock carries on with its own copy, as before.
+        if Config::read_clean().is_some_and(|(_, text)| text != self.cfg_text) {
+            return false;
+        }
+        let mut next = self.cfg.clone();
         edit(&mut next);
         match next.save() {
             Ok(text) => {
                 self.cfg = next;
-                // Built on someone else's newer save: this dock hasn't applied their part yet, so
-                // the file is left marked as unread and the reload that follows applies all of it.
-                if newer {
-                    self.reload_all = true;
-                } else {
-                    self.cfg_text = text;
-                }
+                self.cfg_text = text;
                 true
             }
             Err(error) => {
@@ -2539,7 +2532,7 @@ impl Dock {
         }
         // If only the pinned list changed (e.g. another dock pinned an app), update in place
         // so icons glide instead of the whole dock being rebuilt.
-        let looks_same = !std::mem::take(&mut self.reload_all) && Config { pinned: Vec::new(), ..cfg.clone() } == Config { pinned: Vec::new(), ..self.cfg.clone() };
+        let looks_same = Config { pinned: Vec::new(), ..cfg.clone() } == Config { pinned: Vec::new(), ..self.cfg.clone() };
         crate::minanim::set_enabled(cfg.lamp());
         self.cfg = cfg;
         self.cfg_text = text;
