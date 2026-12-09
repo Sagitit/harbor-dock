@@ -103,6 +103,8 @@ struct State {
     want: Vec<String>,
     quotes: Vec<Quote>,
     fetched: Option<Instant>,
+    /// The symbols last fetched (a missing one is retried on the normal schedule, not at once).
+    asked: Vec<String>,
     failed: bool,
 }
 
@@ -131,8 +133,7 @@ fn start() {
                 return;
             }
             let job = with_state(|st| {
-                let have: Vec<&str> = st.quotes.iter().map(|q| q.symbol.as_str()).collect();
-                let changed = st.want.iter().any(|w| !have.contains(&w.as_str())) || st.quotes.len() != st.want.len();
+                let changed = st.want != st.asked;
                 let open = st.quotes.iter().any(|q| q.market_open);
                 let every = if st.failed { Duration::from_secs(120) } else if open { Duration::from_secs(60) } else { Duration::from_secs(15 * 60) };
                 let due = st.fetched.is_none_or(|t| t.elapsed() >= every);
@@ -172,6 +173,7 @@ fn fetch(want: &[String]) {
     }
     with_state(|st| {
         st.fetched = Some(Instant::now());
+        st.asked = want.to_vec();
         st.failed = failed;
         // Keep the last price of any that didn't come (greyed), in the order asked for.
         let old = std::mem::take(&mut st.quotes);

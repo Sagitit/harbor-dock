@@ -170,6 +170,30 @@ pub fn order_entries(order: &[(Strip, WidgetId)]) -> Vec<String> {
     order.iter().map(|(strip, id)| format!("{}:{}", if *strip == Strip::Right { "right" } else { "left" }, id.key())).collect()
 }
 
+/// The saved order after the shown widgets were rearranged: switched-off ones keep their
+/// places in the list, the shown ones fill the other places in their new order (any left over
+/// go at the end).
+pub fn merge_order(saved: &[String], shown: &[(Strip, WidgetId)]) -> Vec<String> {
+    let new = order_entries(shown);
+    let mut next = new.iter();
+    let is_shown = |e: &String| {
+        let name = e.split_once(':').map_or(e.as_str(), |p| p.1);
+        shown.iter().any(|(_, id)| id.key() == name)
+    };
+    let mut out: Vec<String> = Vec::new();
+    for e in saved {
+        if is_shown(e) {
+            if let Some(n) = next.next() {
+                out.push(n.clone());
+            }
+        } else {
+            out.push(e.clone());
+        }
+    }
+    out.extend(next.cloned());
+    out
+}
+
 /// A widget to lay out: the width it wants and the narrowest it can be drawn (screen pixels).
 #[derive(Clone, Copy, Debug)]
 pub struct StripItem {
@@ -336,5 +360,16 @@ mod tests {
         let mut c = Config::default();
         c.now_playing = false;
         assert!(order(&c).is_empty());
+    }
+
+    #[test]
+    fn moving_keeps_switched_off_widgets_in_their_places() {
+        let saved: Vec<String> = ["left:music", "left:weather", "right:stocks", "right:steam"].iter().map(|s| s.to_string()).collect();
+        // Weather and Steam are off; Stocks was moved before Music, on the left.
+        let shown = vec![(Strip::Left, WidgetId::Stocks), (Strip::Left, WidgetId::Music)];
+        assert_eq!(merge_order(&saved, &shown), vec!["left:stocks", "left:weather", "left:music", "right:steam"]);
+        // A shown widget the saved list lacks goes at the end.
+        let shown = vec![(Strip::Left, WidgetId::Music), (Strip::Right, WidgetId::Battery)];
+        assert_eq!(merge_order(&saved[..2], &shown), vec!["left:music", "left:weather", "right:battery"]);
     }
 }

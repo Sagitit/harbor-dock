@@ -2735,6 +2735,11 @@ impl Dock {
             return;
         }
         crate::widgets::steam::keep_watching(self.cfg.steam_downloads);
+        // A press or a slider drag in progress carries over (by widget, as places may shift).
+        let held_id = match &self.widget_held {
+            Some(Held::Press { i, .. } | Held::Slider(i)) => self.widgets.get(*i).map(|w| w.widget.id()),
+            _ => None,
+        };
         let order = crate::widgets::order(&self.cfg);
         let mut old = std::mem::take(&mut self.widgets);
         let mut changed = false;
@@ -2769,7 +2774,19 @@ impl Dock {
             self.drop_slot(&slot);
             changed = true;
         }
-        self.widget_held = None;
+        let now = held_id.and_then(|id| self.widgets.iter().position(|w| w.widget.id() == id));
+        self.widget_held = match (self.widget_held.take(), now) {
+            (Some(Held::Press { x0, dx, .. }), Some(i)) => Some(Held::Press { i, x0, dx }),
+            (Some(Held::Slider(_)), Some(i)) => Some(Held::Slider(i)),
+            (held, _) => {
+                if held.is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                None
+            }
+        };
         for i in 0..self.widgets.len() {
             changed |= self.redraw_widget(i);
         }
@@ -3137,13 +3154,7 @@ impl Dock {
                 let order: Vec<_> = self.widgets.iter().map(|w| (w.strip, w.widget.id())).collect();
                 if order != before {
                     // Widgets switched off keep their places for when they come back.
-                    let mut entries = crate::widgets::order_entries(&order);
-                    for e in &self.cfg.widget_order {
-                        let name = e.split_once(':').map_or(e.as_str(), |p| p.1);
-                        if !order.iter().any(|(_, id)| id.key() == name) {
-                            entries.push(e.clone());
-                        }
-                    }
+                    let entries = crate::widgets::merge_order(&self.cfg.widget_order, &order);
                     self.edit_config(|c| c.widget_order = entries);
                 }
                 self.relayout_islands();
