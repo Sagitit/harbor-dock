@@ -204,6 +204,11 @@ pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|c| c.open)))
 }
 
+/// Where the open panel is on screen (None while closed).
+pub fn open_at() -> Option<RECT> {
+    WIN.with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().filter(|c| c.open).map(|c| c.stage.panel())))
+}
+
 /// The clock was clicked. The panel grows out of `from`, its highlight on screen (corners
 /// `from_r` pixels round).
 pub fn toggle(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32) {

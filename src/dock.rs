@@ -3465,6 +3465,8 @@ pub struct StatusArea {
     promo_countdown: u32,
     /// The clock shows the notifications dot.
     dot: bool,
+    /// The zone drawn lit (its panel open).
+    lit: Option<usize>,
     /// A tray icon held down: its key, where it was pressed, and whether it is being dragged.
     tray_drag: Option<(String, (f32, f32), bool)>,
 }
@@ -3796,6 +3798,7 @@ impl Dock {
             tl: f32::NAN,
             promo_countdown: 5,
             dot: false,
+            lit: None,
             tray_drag: None,
         });
         self.sys = crate::status::read();
@@ -3820,16 +3823,9 @@ impl Dock {
         let tray: Vec<_> = all.into_iter().filter(|t| t.promoted).collect();
         let glyphs = self.sys.glyphs();
         let overflow_open = crate::overflow::is_open();
+        let lit = self.lit_zone(overflow as usize + tray.len());
         let Some(st) = self.status.as_mut() else { return };
-        // The system icons, then the clock, come after the "^" and the tray icons.
-        let after = overflow as usize + tray.len();
-        let lit = if crate::calendar::is_open() {
-            Some(after + 1)
-        } else if crate::quick::is_open() {
-            Some(after)
-        } else {
-            None
-        };
+        st.lit = lit;
         let look = crate::gfx::StatusLook {
             overflow,
             overflow_open,
@@ -4002,6 +3998,26 @@ impl Dock {
         }
     }
 
+    /// The zone to show lit: the clock while the calendar is open, the system icons while Quick
+    /// Settings is (`after`: how many zones come before the system icons). Only on the dock of
+    /// the display the panel is on.
+    fn lit_zone(&self, after: usize) -> Option<usize> {
+        let m = self.monitor;
+        let here = |r: Option<RECT>| {
+            r.is_some_and(|r| {
+                let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                x >= m.left && x < m.right && y >= m.top && y < m.bottom
+            })
+        };
+        if here(crate::calendar::open_at()) {
+            Some(after + 1)
+        } else if here(crate::quick::open_at()) {
+            Some(after)
+        } else {
+            None
+        }
+    }
+
     pub fn on_status_timer(&mut self) {
         let Some(st) = self.status.as_mut() else { return };
         // Every few seconds: did you change which icons show next to the clock in Windows' Settings?
@@ -4012,8 +4028,12 @@ impl Dock {
             crate::notes::recount();
         }
         let dot_changed = st.dot != (crate::notes::count() > 0);
+        // (A panel closed while the dock was busy, say in a menu: it missed the redraw then.)
+        let after = st.overflow as usize + st.tray_keys.len();
+        let lit_was = st.lit;
         let now = crate::status::read();
-        if now != self.sys || dot_changed {
+        let lit_changed = self.lit_zone(after) != lit_was;
+        if now != self.sys || dot_changed || lit_changed {
             self.sys = now;
             self.redraw_status();
             self.update_label();

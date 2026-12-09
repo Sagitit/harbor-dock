@@ -162,7 +162,11 @@ impl Stage {
     /// Returns true if the window moved: anything moving in it is then out of place, so call
     /// [`Stage::rest`].
     pub fn place(&mut self, hwnd: HWND, from: RECT, from_r: f32, panel: RECT, room: RECT, s: f32) -> bool {
-        let frame = on_screen(frame_for(from, union(room, panel), (24.0 * s).round() as i32));
+        // Room round it for the spring's give past the panel's size (about 3% of how far it
+        // travels: more for tall menus).
+        let big = (panel.right - panel.left).max(panel.bottom - panel.top) as f32;
+        let pad = (24.0 * s).max(big * 0.06).round() as i32;
+        let frame = on_screen(frame_for(from, union(room, panel), pad));
         let moved = frame != self.frame;
         self.frame = frame;
         self.panel = panel;
