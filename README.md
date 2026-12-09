@@ -4,7 +4,7 @@
 
 # Harbor Dock
 
-**A fast, glassy, macOS-style dock for Windows 11.**
+**A fast, glassy, dock for Windows 11.**
 
 A single 1.8 MB program written in Rust, drawn on the same GPU animation engine as Windows itself.
 
