@@ -540,6 +540,8 @@ pub fn click(key: &str, kind: Click, at: POINT) {
                     double
                 });
                 if double {
+                    // The second click of a double-click: Windows sends a double-click
+                    // message in place of its button-down.
                     send(WM_LBUTTONDBLCLK);
                     send(WM_LBUTTONUP);
                 } else {
@@ -548,16 +550,31 @@ pub fn click(key: &str, kind: Click, at: POINT) {
                     if version >= 4 {
                         send(NIN_SELECT);
                     }
+                    // Some apps ignore clicks on their icon (BitChord opens only from its
+                    // menu): if nothing at all shows soon, show the window it hid.
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(owner, Some(&mut pid));
+                    let exe = crate::apps::window_exe(owner);
+                    if pid != 0 && !exe.is_empty() {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(700));
+                            if !crate::apps::shows_anything(pid) {
+                                crate::apps::show_hidden(&exe);
+                            }
+                        });
+                    }
                 }
             }
             Click::Open => {
-                // One button-up (for apps that open on a click) inside a double-click (for
-                // apps that open on one), and the newer "selected" signal.
-                send(WM_LBUTTONDBLCLK);
+                // Exactly what a real double-click on the icon sends (some apps, e.g. Java
+                // ones, count the clicks themselves).
+                send(WM_LBUTTONDOWN);
                 send(WM_LBUTTONUP);
                 if version >= 4 {
                     send(NIN_SELECT);
                 }
+                send(WM_LBUTTONDBLCLK);
+                send(WM_LBUTTONUP);
             }
             Click::Right => {
                 send(WM_RBUTTONDOWN);

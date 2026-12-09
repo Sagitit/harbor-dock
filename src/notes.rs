@@ -218,12 +218,33 @@ pub fn newest() -> Result<Newest> {
     COUNT.store(count, Ordering::Relaxed);
     let Some((_, n)) = best else { return Ok(Newest { allowed: true, count, note: None, logo: None }) };
     let note = to_note(&n).map(|(_, note)| note);
-    let logo = n
-        .AppInfo()
-        .and_then(|i| i.DisplayInfo())
-        .and_then(|d| d.GetLogo(windows::Foundation::Size { Width: 48.0, Height: 48.0 }))
-        .and_then(|r| r.cast::<windows::Storage::Streams::IRandomAccessStreamReference>())
-        .and_then(|r| crate::media::decode(&r))
-        .ok();
+    // The app's logo: kept per app (looked up once). Windows' own logo for it if it gives one,
+    // else the app's icon from the Start menu's app list.
+    static LOGOS: std::sync::Mutex<Vec<(String, Option<(Vec<u8>, u32, u32)>)>> = std::sync::Mutex::new(Vec::new());
+    let aumid = note.as_ref().map(|x| x.aumid.clone()).unwrap_or_default();
+    let cached = LOGOS.lock().ok().and_then(|l| l.iter().find(|(a, _)| *a == aumid).map(|(_, p)| p.clone()));
+    let logo = match cached {
+        Some(hit) => hit,
+        None => {
+            let from_windows = n
+                .AppInfo()
+                .and_then(|i| i.DisplayInfo())
+                .and_then(|d| d.GetLogo(windows::Foundation::Size { Width: 48.0, Height: 48.0 }))
+                .and_then(|r| r.cast::<windows::Storage::Streams::IRandomAccessStreamReference>())
+                .and_then(|r| crate::media::decode(&r))
+                .ok();
+            let logo = from_windows.or_else(|| (!aumid.is_empty()).then(|| crate::apps::load_icon(&format!("shell:AppsFolder\\{aumid}"), 48)).flatten());
+            if let Ok(mut l) = LOGOS.lock() {
+                if l.len() > 32 {
+                    l.clear();
+                }
+                // A failed look isn't kept, so it's tried again next time.
+                if logo.is_some() {
+                    l.push((aumid, logo.clone()));
+                }
+            }
+            logo
+        }
+    };
     Ok(Newest { allowed: true, count, note, logo })
 }

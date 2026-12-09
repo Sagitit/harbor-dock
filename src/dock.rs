@@ -2063,13 +2063,28 @@ impl Dock {
         if windows.is_empty() {
             // Running with only a tray icon (its window closed to the tray): open it from
             // there, instead of starting a second copy.
-            let mut at = POINT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut at);
-            }
-            if !self.items[i].launch.is_empty() && crate::tray::open_from_tray(&self.items[i].launch, at) {
-                self.bounce(i);
-                return;
+            let exe = self.items[i].launch.clone();
+            if exe.to_ascii_lowercase().ends_with(".exe") && apps::is_running(&exe) {
+                let mut at = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut at);
+                }
+                if crate::tray::open_from_tray(&exe, at) {
+                    // Some apps don't open from their icon (BitChord): if no window shows
+                    // soon, show the one it hid.
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        if apps::main_windows(&exe, true).is_empty() {
+                            apps::show_hidden(&exe);
+                        }
+                    });
+                    self.bounce(i);
+                    return;
+                }
+                if apps::show_hidden(&exe) {
+                    self.bounce(i);
+                    return;
+                }
             }
             self.launch(i);
             return;
@@ -2674,7 +2689,8 @@ enum Held {
     /// is now, and the order before (to put back).
     Move { n: u32, dx: f32, left: f32, before: Vec<(crate::widgets::Strip, crate::widgets::WidgetId)> },
     /// Being made wider or narrower: which, and the mouse x and its width at the start.
-    Resize { i: usize, x0: f32, w0: f32 },
+    /// `left`: the left edge was grabbed (dragging it left makes the widget wider).
+    Resize { i: usize, x0: f32, w0: f32, left: bool },
 }
 
 thread_local! {
@@ -2897,9 +2913,11 @@ impl Dock {
         unsafe {
             SetCapture(self.hwnd);
         }
-        if self.on_grip(x, y) == Some(i) {
-            self.widget_held = Some(Held::Resize { i, x0: x, w0: self.widgets[i].state.w });
-            return true;
+        if let Some((g, left_edge)) = self.on_grip(x, y) {
+            if g == i {
+                self.widget_held = Some(Held::Resize { i, x0: x, w0: self.widgets[i].state.w, left: left_edge });
+                return true;
+            }
         }
         if self.widgets[i].widget.on_press(x - left, y - (m.win_h - m.plate_h), s) {
             self.widget_held = Some(Held::Slider(i));
@@ -2913,9 +2931,9 @@ impl Dock {
         true
     }
 
-    /// The widget whose outer edge (the one away from the apps) is under (x, y), give or take
-    /// 6 px: dragging it there makes the widget wider or narrower.
-    fn on_grip(&self, x: f32, y: f32) -> Option<usize> {
+    /// The widget whose left or right edge is under (x, y), give or take 6 px, and whether it's
+    /// the left one: dragging either edge makes the widget wider or narrower.
+    fn on_grip(&self, x: f32, y: f32) -> Option<(usize, bool)> {
         let m = self.metrics();
         if !self.hovering || y < m.win_h - m.plate_h || y > m.win_h {
             return None;
@@ -2926,8 +2944,13 @@ impl Dock {
             if left.is_nan() || w.state.max <= w.state.min {
                 return None;
             }
-            let edge = if w.strip == crate::widgets::Strip::Left { left } else { left + w.state.w };
-            ((x - edge).abs() <= reach).then_some(i)
+            if (x - left).abs() <= reach {
+                Some((i, true))
+            } else if (x - (left + w.state.w)).abs() <= reach {
+                Some((i, false))
+            } else {
+                None
+            }
         })
     }
 
@@ -2972,10 +2995,10 @@ impl Dock {
                 self.widget_move_to(x);
                 true
             }
-            Some(Held::Resize { i, x0, w0 }) => {
+            Some(Held::Resize { i, x0, w0, left }) => {
                 GRIP.with(|g| g.set(true));
                 let Some(w) = self.widgets.get(i) else { return true };
-                let width = crate::widgets::slot::resize_width(w0, x - x0, w.strip == crate::widgets::Strip::Left, w.state.min, w.state.max);
+                let width = crate::widgets::slot::resize_width(w0, x - x0, left, w.state.min, w.state.max);
                 let key = w.widget.id().key().to_string();
                 self.cfg.widget_widths.insert(key, width / m.s);
                 if self.redraw_widget(i) {
@@ -3136,7 +3159,13 @@ impl Dock {
                     self.relayout_islands();
                 }
                 if let Some(zone) = pressed.filter(|&z| self.widget_at(x, y) == Some((i, Some(z)))) {
-                    self.widgets[i].widget.click(zone);
+                    if self.widgets[i].widget.id() == crate::widgets::WidgetId::Notices {
+                        // The dock's own notifications (above the calendar), rising out of the
+                        // widget, as from the clock.
+                        self.open_notices_from(i);
+                    } else {
+                        self.widgets[i].widget.click(zone);
+                    }
                 }
             }
         }
@@ -3851,6 +3880,27 @@ impl Dock {
         let top = wr.top + (m.win_h - m.plate_h) as i32;
         let left = wr.left + (self.layout.status_left + z[0]) as i32;
         (RECT { left, top, right: left + (z[1] - z[0]) as i32, bottom: top + m.plate_h as i32 }, top)
+    }
+
+    /// Opens the calendar and notifications panel out of widget `i`.
+    fn open_notices_from(&mut self, i: usize) {
+        let m = self.metrics();
+        let Some(&left) = self.layout.widget_left.get(i) else { return };
+        if left.is_nan() {
+            return;
+        }
+        let w = self.widgets[i].state.w;
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        let top = wr.top + (m.win_h - m.plate_h) as i32;
+        let l = wr.left + left as i32;
+        let zone = RECT { left: l, top, right: l + w as i32, bottom: top + m.plate_h as i32 };
+        let inset = (4.0 * m.s) as i32;
+        let from = RECT { left: zone.left + inset, top: zone.top + inset, right: zone.right - inset, bottom: zone.bottom - inset };
+        self.on_mouse_leave();
+        crate::calendar::toggle(&self.gfx.engine(), zone, top, from, 10.0 * m.s);
     }
 
     /// A zone's hover highlight on screen, and how round its corners are (pixels): the shape a

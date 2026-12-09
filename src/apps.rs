@@ -659,3 +659,108 @@ pub fn is_admin_window(hwnd: HWND) -> bool {
         admin
     }
 }
+
+/// The main windows of a program, by its path: top-level, not owned by another window, with a
+/// title bar and a title, not a tool window, and at least 300 × 200. `visible`: only shown
+/// ones, else only hidden ones (an app closed to the tray keeps its window, hidden).
+pub fn main_windows(exe: &str, visible: bool) -> Vec<HWND> {
+    struct Find {
+        exe: String,
+        visible: bool,
+        found: Vec<(i64, HWND)>,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            let f = &mut *(l.0 as *mut Find);
+            if IsWindowVisible(h).as_bool() != f.visible || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+                return TRUE;
+            }
+            let style = GetWindowLongW(h, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            if style & WS_CAPTION.0 != WS_CAPTION.0 || ex & WS_EX_TOOLWINDOW.0 != 0 || GetWindowTextLengthW(h) == 0 {
+                return TRUE;
+            }
+            let mut r = RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            let (w, hh) = ((r.right - r.left) as i64, (r.bottom - r.top) as i64);
+            if w < 300 || hh < 200 {
+                return TRUE;
+            }
+            if window_exe(h).eq_ignore_ascii_case(&f.exe) {
+                f.found.push((w * hh, h));
+            }
+            TRUE
+        }
+    }
+    let mut f = Find { exe: exe.to_string(), visible, found: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut Find as isize));
+    }
+    // Biggest first.
+    f.found.sort_by(|a, b| b.0.cmp(&a.0));
+    f.found.into_iter().map(|(_, h)| h).collect()
+}
+
+/// Shows an app that's running with its window hidden (closed to the tray). True if it had one.
+pub fn show_hidden(exe: &str) -> bool {
+    let Some(&h) = main_windows(exe, false).first() else { return false };
+    unsafe {
+        let _ = ShowWindow(h, SW_SHOW);
+    }
+    activate(h);
+    true
+}
+
+/// Whether a program (by path) is running at all.
+pub fn is_running(exe: &str) -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+                if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case(name) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+/// Whether a process has any window showing at all (a window, a menu, a pop-up).
+pub fn shows_anything(pid: u32) -> bool {
+    struct Find {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            let f = &mut *(l.0 as *mut Find);
+            let mut p = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut p));
+            if p == f.pid && IsWindowVisible(h).as_bool() {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(h, &mut r);
+                if r.right - r.left > 4 && r.bottom - r.top > 4 {
+                    f.found = true;
+                    return FALSE;
+                }
+            }
+            TRUE
+        }
+    }
+    let mut f = Find { pid, found: false };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut Find as isize));
+    }
+    f.found
+}
