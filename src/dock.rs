@@ -3264,6 +3264,11 @@ impl Dock {
                 // may have none yet), so "after the one clicked" means where it really is.
                 let showing: Vec<_> = self.widgets.iter().map(|w| (w.strip, w.widget.id())).collect();
                 if self.edit_config(|c| {
+                    // Switched on elsewhere since the menu opened (the file as it is now): left
+                    // where it was put.
+                    if crate::widgets::enabled(c, new) {
+                        return;
+                    }
                     c.widget_order = crate::widgets::merge_order(&c.widget_order, &showing);
                     crate::widgets::set_enabled(c, new, true);
                     c.widget_order.retain(|e| !is(e, new));

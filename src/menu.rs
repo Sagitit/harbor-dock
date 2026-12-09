@@ -281,9 +281,9 @@ struct Menu {
     last_frame: Option<std::time::Instant>,
     /// The text box being typed in: its id and its text so far.
     editing: Option<(usize, crate::textedit::TextEdit)>,
-    /// The key that just opened a text box also types a character next (Space, Enter): it's
-    /// dropped, not typed.
-    skip_char: bool,
+    /// The key that opened a text box (Space, Enter, an arrow), until it's let go: the spaces
+    /// and Enters it types meanwhile (held down, it repeats) are dropped, not typed.
+    opener: Option<u16>,
 }
 
 thread_local! {
@@ -419,7 +419,7 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.unfolding = None;
         m.folding.clear();
         m.editing = None;
-        m.skip_char = false;
+        m.opener = None;
         m.shown_px = (-1, -1);
         m.region = (-1, -1, -1);
         if !m.layout() {
@@ -600,7 +600,7 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             frames: crate::frames::FrameClock::new(),
             last_frame: None,
             editing: None,
-            skip_char: false,
+            opener: None,
         })
     }
 }
@@ -1217,7 +1217,7 @@ impl Menu {
     /// A typed character (WM_CHAR) while a text box has the caret. False if none has it.
     fn on_char(&mut self, c: u32) -> bool {
         let hwnd = self.hwnd;
-        if std::mem::take(&mut self.skip_char) && self.editing.is_some() && (c == 0x20 || c == 0x0D) {
+        if self.opener.is_some() && self.editing.is_some() && (c == 0x20 || c == 0x0D) {
             return true;
         }
         let Some((id, t)) = self.editing.as_mut() else { return false };
@@ -1538,6 +1538,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            WM_KEYUP => {
+                with(|m| {
+                    if m.opener == Some(wp.0 as u16) {
+                        m.opener = None;
+                    }
+                });
+                LRESULT(0)
+            }
             WM_CHAR if with(|m| m.on_char(wp.0 as u32)).unwrap_or(false) => LRESULT(0),
             WM_KEYDOWN if with(|m| m.on_key(VIRTUAL_KEY(wp.0 as u16))).unwrap_or(false) => LRESULT(0),
             WM_KEYDOWN => {
@@ -1563,7 +1571,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 let was = m.editing.is_some();
                                 let p = m.hover.filter(|&r| m.visible(r, &m.placed(false).0)).and_then(|r| m.press(r));
                                 // A text box opened from the keyboard: this key's character isn't typed.
-                                m.skip_char = !was && m.editing.is_some();
+                                if !was && m.editing.is_some() {
+                                    m.opener = Some(wp.0 as u16);
+                                }
                                 p
                             })
                             .flatten(),
