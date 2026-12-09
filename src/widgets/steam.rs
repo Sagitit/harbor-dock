@@ -43,6 +43,10 @@ pub struct Active {
     /// Bytes to download, and bytes to write into place (0: not said yet).
     pub total: u64,
     pub stage: u64,
+    /// Bytes already written into place when it (re)started: a paused download goes on from there.
+    pub stage_done: u64,
+    /// The same for the bytes to download (for updates that say no stage size).
+    pub download_done: u64,
 }
 
 /// What Steam's log says is updating now, by app id.
@@ -59,18 +63,21 @@ impl Updates {
         let Ok(id) = id.parse::<u32>() else { return };
         if let Some(sizes) = what.strip_prefix("update started : ") {
             // "download 0/204502592, store 0/0, …, stage 0/263174264"
-            let total_of = |name: &str| {
+            // Part `k` (0: done so far, 1: in all) of "name done/all".
+            let part = |name: &str, k: usize| {
                 sizes
                     .split(',')
                     .map(str::trim)
                     .find_map(|p| p.strip_prefix(name))
-                    .and_then(|p| p.trim().split('/').nth(1))
+                    .and_then(|p| p.trim().split('/').nth(k))
                     .and_then(|n| n.trim().parse::<u64>().ok())
                     .unwrap_or(0)
             };
-            let a = self.active.entry(id).or_insert(Active { phase: Phase::Downloading, total: 0, stage: 0 });
-            a.total = total_of("download");
-            a.stage = total_of("stage");
+            let a = self.active.entry(id).or_insert(Active { phase: Phase::Downloading, total: 0, stage: 0, stage_done: 0, download_done: 0 });
+            a.total = part("download", 1);
+            a.stage = part("stage", 1);
+            a.stage_done = part("stage", 0);
+            a.download_done = part("download", 0);
             a.phase = Phase::Downloading;
         } else if let Some(state) = what.strip_prefix("App update changed : ") {
             let state = state.trim();
@@ -90,7 +97,7 @@ impl Updates {
                 None
             };
             if let Some(phase) = phase {
-                self.active.entry(id).or_insert(Active { phase, total: 0, stage: 0 }).phase = phase;
+                self.active.entry(id).or_insert(Active { phase, total: 0, stage: 0, stage_done: 0, download_done: 0 }).phase = phase;
             }
         } else if let Some(state) = what.strip_prefix("state changed : ") {
             if state.contains("Update Paused") {
@@ -134,17 +141,18 @@ fn steam_dir() -> Option<String> {
     }
 }
 
-fn steam_running() -> bool {
+/// Steam's process id, if it's running.
+fn steam_pid() -> Option<u32> {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return None };
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut found = false;
+        let mut found = None;
         if Process32FirstW(snap, &mut e).is_ok() {
             loop {
                 let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
                 if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("steam.exe") {
-                    found = true;
+                    found = Some(e.th32ProcessID);
                     break;
                 }
                 if Process32NextW(snap, &mut e).is_err() {
@@ -157,26 +165,65 @@ fn steam_running() -> bool {
     }
 }
 
-/// Bytes actually on disk under a folder (Steam pre-sizes files as sparse files, so their
-/// length says nothing; what's been written does).
-fn bytes_on_disk(dir: &std::path::Path) -> u64 {
-    use windows::Win32::Storage::FileSystem::GetCompressedFileSizeW;
-    let mut total = 0u64;
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-    for e in entries.flatten() {
+/// Bytes actually written under a folder. Steam usually pre-sizes the files as sparse files,
+/// so their length says nothing and what's on disk is what's been written. But it sometimes
+/// reserves the whole game up front (a new install, say): then every file is already full
+/// size on disk, and this can't tell (None).
+fn bytes_on_disk(dir: &std::path::Path) -> Option<u64> {
+    let (mut total, mut files, mut sparse) = (0u64, 0u32, 0u32);
+    let whole = tally(dir, &mut total, &mut files, &mut sparse);
+    // Only when every file is sparse: one reserved in full would count as done. An empty or
+    // missing folder, or one that couldn't all be read, can't tell either.
+    (whole && files > 0 && sparse == files).then_some(total)
+}
+
+/// Adds up `dir`; false if any of it couldn't be read.
+fn tally(dir: &std::path::Path, total: &mut u64, files: &mut u32, sparse: &mut u32) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW};
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let mut whole = true;
+    for e in entries {
+        let Ok(e) = e else { return false };
         let p = e.path();
-        if p.is_dir() {
-            total += bytes_on_disk(&p);
+        let Ok(meta) = e.metadata() else { return false };
+        if meta.is_dir() {
+            whole &= tally(&p, total, files, sparse);
         } else {
+            *files += 1;
+            if meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE.0 != 0 {
+                *sparse += 1;
+            }
             let wide = HSTRING::from(p.as_os_str());
             let mut high = 0u32;
             let low = unsafe { GetCompressedFileSizeW(&wide, Some(&mut high)) };
-            if low != u32::MAX {
-                total += ((high as u64) << 32) | low as u64;
+            if low == u32::MAX {
+                return false;
             }
+            *total += ((high as u64) << 32) | low as u64;
         }
     }
-    total
+    whole
+}
+
+/// Everything Steam has written to disk since it started (bytes), or None if Windows won't say.
+fn steam_written(pid: u32) -> Option<u64> {
+    use windows::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut io = IO_COUNTERS::default();
+        let ok = GetProcessIoCounters(h, &mut io).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        ok.then_some(io.WriteTransferCount)
+    }
+}
+
+/// How many of a download's `total` bytes are done. `on_disk`: what the download folder holds,
+/// when that can tell (see [`bytes_on_disk`]). Otherwise: `at_start` (done when it last
+/// started, from Steam's log) plus `written_since` (what Steam has written since then), or
+/// Steam's own saved count `saved` if that's further on.
+pub fn progress(on_disk: Option<u64>, at_start: u64, written_since: u64, saved: u64, total: u64) -> u64 {
+    on_disk.unwrap_or_else(|| (at_start + written_since).max(saved)).min(total)
 }
 
 /// A picture file (the game's icon), as premultiplied BGRA pixels.
@@ -241,15 +288,21 @@ struct Watch {
     /// Per game: its name, its library folder and its icon (looked up once).
     games: HashMap<u32, (String, String, Option<Picture>)>,
     steam_icon: Option<Picture>,
-    /// Per game: bytes on disk so far, and when they were counted (counting walks every
-    /// file of the download, so not more than every few seconds).
-    disk: HashMap<u32, (std::time::Instant, u64)>,
+    /// Per game: bytes on disk so far (None: can't tell, see `bytes_on_disk`) and Steam's own
+    /// saved count, and when they were looked at (counting walks every file of the download,
+    /// so not more than every few seconds).
+    disk: HashMap<u32, (std::time::Instant, Phase, (Option<u64>, u64))>,
+    /// Per game: done when its download last started (the log's count, and where the bar starts
+    /// from), and which Steam had written how much by then.
+    base: HashMap<u32, (u64, u64, u32, Option<u64>)>,
+    /// Per game: the most it has shown done (the bar never goes back).
+    shown: HashMap<u32, u64>,
 }
 
 impl Watch {
     fn new(steam: String) -> Self {
         let steam_icon = crate::apps::load_icon(&format!("{steam}\\steam.exe"), 64).map(Arc::new);
-        Watch { steam, log_at: u64::MAX, partial: String::new(), updates: Updates::default(), games: HashMap::new(), steam_icon, disk: HashMap::new() }
+        Watch { steam, log_at: u64::MAX, partial: String::new(), updates: Updates::default(), games: HashMap::new(), steam_icon, disk: HashMap::new(), base: HashMap::new(), shown: HashMap::new() }
     }
 
     /// Reads what Steam has added to its log since the last look.
@@ -299,29 +352,75 @@ impl Watch {
         g
     }
 
-    fn downloads(&mut self) -> Vec<Download> {
+    fn downloads(&mut self, pid: u32) -> Vec<Download> {
         self.read_log();
         let active: Vec<(u32, Active)> = self.updates.active.iter().map(|(k, v)| (*k, *v)).collect();
+        let written = steam_written(pid);
+        // Steam downloads one game at a time; if more than one is going, its writes can't be
+        // shared out between them, so none gets them.
+        let downloading = active.iter().filter(|(_, a)| matches!(a.phase, Phase::Downloading | Phase::Preparing)).count();
         let mut out = Vec::new();
         for (id, a) in active {
             let (name, lib, icon) = self.game(id);
             let total = if a.stage > 0 { a.stage } else { a.total };
             let done = match a.phase {
                 Phase::Downloading | Phase::Preparing => {
-                    let fresh = self.disk.get(&id).filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3)).map(|(_, b)| *b);
-                    let bytes = fresh.unwrap_or_else(|| {
-                        let b = bytes_on_disk(&std::path::Path::new(&lib).join("steamapps").join("downloading").join(id.to_string()));
-                        self.disk.insert(id, (std::time::Instant::now(), b));
-                        b
+                    // Looked at again every few seconds, and afresh when the stage changes.
+                    let fresh = self.disk.get(&id).filter(|(at, phase, _)| *phase == a.phase && at.elapsed() < std::time::Duration::from_secs(3)).map(|(_, _, b)| *b);
+                    let (on_disk, saved) = fresh.unwrap_or_else(|| {
+                        let on_disk = bytes_on_disk(&std::path::Path::new(&lib).join("steamapps").join("downloading").join(id.to_string()));
+                        // Steam's own count, saved in the game's manifest now and then: only while
+                        // that manifest is about this same download (the same size), not the last one.
+                        let saved = if on_disk.is_some() || a.stage == 0 {
+                            0
+                        } else {
+                            let acf = std::fs::read_to_string(std::path::Path::new(&lib).join("steamapps").join(format!("appmanifest_{id}.acf"))).unwrap_or_default();
+                            let num = |k: &str| field(&acf, k).and_then(|v| v.parse::<u64>().ok());
+                            if num("BytesToStage") == Some(total) { num("BytesStaged").unwrap_or(0) } else { 0 }
+                        };
+                        self.disk.insert(id, (std::time::Instant::now(), a.phase, (on_disk, saved)));
+                        (on_disk, saved)
                     });
-                    bytes.min(total)
+                    let logged = if a.stage > 0 { a.stage_done } else { a.download_done };
+                    // Where it was when this (re)start was first seen (the saved count, if that's
+                    // further on: the log's may be old), and what Steam had written by then. It
+                    // counts from there again on a new start (resumed after a pause), another
+                    // Steam or a counter that went back (Steam restarted), and until the download
+                    // proper starts (making room for the game isn't progress), and while another
+                    // game downloads too (its writes aren't this one's).
+                    let base = self.base.get(&id).copied();
+                    let restarted = base.is_some_and(|b| b.0 != logged || b.2 != pid);
+                    let stale = restarted || base.is_none_or(|b| b.3.is_none() || written.is_some_and(|w| Some(w) < b.3)) || a.phase != Phase::Downloading || downloading > 1;
+                    if stale {
+                        let start = if base.is_some() && !restarted { self.shown.get(&id).copied().unwrap_or(0) } else { logged.max(saved) };
+                        self.base.insert(id, (logged, start, pid, written));
+                    }
+                    if restarted {
+                        // Steam says where it is now: start from that, even if it's further back.
+                        self.shown.remove(&id);
+                    }
+                    let (_, start, _, at) = self.base[&id];
+                    // Steam's writes are bytes written into place: they only measure against a
+                    // stage size, not against the (compressed) bytes to download.
+                    let since = match (written, at) {
+                        (Some(w), Some(a0)) if a.stage > 0 => w.saturating_sub(a0),
+                        _ => 0,
+                    };
+                    let now = progress(on_disk, start, since, saved, total);
+                    // Never backwards (a counter that couldn't be read for a moment, say).
+                    let shown = self.shown.entry(id).or_insert(0);
+                    *shown = (*shown).max(now).min(total);
+                    *shown
                 }
                 _ => total,
             };
             let frac = if total == 0 { 0.0 } else { (done as f64 / total as f64).clamp(0.0, 0.99) as f32 };
             out.push(Download { id, name, phase: a.phase, frac, done, total, icon });
         }
-        self.disk.retain(|id, _| self.updates.active.contains_key(id));
+        let active = &self.updates.active;
+        self.disk.retain(|id, _| active.contains_key(id));
+        self.base.retain(|id, _| active.contains_key(id));
+        self.shown.retain(|id, _| active.contains_key(id));
         out.sort_by(|a, b| b.frac.total_cmp(&a.frac).then(a.id.cmp(&b.id)));
         out
     }
@@ -376,11 +475,11 @@ fn start() {
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             }
-            if steam_running() {
+            if let Some(pid) = steam_pid() {
                 if watch.is_none() {
                     watch = steam_dir().map(Watch::new);
                 }
-                let now = watch.as_mut().map(|w| w.downloads()).unwrap_or_default();
+                let now = watch.as_mut().map(|w| w.downloads(pid)).unwrap_or_default();
                 let busy = !now.is_empty();
                 publish(now);
                 std::thread::sleep(Duration::from_secs(if busy { 1 } else { 3 }));
@@ -521,6 +620,32 @@ mod tests {
         assert_eq!(u.active.get(&460930).map(|a| a.phase), Some(Phase::Installing));
         let u = feed_until(WILDLANDS, 8);
         assert!(u.active.is_empty());
+    }
+
+    #[test]
+    fn a_resumed_download_remembers_how_far_it_had_got() {
+        let mut u = Updates::default();
+        u.feed("[2026-12-09 14:31:12] AppID 292030 update started : download 481266176/64516970512, store 0/0, reuse 0/0, delta 0/0, stage 534847678/69810855672 ");
+        let a = u.active.get(&292030).expect("active");
+        assert_eq!((a.total, a.stage, a.stage_done), (64516970512, 69810855672, 534847678));
+    }
+
+    #[test]
+    fn progress_of_a_download_steam_reserved_in_full() {
+        // Sparse files (an update): what's on disk is what's been written.
+        assert_eq!(progress(Some(300), 100, 50, 0, 1000), 300);
+        // Reserved in full (a new install): where it was at its start, plus what Steam wrote since.
+        assert_eq!(progress(None, 100, 50, 0, 1000), 150);
+        // Steam's own saved count, when it's further on.
+        assert_eq!(progress(None, 100, 50, 400, 1000), 400);
+        // Never past the end.
+        assert_eq!(progress(None, 900, 500, 0, 1000), 1000);
+    }
+
+    #[test]
+    fn byte_counts_from_a_manifest() {
+        let acf = "\"AppState\"\n{\n\t\"BytesToStage\"\t\t\"69810855672\"\n\t\"BytesStaged\"\t\t\"638971150\"\n}";
+        assert_eq!(field(acf, "BytesStaged").and_then(|v| v.parse::<u64>().ok()), Some(638971150));
     }
 
     #[test]
