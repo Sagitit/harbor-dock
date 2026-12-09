@@ -67,16 +67,40 @@ pub trait Widget {
     fn on_release(&mut self, _u: f32) {}
 }
 
-static DOCK_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// The docks tucked away (by window): widgets pause only when every dock is.
+static HIDDEN: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+static DOCKS_SEEN: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether the dock is showing (widgets that read things in the background pause while it's
 /// tucked away).
 pub fn dock_shown() -> bool {
-    DOCK_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+    let hidden = HIDDEN.lock().map(|h| h.len()).unwrap_or(0);
+    let seen = DOCKS_SEEN.lock().map(|s| s.len()).unwrap_or(0);
+    hidden == 0 || hidden < seen
 }
 
-pub fn set_dock_shown(shown: bool) {
-    DOCK_SHOWN.store(shown, std::sync::atomic::Ordering::Relaxed);
+pub fn set_dock_shown(dock: isize, shown: bool) {
+    if let Ok(mut s) = DOCKS_SEEN.lock() {
+        if !s.contains(&dock) {
+            s.push(dock);
+        }
+    }
+    if let Ok(mut h) = HIDDEN.lock() {
+        h.retain(|&d| d != dock);
+        if !shown {
+            h.push(dock);
+        }
+    }
+}
+
+/// A dock went away (its display was unplugged).
+pub fn forget_dock(dock: isize) {
+    if let Ok(mut s) = DOCKS_SEEN.lock() {
+        s.retain(|&d| d != dock);
+    }
+    if let Ok(mut h) = HIDDEN.lock() {
+        h.retain(|&d| d != dock);
+    }
 }
 
 /// A new widget of this kind.

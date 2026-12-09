@@ -473,11 +473,13 @@ pub fn owner_pid(key: &str) -> u32 {
 /// For an app that's running with only its tray icon (its window closed to the tray): opens
 /// its window the way the icon does when double-clicked. False if it has no tray icon.
 pub fn open_from_tray(exe: &str, at: POINT) -> bool {
-    let want = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
+    // The same program by full path (a portable copy elsewhere with the same name isn't it).
+    let norm = |p: &str| p.replace('/', "\\").to_lowercase();
+    let want = norm(exe);
     let Some(key) = ICONS.with(|i| {
         i.borrow()
             .iter()
-            .find(|t| t.callback != 0 && t.exe.rsplit(['\\', '/']).next().unwrap_or(&t.exe).to_lowercase() == want)
+            .find(|t| t.callback != 0 && norm(&t.exe) == want)
             .map(|t| t.key.clone())
     }) else {
         return false;
@@ -545,17 +547,20 @@ pub fn click(key: &str, kind: Click, at: POINT) {
                     send(WM_LBUTTONDBLCLK);
                     send(WM_LBUTTONUP);
                 } else {
+                    // Some apps ignore clicks on their icon (BitChord opens only from its
+                    // menu): if nothing showed before and nothing shows soon after, show the
+                    // window it hid. (An app that was showing a window may be hiding it on
+                    // purpose: OBS's icon click does.)
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(owner, Some(&mut pid));
+                    let was_showing = pid != 0 && crate::apps::shows_anything(pid);
                     send(WM_LBUTTONDOWN);
                     send(WM_LBUTTONUP);
                     if version >= 4 {
                         send(NIN_SELECT);
                     }
-                    // Some apps ignore clicks on their icon (BitChord opens only from its
-                    // menu): if nothing at all shows soon, show the window it hid.
-                    let mut pid = 0u32;
-                    GetWindowThreadProcessId(owner, Some(&mut pid));
                     let exe = crate::apps::window_exe(owner);
-                    if pid != 0 && !exe.is_empty() {
+                    if pid != 0 && !was_showing && !exe.is_empty() {
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_millis(700));
                             if !crate::apps::shows_anything(pid) {

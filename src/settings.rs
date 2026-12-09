@@ -1604,11 +1604,20 @@ impl Settings {
         let Some(f) = self.fonts.as_ref() else { return };
         let Some((_, t)) = self.editing.as_ref() else { return };
         let n = t.text().chars().count();
-        let at = (0..=n).min_by(|&a, &b| {
-            let da = (left - shift + self.text_width(&t.before(a), &f.body) - x).abs();
-            let db = (left - shift + self.text_width(&t.before(b), &f.body) - x).abs();
-            da.total_cmp(&db)
-        });
+        // The text gets wider with each character: find the place by halving (a long text
+        // would otherwise be measured once per character).
+        let x_of = |a: usize| left - shift + self.text_width(&t.before(a), &f.body);
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if x_of(mid) < x {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        // `lo` is the first place at or past the click: it, or the one before, is nearer.
+        let at = Some(if lo > 0 && (x - x_of(lo - 1)).abs() <= (x_of(lo) - x).abs() { lo - 1 } else { lo });
         let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         if let (Some(at), Some((_, t))) = (at, self.editing.as_mut()) {
             t.place(at, extend);

@@ -141,6 +141,8 @@ const HEALTH_EVERY_MS: u32 = 5000;
 const TIMER_REPAIR: usize = 42;
 /// Online updates: time to ask GitHub, or to switch to a downloaded update (see `update`).
 const TIMER_UPDATE: usize = 43;
+/// Controller timer: widgets changed while a menu held the docks; tell them once it lets go.
+const TIMER_MEDIA: usize = 44;
 /// Health checks in a row that found a dock hidden by Windows.
 static CLOAKED_CHECKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The dock window seen hidden by Windows on the last health check (0: none).
@@ -360,7 +362,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             unsafe {
                 let _ = KillTimer(hwnd, id);
             }
-            if matches!(id, TIMER_CONFIG | TIMER_REBUILD) && DOCKS.with(|d| d.try_borrow_mut().is_err()) {
+            if matches!(id, TIMER_CONFIG | TIMER_REBUILD | TIMER_MEDIA) && DOCKS.with(|d| d.try_borrow_mut().is_err()) {
                 // The context menu pumps messages while borrowing the docks. Keep this
                 // notification pending until the menu releases them.
                 unsafe { SetTimer(hwnd, id, 150, None) };
@@ -368,6 +370,10 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             match id {
                 TIMER_REFRESH => for_each_dock(|d| d.refresh()),
+                TIMER_MEDIA => unsafe {
+                    let _ = KillTimer(hwnd, TIMER_MEDIA);
+                    for_each_dock(|d| d.widgets_changed());
+                },
                 TIMER_CONFIG => {
                     let cfg = config::Config::load().0;
                     if cfg.status_area {
@@ -573,7 +579,12 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         },
         media::WM_APP_MEDIA => {
             // The song, or play/pause, changed (or the app playing it).
-            for_each_dock(|d| d.widgets_changed());
+            if DOCKS.with(|d| d.try_borrow_mut().is_err()) {
+                // A menu holds the docks: tell them once it lets go.
+                unsafe { SetTimer(hwnd, TIMER_MEDIA, 150, None) };
+            } else {
+                for_each_dock(|d| d.widgets_changed());
+            }
             LRESULT(0)
         }
         startup::WM_APP_STARTUP_CHANGED => {
@@ -715,6 +726,7 @@ fn sync_docks() {
             if !keep {
                 dock::forget_icon_spots(dock.hwnd);
                 unsafe {
+                    crate::widgets::forget_dock(dock.hwnd.0 as isize);
                     let _ = DestroyWindow(dock.hwnd);
                 }
             }

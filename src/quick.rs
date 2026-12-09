@@ -1608,7 +1608,7 @@ fn device_menu(mic: bool) {
     };
     // The press that just closed this menu (on its own arrow) doesn't open it again: the
     // arrow opens and closes it, and two menus never overlap mid-animation.
-    if crate::menu::just_closed_by_press_in(button) {
+    if LAST_DEVICE_MENU.with(|l| l.get()) == Some(mic) && crate::menu::just_closed_by_press_in(button) {
         with(|c| {
             c.menu_up = false;
             c.draw();
@@ -1628,6 +1628,7 @@ fn device_menu(mic: bool) {
     entries.push(Entry::Separator);
     entries.push(Entry::item(SETTINGS, "Sound settings", Some('\u{E713}')));
     crate::menu::grow_from(button);
+    LAST_DEVICE_MENU.with(|l| l.set(Some(mic)));
     let picked = crate::menu::run(&engine, hwnd, entries, (button.left + button.right) / 2, button.top + (4.0 * s) as i32);
     with(|c| c.menu_up = false);
     match picked {
@@ -1861,4 +1862,10 @@ unsafe extern "system" fn close_soon(_: HWND, _: u32, id: usize, _: u32) {
     if is_open() {
         close();
     }
+}
+
+thread_local! {
+    /// Which device menu was open last (true: the microphone's): a press on the *other*
+    /// arrow that closed it should still open that one.
+    static LAST_DEVICE_MENU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }

@@ -241,12 +241,15 @@ struct Watch {
     /// Per game: its name, its library folder and its icon (looked up once).
     games: HashMap<u32, (String, String, Option<Picture>)>,
     steam_icon: Option<Picture>,
+    /// Per game: bytes on disk so far, and when they were counted (counting walks every
+    /// file of the download, so not more than every few seconds).
+    disk: HashMap<u32, (std::time::Instant, u64)>,
 }
 
 impl Watch {
     fn new(steam: String) -> Self {
         let steam_icon = crate::apps::load_icon(&format!("{steam}\\steam.exe"), 64).map(Arc::new);
-        Watch { steam, log_at: u64::MAX, partial: String::new(), updates: Updates::default(), games: HashMap::new(), steam_icon }
+        Watch { steam, log_at: u64::MAX, partial: String::new(), updates: Updates::default(), games: HashMap::new(), steam_icon, disk: HashMap::new() }
     }
 
     /// Reads what Steam has added to its log since the last look.
@@ -304,12 +307,21 @@ impl Watch {
             let (name, lib, icon) = self.game(id);
             let total = if a.stage > 0 { a.stage } else { a.total };
             let done = match a.phase {
-                Phase::Downloading | Phase::Preparing => bytes_on_disk(&std::path::Path::new(&lib).join("steamapps").join("downloading").join(id.to_string())).min(total),
+                Phase::Downloading | Phase::Preparing => {
+                    let fresh = self.disk.get(&id).filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3)).map(|(_, b)| *b);
+                    let bytes = fresh.unwrap_or_else(|| {
+                        let b = bytes_on_disk(&std::path::Path::new(&lib).join("steamapps").join("downloading").join(id.to_string()));
+                        self.disk.insert(id, (std::time::Instant::now(), b));
+                        b
+                    });
+                    bytes.min(total)
+                }
                 _ => total,
             };
             let frac = if total == 0 { 0.0 } else { (done as f64 / total as f64).clamp(0.0, 0.99) as f32 };
             out.push(Download { id, name, phase: a.phase, frac, done, total, icon });
         }
+        self.disk.retain(|id, _| self.updates.active.contains_key(id));
         out.sort_by(|a, b| b.frac.total_cmp(&a.frac).then(a.id.cmp(&b.id)));
         out
     }

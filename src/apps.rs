@@ -705,7 +705,8 @@ pub fn main_windows(exe: &str, visible: bool) -> Vec<HWND> {
 pub fn show_hidden(exe: &str) -> bool {
     let Some(&h) = main_windows(exe, false).first() else { return false };
     unsafe {
-        let _ = ShowWindow(h, SW_SHOW);
+        // Asynchronously: a hung app mustn't hang the dock.
+        let _ = ShowWindowAsync(h, SW_SHOW);
     }
     activate(h);
     true

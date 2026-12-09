@@ -478,7 +478,7 @@ impl Dock {
         let border_col = self.cfg.glass().border;
         // The whole dock slides down/up as one piece for auto-hide.
         self.tucked = false;
-        crate::widgets::set_dock_shown(true);
+        crate::widgets::set_dock_shown(self.hwnd.0 as isize, true);
         if self.stowed {
             self.stowed = false;
             self.sync_liquid();
@@ -1359,7 +1359,7 @@ impl Dock {
         }
         let m = self.metrics();
         self.tucked = true;
-        crate::widgets::set_dock_shown(false);
+        crate::widgets::set_dock_shown(self.hwnd.0 as isize, false);
         self.reveal_slide = false;
         let rest = self.rest_offset();
         let _ = self.gfx.root.SetOffset(v3(rest.X, m.plate_h + self.margin_px() + 4.0 * m.s, 0.0));
@@ -1389,7 +1389,7 @@ impl Dock {
             return;
         }
         self.tucked = false;
-        crate::widgets::set_dock_shown(true);
+        crate::widgets::set_dock_shown(self.hwnd.0 as isize, true);
         self.stowed = false;
         self.sync_liquid();
         self.set_rest_region();
@@ -1561,7 +1561,12 @@ impl Dock {
 
     /// While magnified, the input/drawing area grows to fit the enlarged icons.
     fn set_hover_region(&self) {
-        self.set_hover_region_with(None);
+        // Keep room for a label that's showing.
+        let extra = self.label.as_ref().filter(|l| l.Opacity().unwrap_or(0.0) > 0.01).and_then(|l| {
+            let (o, sz) = (l.Offset().ok()?, l.Size().ok()?);
+            Some((o.X - 2.0, o.X + sz.X + 2.0))
+        });
+        self.set_hover_region_with(extra);
     }
 
     /// The hover area, plus `extra` (a label reaching past the dock's ends: the region also
@@ -2104,7 +2109,7 @@ impl Dock {
         let fg = unsafe { GetForegroundWindow() };
         // Windows doesn't let the dock bring back or minimize a window that runs as
         // administrator (Task Manager does). Starting the app again does: it shows its window.
-        if !windows.contains(&fg) && apps::is_admin_window(windows[0]) {
+        if !windows.contains(&fg) && unsafe { IsIconic(windows[0]) }.as_bool() && apps::is_admin_window(windows[0]) {
             self.launch(i);
             return;
         }

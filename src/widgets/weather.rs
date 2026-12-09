@@ -176,6 +176,14 @@ fn fetch(city: &str, fahrenheit: bool, known: Option<(f64, f64, String)>) {
                 if st.got_for.0 != city {
                     st.now = None;
                     st.place = place;
+                } else if st.got_for.1 != fahrenheit {
+                    // Same city, other unit: show the reading it has, in the new unit.
+                    if let Some(w) = st.now.as_mut() {
+                        let conv = |t: f32| if fahrenheit { t * 9.0 / 5.0 + 32.0 } else { (t - 32.0) * 5.0 / 9.0 };
+                        w.temp = conv(w.temp);
+                        w.high = conv(w.high);
+                        w.low = conv(w.low);
+                    }
                 }
                 st.got_for = (city.to_string(), fahrenheit);
             }

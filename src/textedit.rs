@@ -138,8 +138,18 @@ impl TextEdit {
     }
 }
 
-/// The clipboard's text, if it has any.
+/// The clipboard's text, if it has any. Read on another thread: an app that makes its
+/// clipboard text only when asked (and is busy) could otherwise hold up the dock for up to
+/// 30 s; after half a second it's given up on.
 pub fn clipboard_text() -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_clipboard());
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(500)).ok().flatten()
+}
+
+fn read_clipboard() -> Option<String> {
     use windows::Win32::Foundation::{HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Memory::*;
@@ -148,12 +158,14 @@ pub fn clipboard_text() -> Option<String> {
         let text = (|| {
             let h: HANDLE = GetClipboardData(13 /* CF_UNICODETEXT */).ok()?;
             let g = HGLOBAL(h.0);
+            // Never past the end of the data, even if the text isn't ended as it should be.
+            let max = GlobalSize(g) / 2;
             let p = GlobalLock(g) as *const u16;
             if p.is_null() {
                 return None;
             }
             let mut n = 0;
-            while *p.add(n) != 0 {
+            while n < max && *p.add(n) != 0 {
                 n += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
