@@ -609,7 +609,7 @@ impl Dock {
         // the icon (see `layout_marks`). The group sits at the icon's centre line.
         let dot = c.CreateContainerVisual()?;
         // The usual white dot would vanish on light glass: dark there.
-        let mut dot_col = parse_color(&self.cfg.indicator_color, (255, 255, 255, 224));
+        let mut dot_col = crate::look::mark_color(&self.cfg);
         if self.cfg.glass().light && dot_col.0 > 200 && dot_col.1 > 200 && dot_col.2 > 200 {
             dot_col = (0, 0, 0, 190);
         }
@@ -632,10 +632,11 @@ impl Dock {
         let (icon_y, dot_d, dot_y) = self.rows();
         let g = self.g.clone().ok_or_else(|| Error::from(E_FAIL))?;
         let props = c.CreatePropertySet()?;
-        for (k, v) in [("R", self.win_w / 2.0), ("C", self.win_w / 2.0), ("S", 1.0), ("Y", icon_y), ("Lift", 0.0), ("A", 0.0)] {
+        for (k, v) in [("R", self.win_w / 2.0), ("C", 0.0), ("S", 1.0), ("Y", icon_y), ("Lift", 0.0), ("A", 0.0)] {
             props.InsertScalar(&HSTRING::from(k), v)?;
         }
-        let x = "(p.R + g.H * (p.C - p.R))";
+        // C: how far magnifying moves it from its resting centre R (so a change of layout glides, hovered or not).
+        let x = "(p.R + g.H * p.C)";
         let k = "(p.A * (1 + g.H * (p.S - 1) + p.Lift))";
         let refs: [(&str, &CompositionPropertySet); 2] = [("p", &props), ("g", &g)];
         bind(&c, &slot, "Offset", &format!("Vector3({x} - {}, p.Y, 0)", m.base / 2.0), &refs)?;
@@ -1119,7 +1120,7 @@ impl Dock {
             if let Some(d) = drag.filter(|d| d.item == i) {
                 // The dragged icon sticks to the mouse, lifted slightly; faded when it will be removed.
                 snap(p, "R", &mut it.r, d.pos.0);
-                set(p, "C", d.pos.0);
+                set(p, "C", 0.0);
                 snap(p, "Y", &mut it.y, (d.pos.1 - m.base / 2.0).clamp(0.0, icon_y));
                 snap(p, "Lift", &mut it.lift, 0.08);
                 let _ = it.slot.SetOpacity(if d.remove { 0.4 } else { 1.0 });
@@ -1129,7 +1130,7 @@ impl Dock {
                 // New icon: appear in place, growing from nothing.
                 it.fresh = false;
                 snap(p, "R", &mut it.r, rest.centers[i]);
-                set(p, "C", l.centers[i]);
+                set(p, "C", l.centers[i] - rest.centers[i]);
                 glide(&c, p, "A", &mut it.appear, 1.0, dur);
                 if let Some(a) = &anims {
                     let _ = it.slot.SetImplicitAnimations(a);
@@ -1139,7 +1140,7 @@ impl Dock {
                 glide(&c, p, "R", &mut it.r, rest.centers[i], dur);
             }
             if mouse.is_some() {
-                set(p, "C", l.centers[i]);
+                set(p, "C", l.centers[i] - rest.centers[i]);
                 set(p, "S", l.scales[i]);
             }
             glide(&c, p, "Y", &mut it.y, icon_y, dur);
@@ -1277,7 +1278,7 @@ impl Dock {
         if self.label_for.as_ref() != Some(&key) {
             let first_show = self.label_for.is_none() || label.Opacity().unwrap_or(0.0) < 0.01;
             if let Some(surface) = &self.label_surface {
-                if let Ok((w, h)) = self.gfx.draw_label(surface, &text, m.s, self.cfg.glass().liquid) {
+                if let Ok((w, h)) = self.gfx.draw_label(surface, &text, m.s, self.cfg.glass().liquid, crate::look::widget_look(&self.cfg, false, (0.0, 0.0, 0.0)).family, self.cfg.glass().light) {
                     let _ = label.SetSize(v2(w, h));
                 }
             }
@@ -1708,9 +1709,20 @@ impl Dock {
         }
         if !self.hovering {
             self.set_rest_region();
-        }
-        else if !self.widget_wide() {
+        } else {
             self.set_hover_region();
+        }
+        // A widget still landing (this timer came early, set for something else): the window fits
+        // the dock again once it's there.
+        if let Some(t) = self.widget_wide_until {
+            let left = t.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+            if left > 0 {
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_REGION, left + 20, None);
+                }
+            } else {
+                self.widget_wide_until = None;
+            }
         }
     }
 
@@ -2810,7 +2822,9 @@ pub fn grip_cursor() -> bool {
 /// What a widget is drawn with: sized with the dock, like the clock.
 fn widget_ctx<'a>(gfx: &'a Gfx, cfg: &'a Config, m: &Metrics, c: &'a Compositor, hover: Option<usize>, pressed: Option<usize>, width: Option<f32>) -> crate::widgets::Ctx<'a> {
     let k = ((cfg.icon_size + 2.0 * cfg.padding) / (52.0 + 2.0 * 9.0)).clamp(0.6, 1.4);
-    crate::widgets::Ctx { gfx, c, cfg, h: m.plate_h, s: m.s * k, radius: (cfg.corner_radius * m.s).min(m.plate_h / 2.0), light: cfg.glass().light, hover, pressed, width }
+    let light = cfg.glass().light;
+    let look = crate::look::widget_look_now(cfg, light);
+    crate::widgets::Ctx { gfx, c, cfg, h: m.plate_h, s: m.s * k, radius: (cfg.corner_radius * m.s).min(m.plate_h / 2.0), light, look, hover, pressed, width }
 }
 
 impl Dock {
@@ -2951,6 +2965,7 @@ impl Dock {
     fn redraw_widget(&mut self, i: usize) -> bool {
         let m = self.metrics();
         let c = self.gfx.compositor.clone();
+        let resizing = matches!(self.widget_held, Some(Held::Resize { .. }));
         // Resizing a widget: everything follows the mouse as it goes, nothing trails behind.
         let dur = if matches!(self.widget_held, Some(Held::Resize { .. })) { 0 } else { self.cfg.dock_ms() };
         let Some(slot) = self.widgets.get_mut(i) else { return false };
@@ -2963,9 +2978,10 @@ impl Dock {
                 slot.drawn = key;
                 let _ = slot.sprite.SetSize(v2(drawn.w.ceil(), ctx.h));
                 slot.zones = drawn.zones;
-                // It shows more or less than before (made wider or narrower): the new layout fades in
-                // rather than popping.
-                if slot.form.is_some_and(|f| f != drawn.form) && self.cfg.dock_ms() > 0 && !crate::motion::reduced() {
+                // It shows more or less than before (being made wider or narrower): the new layout fades
+                // in rather than popping. (Not when its own contents change: a battery starting to
+                // charge shouldn't flash the widget.)
+                if slot.form.is_some_and(|f| f != drawn.form) && resizing && self.cfg.dock_ms() > 0 && !crate::motion::reduced() {
                     let fade = || -> Result<()> {
                         let a = c.CreateScalarKeyFrameAnimation()?;
                         a.InsertKeyFrame(0.0, 0.25)?;
@@ -3945,6 +3961,8 @@ impl Dock {
             pressed: st.pressed,
             lit,
             ink: self.cfg.glass().light,
+            family: crate::look::widget_look(&self.cfg, false, (0.0, 0.0, 0.0)).family,
+            sub: crate::look::widget_look(&self.cfg, self.cfg.glass().light, (0.0, 0.0, 0.0)).sub,
         };
         let look_dot = look.dot;
         // The clock and tray grow and shrink with the dock (sized for the default 52 px icons).

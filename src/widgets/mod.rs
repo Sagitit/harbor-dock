@@ -29,6 +29,8 @@ pub struct Ctx<'a> {
     pub radius: f32,
     /// Light glass: draw dark.
     pub light: bool,
+    /// How text, labels and bars are drawn (the widget look).
+    pub look: crate::look::WidgetLook,
     /// The part under the mouse, and the part held down.
     pub hover: Option<usize>,
     pub pressed: Option<usize>,

@@ -50,7 +50,7 @@ const PAGES: [(&str, &str, (f32, f32, f32)); 7] = [
 ];
 
 /// Dock background presets: id, name, colour, blur.
-pub(crate) const BACKGROUNDS: [(&str, &str, &str, bool); 8] = [
+pub(crate) const BACKGROUNDS: [(&str, &str, &str, bool); 10] = [
     ("system", "Follow Windows", "system", true),
     ("liquid", "Liquid glass", "liquid", true),
     ("acrylic", "Acrylic", "acrylic", true),
@@ -59,6 +59,8 @@ pub(crate) const BACKGROUNDS: [(&str, &str, &str, bool); 8] = [
     ("light", "Light glass", "#F2F2F799", true),
     ("clear", "Clear glass", "#FFFFFF14", true),
     ("black", "Solid black", "#000000FF", false),
+    ("card", "Apple cards", "card", false),
+    ("card-glass", "Apple glass cards", "card-glass", true),
 ];
 
 /// Tile colours behind icons: (choice, label, setting).
@@ -72,7 +74,7 @@ const TILES: [(&str, &str, &str); 6] = [
 ];
 
 /// Colours for the running-app mark: (choice, label, setting).
-const MARK_COLORS: [(&str, &str, &str); 7] = [
+const MARK_COLORS: [(&str, &str, &str); 8] = [
     ("white", "White", "#FFFFFFE0"),
     ("blue", "Blue", "#0A84FFFF"),
     ("green", "Green", "#30D158FF"),
@@ -80,6 +82,7 @@ const MARK_COLORS: [(&str, &str, &str); 7] = [
     ("pink", "Pink", "#FF375FFF"),
     ("purple", "Purple", "#BF5AF2FF"),
     ("yellow", "Yellow", "#FFD60AFF"),
+    ("accent", "Windows accent", "accent"),
 ];
 
 /// The dock's outline: (choice, label, setting).
@@ -267,7 +270,7 @@ pub(crate) fn palette(dark: bool, accent: D2D1_COLOR_F) -> Pal {
 /// Dark or light, and the accent colour WinUI uses for that theme.
 pub fn theme() -> (bool, D2D1_COLOR_F) {
     let ui = UISettings::new().ok();
-    let dark = ui.as_ref().and_then(|u| u.GetColorValue(UIColorType::Background).ok()).is_none_or(|c| c.R < 128);
+    let dark = crate::look::dark();
     (dark, accent_for(ui.as_ref(), dark))
 }
 
@@ -691,6 +694,12 @@ impl View<'_> {
                 };
                 BACKGROUNDS.iter().find(|b| rgb(b.2) == rgb(&c.background_color)).map_or("custom".into(), |b| b.0.to_string())
             }
+            "style" => crate::look::current_style(c).into(),
+            "widget_look" => match c.widget_look.trim().to_ascii_lowercase().as_str() {
+                "apple" => "apple".into(),
+                "windows" => "windows".into(),
+                _ => "classic".into(),
+            },
             "border" => {
                 if crate::config::parse_color(&c.border_color, (255, 255, 255, 0x2E)).3 == 0 { "none".into() } else { preset(&OUTLINES, &c.border_color) }
             }
@@ -846,6 +855,16 @@ impl View<'_> {
                         ],
                     });
                 }
+                background.push(Section {
+                    header: Some("Widgets and clock"),
+                    rows: vec![row(
+                        "widget_look",
+                        "\u{E8A9}",
+                        "Widget look",
+                        "Classic, Apple (a coloured tile, big bold numbers, grey labels) or Windows 11",
+                        Choice(vec![("classic".into(), "Classic".into()), ("apple".into(), "Apple".into()), ("windows".into(), "Windows".into())]),
+                    )],
+                });
                 let mut background = card("\u{E771}", "Background", None, background);
                 background.summary = self.shown(&background.sections, "background");
                 let mut shape = card(
@@ -861,7 +880,16 @@ impl View<'_> {
                     ]),
                 );
                 shape.summary = format!("Corners {} · Outline {}", self.shown(&shape.sections, "corner_radius"), self.shown(&shape.sections, "border").to_lowercase());
-                Page { cards: vec![icons, mark, background, shape], sections: Vec::new() }
+                let mut styles: Vec<(String, String)> = crate::look::STYLES.iter().map(|s| (s.0.to_string(), s.1.to_string())).collect();
+                styles.push(("custom".into(), "Custom".into()));
+                let style = row(
+                    "style",
+                    "{E790}",
+                    "Style",
+                    "How the dock looks, in one go. Changing any look setting below makes it Custom",
+                    Choice(styles),
+                );
+                Page { cards: vec![icons, mark, background, shape], sections: vec![Section { header: None, rows: vec![style] }] }
             }
             1 => {
                 let auto = c.auto_hide;
@@ -1403,6 +1431,8 @@ impl Settings {
                 self.cfg.background_color = b.2.into();
                 self.cfg.background_blur = b.3;
             }
+            "style" => crate::look::apply_style(&mut self.cfg, v),
+            "widget_look" => self.cfg.widget_look = v.into(),
             "border" => {
                 let Some(t) = OUTLINES.iter().find(|t| t.0 == v) else { return };
                 self.cfg.border_color = t.2.into();
@@ -1491,7 +1521,8 @@ impl Settings {
         if let Some(k) = self.sub.filter(|k| *k < page.cards.len()) {
             return page.cards.into_iter().nth(k).map(|c| c.sections).unwrap_or_default();
         }
-        let mut sections = Vec::new();
+        // A page's own rows come first (the Look page's Style switch sits above its cards).
+        let mut sections = page.sections;
         if !page.cards.is_empty() {
             let rows = page
                 .cards
@@ -1501,7 +1532,6 @@ impl Settings {
                 .collect();
             sections.push(Section { header: None, rows });
         }
-        sections.extend(page.sections);
         // Every page of settings ends with a way back to how they started.
         if self.page < PAGES.len() - 1 {
             sections.push(Section {
@@ -1533,6 +1563,7 @@ impl Settings {
                 c.icon_background = d.icon_background;
                 c.indicator_style = d.indicator_style;
                 c.indicator_color = d.indicator_color;
+                c.widget_look = d.widget_look.clone();
                 c.background_color = d.background_color;
                 c.background_blur = d.background_blur;
                 c.steady_blur = d.steady_blur;
@@ -2875,8 +2906,26 @@ mod tests {
         "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
         "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",
         "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "widgets_tips",
-        "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit",
+        "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit", "style", "widget_look",
     ];
+
+    #[test]
+    fn the_style_switch_is_first_on_the_look_page_and_reads_custom_for_todays_settings() {
+        let cfg = Config::default();
+        let v = View { cfg: &cfg, startup: true, displays: &[] };
+        let page = v.page(0);
+        assert_eq!(page.sections[0].rows[0].key, "style");
+        assert_eq!(v.get_choice("style"), "custom");
+        let mut apple = Config::default();
+        crate::look::apply_style(&mut apple, "apple");
+        assert_eq!(View { cfg: &apple, startup: true, displays: &[] }.get_choice("style"), "apple");
+    }
+
+    #[test]
+    fn the_widget_look_row_reads_the_setting() {
+        let cfg = Config { widget_look: "windows".into(), ..Config::default() };
+        assert_eq!(View { cfg: &cfg, startup: true, displays: &[] }.get_choice("widget_look"), "windows");
+    }
 
     fn liquid() -> Config {
         Config { background_color: "liquid".into(), ..Config::default() }

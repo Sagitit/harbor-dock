@@ -30,6 +30,7 @@ mod tiles;
 mod calendar;
 mod effects;
 mod liquid;
+mod look;
 mod mica;
 mod widgets;
 mod frames;

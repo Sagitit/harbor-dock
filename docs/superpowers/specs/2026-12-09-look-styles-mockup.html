@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Harbor Dock: five styles</title>
+<style>
+:root { --accent:#4cc2ff; }
+* { box-sizing:border-box; }
+body { margin:0; font:13px "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; color:#fff; background:#0b0b0c; }
+header { position:sticky; top:0; z-index:50; padding:10px 18px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; background:#0b0b0cee; backdrop-filter:blur(10px); border-bottom:1px solid #222; }
+header b { font-size:15px; margin-right:6px; }
+header button { font:inherit; padding:6px 12px; border-radius:8px; border:1px solid #444; background:#1d1d1f; color:#eee; cursor:pointer; }
+header button.on { background:#3a6df0; border-color:#3a6df0; }
+header .note { opacity:.7; font-size:12px; }
+.gl { font-family:"Segoe Fluent Icons","Segoe MDL2 Assets"; font-style:normal; font-size:16px; line-height:1; display:inline-block; }
+h2 { margin:22px 20px 8px; font-size:14px; color:#aaa; font-weight:600; letter-spacing:.3px; }
+.desc { margin:0 20px 10px; color:#999; font-size:12.5px; max-width:1100px; }
+
+/* The desktop */
+.fitwrap { margin:0 20px; overflow:hidden; border-radius:14px; }
+.desk { position:relative; width:1500px; height:820px; transform-origin:0 0;
+  background: radial-gradient(circle at 18% 28%, #b5653a 0, transparent 42%), radial-gradient(circle at 78% 62%, #2f6496 0, transparent 48%), radial-gradient(circle at 50% 100%, #6b3f6e 0, transparent 40%), linear-gradient(160deg,#3b2a20,#1b2733); }
+body.light .desk { background: radial-gradient(circle at 20% 30%, #ffc9a0 0, transparent 45%), radial-gradient(circle at 78% 62%, #9cc8ff 0, transparent 50%), linear-gradient(160deg,#f3e6d8,#dfe9f5); }
+.lbl { position:absolute; font-size:11.5px; color:#fffc; background:#0007; padding:2px 8px; border-radius:10px; }
+
+/* Shared building blocks, styled per look below */
+.panel { position:absolute; color:var(--ink); }
+.row { display:flex; align-items:center; gap:10px; }
+.col { display:flex; flex-direction:column; }
+.grow { flex:1; }
+.muted { color:var(--muted); }
+.big { font-family:"Segoe UI Variable Display","Segoe UI",sans-serif; font-weight:var(--bigw); font-size:var(--bigs); letter-spacing:-.2px; }
+.sw { width:36px; height:20px; border-radius:10px; background:var(--swoff); position:relative; flex:none; cursor:pointer; transition:background .15s; }
+.sw::after { content:""; position:absolute; top:3px; left:3px; width:14px; height:14px; border-radius:7px; background:#fff; transition:left .18s cubic-bezier(.3,.7,.3,1); }
+.sw.on { background:var(--swon); }
+.sw.on::after { left:19px; }
+input[type=range] { -webkit-appearance:none; appearance:none; height:var(--trackh); border-radius:var(--trackr,4px); width:100%; background:linear-gradient(to right, var(--fill) var(--v), var(--track) var(--v)); outline:none; }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:var(--thumb); height:var(--thumb); border-radius:50%; background:var(--thumbc); border:var(--thumbb); box-shadow:0 1px 3px #0006; }
+
+/* ========== Look A: today ========== */
+body.A { --ink:#fff; --muted:#bbb; --bigw:600; --bigs:15px; --swoff:rgba(255,255,255,.2); --swon:var(--accent); --trackh:4px; --fill:var(--accent); --track:rgba(255,255,255,.2); --thumb:16px; --thumbc:#fff; --thumbb:3px solid var(--accent); }
+.A .surf { background:rgba(28,28,30,.55); backdrop-filter:blur(30px) saturate(1.4); border-radius:16px; box-shadow:0 12px 32px #0006; }
+.A .tile { background:rgba(255,255,255,.07); border-radius:8px; }
+.A .tile.on { background:var(--accent); color:#000; }
+.A .menu .item { border-radius:6px; padding:7px 10px; }
+.A .menu .item:hover { background:rgba(255,255,255,.1); }
+
+/* ========== Look B/C: Apple widget style ========== */
+body.B, body.C { --ink:#fff; --muted:#98989f; --bigw:700; --bigs:20px; --swoff:#3a3a3e; --swon:#30d158; --trackh:26px; --trackr:13px; --fill:#fff; --track:rgba(255,255,255,.12); --thumb:0px; --thumbc:transparent; --thumbb:none; }
+.B .surf, .B .card { background:#161618; border:1px solid rgba(255,255,255,.07); box-shadow:0 10px 30px #0007; }
+.C .surf, .C .card { background:rgba(22,22,24,.58); backdrop-filter:blur(30px) saturate(1.8); border:1px solid rgba(255,255,255,.13); box-shadow:0 10px 30px #0005, inset 0 1px 0 rgba(255,255,255,.08); }
+.B .surf, .C .surf { border-radius:20px; }
+.B .card, .C .card { border-radius:18px; }
+.B .menu, .C .menu { border-radius:12px !important; }
+.B .menu .item, .C .menu .item { border-radius:6px; padding:4px 10px; margin:0 5px; }
+.B .menu .item:hover, .C .menu .item:hover { background:#0a84ff; }
+.B .menu .sep, .C .menu .sep { margin:5px 14px; }
+.circ { width:32px; height:32px; border-radius:16px; display:flex; align-items:center; justify-content:center; background:rgba(255,255,255,.14); flex:none; }
+.circ.on { background:#0a84ff; }
+
+/* ========== Look D: Microsoft (Windows 11) ========== */
+body.D { --ink:#fff; --muted:#c5c5c5; --bigw:600; --bigs:16px; --swoff:transparent; --swon:var(--accent); --trackh:4px; --fill:var(--accent); --track:rgba(255,255,255,.35); --thumb:18px; --thumbc:var(--accent); --thumbb:4px solid #454545; }
+.D .surf { background:rgba(36,36,36,.86); backdrop-filter:blur(50px) saturate(1.3); border:1px solid rgba(255,255,255,.08); border-top-color:rgba(255,255,255,.15); border-radius:8px; box-shadow:0 16px 32px #0007; }
+.D .sw { border:1px solid #ccc; } .D .sw::after { background:#ccc; top:2px; left:3px; } .D .sw.on { border-color:var(--accent); } .D .sw.on::after { background:#000; left:19px; }
+.D .menu .item { border-radius:4px; padding:7px 10px; margin:0 4px; }
+.D .menu .item:hover { background:rgba(255,255,255,.07); }
+
+/* ========== Look E: Liquid Glass ========== */
+body.E .surf, body.E .card { position:relative; background:rgba(40,40,46,.22);
+  backdrop-filter: url(#lens) blur(12px) saturate(1.8) brightness(1.04);
+  border:none; box-shadow: 0 10px 28px rgba(0,0,0,.28), inset 1.5px 1.5px 0 rgba(255,255,255,.55), inset -1px -1px 0 rgba(255,255,255,.22), inset 0 0 18px rgba(255,255,255,.10);
+  text-shadow: 0 1px 2px rgba(0,0,0,.45); }
+body.E .surf::before, body.E .card::before { content:""; position:absolute; inset:0; border-radius:inherit; pointer-events:none;
+  background: linear-gradient(160deg, rgba(255,255,255,.22) 0%, rgba(255,255,255,.05) 28%, rgba(255,255,255,0) 55%, rgba(255,255,255,.06) 100%); }
+body.E .surf > *, body.E .card > * { position:relative; }
+body.E .panel.surf { position:absolute; }
+/* Reduce transparency (Windows: Transparency effects off): the glass frosts over and gets more solid; nothing else changes. */
+body.rt.C .surf, body.rt.C .card { background:rgba(30,30,34,.94) !important; backdrop-filter:none !important; }
+body.rt.E .surf, body.rt.E .card { background:rgba(44,44,50,.93) !important; backdrop-filter:none !important; }
+body.rt.A .surf { background:rgba(36,36,40,.95); backdrop-filter:none; }
+body.rt.D .surf { background:#202020; backdrop-filter:none; }
+body.E .menu .item:hover { background:rgba(255,255,255,.22); }
+body.E .circ { background:rgba(255,255,255,.18); box-shadow: inset 1px 1px 0 rgba(255,255,255,.4); }
+body.E .circ.on { background:rgba(10,132,255,.85); }
+body.E { --muted:#e4e4ea; --track:rgba(255,255,255,.18); }
+body.E.light { --ink:#111; --muted:#333; }
+body.E.light .surf, body.E.light .card { text-shadow:none; background:rgba(255,255,255,.18); }
+body.E .win .side .sel { background:rgba(255,255,255,.22); }
+body.E .group { background:rgba(255,255,255,.07); }
+#winwrap { position:relative; }
+body.E #winwrap { padding:30px 0; background: radial-gradient(circle at 15% 20%, #b5653a 0, transparent 40%), radial-gradient(circle at 85% 80%, #2f6496 0, transparent 45%), linear-gradient(160deg,#3b2a20,#1b2733); border-radius:14px; }
+
+/* Apple sliders carry their icon inside, like Control Center */
+.slot { position:relative; display:flex; }
+.slot .gl { position:absolute; left:9px; top:50%; transform:translateY(-50%); color:#111; z-index:1; font-size:14px; pointer-events:none; }
+/* Nested corners follow the outer ones (outer radius minus the gap), so edges run parallel */
+.B .panel .card, .C .panel .card { border-radius:18px; }
+.B .card .circ, .C .card .circ { flex:none; }
+/* Menus */
+.menu { padding:5px 0; min-width:230px; }
+.menu .item { display:flex; align-items:center; gap:10px; cursor:default; }
+.menu .item .k { margin-left:auto; color:var(--muted); font-size:12px; }
+.menu .sep { height:1px; background:rgba(255,255,255,.1); margin:4px 10px; }
+.menu .head { padding:6px 15px 4px; color:var(--muted); font-size:11.5px; font-weight:600; }
+
+/* Dock */
+.dock { position:absolute; left:50%; bottom:10px; transform:translateX(-50%); display:flex; gap:8px; align-items:stretch; }
+.dock > div { white-space:nowrap; height:64px; display:flex; align-items:center; gap:10px; padding:0 14px; }
+.D .dock > div { height:54px; border-radius:8px; }
+.A .dock > div { border-radius:20px; }
+.app { position:relative; width:44px; height:44px; border-radius:12px; display:flex; align-items:center; justify-content:center; font-size:22px; }
+.A .app { border-radius:23%; box-shadow: inset 0 -3px 6px #0003, 0 2px 4px #0004; }
+.D .app { width:30px; height:30px; border-radius:7px; font-size:16px; margin:0 7px; }
+.app.run::after { content:""; position:absolute; left:50%; bottom:-7px; width:4px; height:4px; margin-left:-2px; border-radius:2px; background:#fff; opacity:.8; }
+.D .app.run::after { width:6px; height:3px; margin-left:-3px; bottom:-10px; background:#bbb; }
+.D .app.front::after { width:16px; margin-left:-8px; background:var(--accent); }
+
+/* Calendar month */
+.month { display:grid; grid-template-columns:repeat(7, 1fr); text-align:center; gap:2px; }
+.month span { height:30px; display:flex; align-items:center; justify-content:center; border-radius:15px; font-size:12.5px; }
+.month .wd { color:var(--muted); font-size:11px; height:22px; }
+.month .dim { color:#666; }
+.month .today { background:var(--todaybg); color:var(--todayink); font-weight:700; }
+body { --todaybg:var(--accent); --todayink:#000; }
+body.B, body.C { --todaybg:#ff453a; --todayink:#fff; }
+
+/* Settings window */
+.win { position:relative; width:1000px; height:560px; margin:0 20px 40px; display:flex; overflow:hidden; color:var(--ink); }
+.win .side { width:220px; padding:14px 8px; display:flex; flex-direction:column; gap:2px; }
+.win .side div { padding:8px 12px; border-radius:6px; display:flex; gap:10px; align-items:center; cursor:default; }
+.win .side .sel { background:rgba(255,255,255,.09); }
+.B .win .side .sel, .C .win .side .sel { background:#0a84ff; }
+.D .win .side .sel { background:rgba(255,255,255,.06); position:relative; }
+.D .win .side .sel::before { content:""; position:absolute; left:0; top:10px; bottom:10px; width:3px; border-radius:2px; background:var(--accent); }
+.win .main { flex:1; padding:22px 26px; overflow:auto; }
+.group { margin-bottom:14px; }
+.group .rowi { display:flex; align-items:center; gap:12px; padding:12px 14px; }
+.A .group, .D .group { display:flex; flex-direction:column; gap:3px; }
+.A .group .rowi { background:rgba(255,255,255,.06); border-radius:8px; }
+.D .group .rowi { background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.05); border-radius:6px; }
+.B .group, .C .group { border-radius:14px; overflow:hidden; }
+.B .group { background:#1f1f22; } .C .group { background:rgba(255,255,255,.06); }
+.B .group .rowi + .rowi, .C .group .rowi + .rowi { border-top:1px solid rgba(255,255,255,.07); }
+.seg { display:flex; padding:2px; border-radius:8px; background:rgba(255,255,255,.08); }
+.seg span { padding:4px 12px; border-radius:6px; font-size:12px; cursor:pointer; }
+.seg span.on { background:rgba(255,255,255,.22); }
+.D .seg span.on { background:var(--accent); color:#000; }
+.sel-box { padding:5px 10px; border-radius:6px; background:rgba(255,255,255,.08); font-size:12px; }
+.legend { margin:0 20px 6px; display:flex; gap:20px; color:#bbb; font-size:12px; flex-wrap:wrap; }
+</style></head>
+<body class="B">
+<svg width="0" height="0" style="position:absolute"><filter id="lens" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB"><feImage id="lensmap" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="28" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
+<header>
+  <b>Harbor Dock in five styles</b>
+  <button data-s="A">A · Today</button>
+  <button data-s="B">B · Apple, solid cards</button>
+  <button data-s="C">C · Apple, cards on glass</button>
+  <button data-s="E">E · Liquid Glass</button>
+  <button data-s="D">D · Microsoft (Windows 11)</button>
+  &nbsp; <button id="rt">Reduce transparency</button>
+  &nbsp; Wallpaper: <button id="wd" class="on">Dark</button><button id="wl">Light</button>
+  <span class="note">Everything is open at once. Switches and sliders work; hover the menus.</span>
+</header>
+
+<h2>THE DESKTOP: dock, calendar, Quick Settings, hidden icons, right-click menu</h2>
+<p class="desc" id="about"></p>
+<div class="fitwrap" id="fw"><div class="desk" id="desk"></div></div>
+
+<h2>SETTINGS WINDOW</h2>
+<div class="fitwrap" id="fw2" style="border-radius:0;background:transparent"><div id="winwrap"></div></div>
+
+<script>
+const G = c => `<i class="gl">${String.fromCodePoint(c)}</i>`;
+const about = {
+  A: "Today: see-through glass pieces with soft corners, Windows-style controls and your accent colour.",
+  B: "Apple's widget style, like your picture: near-black cards, big bold numbers, small grey labels, round coloured buttons, green switches, chunky white sliders. Pop-ups are bento grids: tiles of different sizes fitted together, like Control Center. Menus are compact with a blue highlight.",
+  C: "The same Apple widget style, made of dark frosted glass: the wallpaper's colour comes through. Closest to what Apple itself did in macOS Tahoe (Liquid Glass).",
+  E: "Apple's Liquid Glass (macOS Tahoe, iOS 26): clear glass with almost no tint, so the wallpaper shows through, bent at the edges like a lens, with a bright rim and a shine along the top. Same bento layout and widget style as B/C. Text gets a soft shadow so it stays readable.",
+  D: "Windows 11's own look: dark acrylic, small 8 px corners with a lit top edge, one-colour Fluent icons, accent-coloured buttons and sliders, roomy menu rows with icons."
+};
+const apps = [["📁","#f7c948",1,1],["🌐","#3b82f6",1,0],["💬","#5865f2",1,0],["🎮","#1f2937",1,0],["✳️","#e07a5f",0,0],["🎵","#ef4444",0,0],["📝","#f59e0b",0,0]];
+
+function sw(on){ return `<div class="sw ${on?'on':''}" onclick="this.classList.toggle('on')"></div>`; }
+function slider(v){ return `<input type="range" value="${v}" style="--v:${v}%" oninput="this.style.setProperty('--v', this.value+'%')">`; }
+function ring(p, col, size=40, w=4){ const r=(size-w)/2, c=2*Math.PI*r; return `<svg width="${size}" height="${size}"><circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="rgba(255,255,255,.12)" stroke-width="${w}"/><circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="${col}" stroke-width="${w}" stroke-linecap="round" stroke-dasharray="${c*p/100} ${c}" transform="rotate(-90 ${size/2} ${size/2})"/><text x="50%" y="55%" text-anchor="middle" dominant-baseline="middle" font-size="11" font-weight="700" fill="#fff" font-family="Segoe UI">${p}</text></svg>`; }
+
+function monthGrid(s){
+  const wd = s==="D" ? ["Su","Mo","Tu","We","Th","Fr","Sa"] : ["S","M","T","W","T","F","S"];
+  let h = wd.map(d=>`<span class="wd">${d}</span>`).join("");
+  const days = [29,30].map(d=>`<span class="dim">${d}</span>`).join("");
+  let g = days; for (let d=1; d<=31; d++) g += `<span class="${d===9?'today':''}">${d}</span>`;
+  for (let d=1; d<=9; d++) g += `<span class="dim">${d}</span>`;
+  return `<div class="month">${h}${g}</div>`;
+}
+
+function dock(s){
+  const appsHtml = apps.map(a=>`<div class="app ${a[2]?'run':''} ${a[3]?'front':''}" style="background:${s==='D'?'transparent':a[1]}">${a[0]}</div>`).join("");
+  const cls = ("BCE".includes(s)) ? "card" : "surf";
+  if ("BCE".includes(s)) return `<div class="dock">
+    <div class="${cls}"><div class="col"><span class="muted" style="font-size:11px">Mouse</span><div style="width:60px;height:4px;border-radius:2px;background:#2b2b2f"><div style="width:48%;height:100%;border-radius:2px;background:#30d158"></div></div></div><span class="big">48%</span></div>
+    <div class="${cls}"><div class="app" style="width:40px;height:40px;background:linear-gradient(160deg,#4aa3ff,#1a5fd1)">☁️</div><div class="col"><span class="big">6°</span><span class="muted" style="font-size:11px">Cloudy · London</span></div></div>
+    <div class="${cls}" style="padding:0 10px;gap:8px">${appsHtml}</div>
+    <div class="${cls}">${ring(23,"#30d158")}<div class="col"><span style="font-weight:600">CPU 23%</span><span class="muted" style="font-size:11px">RAM 65%</span></div></div>
+    <div class="${cls}" style="gap:12px">${G(0xE70E)} ${G(0xE701)} ${G(0xE767)}<div class="col" style="align-items:flex-end"><span class="big" style="font-size:18px">7:03 PM</span><span class="muted" style="font-size:11px">Wed 9 Dec</span></div></div></div>`;
+  if (s==="D") return `<div class="dock">
+    <div class="surf">${G(0xE962)}<span class="big">48%</span>${G(0xE765)}<span class="big">77%</span></div>
+    <div class="surf"><span style="font-size:20px">☁️</span><div class="col"><span class="big">6°</span><span class="muted" style="font-size:11.5px">Cloudy</span></div></div>
+    <div class="surf" style="padding:0 6px;gap:0">${appsHtml}</div>
+    <div class="surf" style="gap:14px">${G(0xE70E)} ${G(0xE701)} ${G(0xE767)} ${G(0xE83F)}<div class="col" style="align-items:flex-end;font-size:12px"><span>7:03 PM</span><span>09/12/2026</span></div></div></div>`;
+  return `<div class="dock">
+    <div class="surf"><span>🖱 48%</span><span>⌨ 77%</span></div>
+    <div class="surf"><span>☁️ 6°</span><div class="col"><span>Cloudy</span><span class="muted" style="font-size:11px">H 8° L 3° · London</span></div></div>
+    <div class="surf" style="padding:0 12px">${appsHtml}</div>
+    <div class="surf" style="gap:12px">${G(0xE70E)} ${G(0xE701)} ${G(0xE767)}<div class="col" style="align-items:flex-end;font-size:12px"><span>7:03:50 PM</span><span>09/12/2026</span></div></div></div>`;
+}
+
+function contextMenu(s){
+  const apple = "BCE".includes(s);
+  const it = (icon, text, k="") => `<div class="item">${apple?'':G(icon)}<span>${text}</span>${k?`<span class="k">${k}</span>`:''}</div>`;
+  return `<div class="panel surf menu" style="left:250px;bottom:96px">
+    ${apple ? `<div class="head">Files</div>` : ''}
+    ${it(0xE8B7,"Home")}${it(0xE8B7,"Downloads")}${it(0xE8B7,"Documents")}
+    <div class="sep"></div>
+    ${it(0xE8A7,"New window", apple?"Ctrl+N":"")}${it(0xE718,"Keep in dock")}${it(0xE713,"Options", apple?"›":"")}
+    <div class="sep"></div>
+    ${it(0xE711,"Close all windows", apple?"Ctrl+Shift+W":"")}
+  </div><div class="lbl" style="left:250px;bottom:76px">Right-click menu (on Files)</div>`;
+}
+
+function tray(s){
+  const icons = ["🟢","🔵","🟣","🟠","⚪","🔴","🟡","🟤"];
+  const apple = "BCE".includes(s);
+  const cell = i => `<div style="width:${apple?40:36}px;height:${apple?40:36}px;border-radius:${apple?12:6}px;display:flex;align-items:center;justify-content:center;font-size:16px;${apple?'background:rgba(255,255,255,.07)':''}">${i}</div>`;
+  return `<div class="panel surf" style="left:560px;bottom:96px;padding:${apple?10:8}px;display:grid;grid-template-columns:repeat(4,auto);gap:${apple?8:4}px">${icons.map(cell).join("")}</div>
+  <div class="lbl" style="left:560px;bottom:76px">Hidden icons (^)</div>`;
+}
+
+function quick(s){
+  if ("BCE".includes(s)) {
+    // Bento grid, like Control Center.
+    const t = (on, icon, title, sub) => `<div class="card row" style="padding:10px 12px"><div class="circ ${on?'on':''}">${G(icon)}</div><div class="col"><span style="font-weight:600">${title}</span><span class="muted" style="font-size:11.5px">${sub}</span></div></div>`;
+    return `<div class="panel" style="right:330px;bottom:96px;width:330px;display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div class="card" style="grid-row:span 2;padding:10px;display:flex;flex-direction:column;gap:6px">
+        ${["Wi-Fi|Home 5G|0xE701|1","Bluetooth|On|0xE702|1","Hotspot|Off|0xE88A|0"].map(x=>{const [a,b,c,d]=x.split("|");return `<div class="row"><div class="circ ${d==='1'?'on':''}">${G(+c)}</div><div class="col"><span style="font-weight:600">${a}</span><span class="muted" style="font-size:11.5px">${b}</span></div></div>`}).join("")}
+      </div>
+      ${t(0,0xE708,"Focus","Off")}
+      <div class="card" style="padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px;justify-items:center">
+        <div class="col" style="align-items:center;gap:4px"><div class="circ">${G(0xE706)}</div><span class="muted" style="font-size:11.5px">Night light</span></div><div class="col" style="align-items:center;gap:4px"><div class="circ on">${G(0xE709)}</div><span class="muted" style="font-size:11.5px">Airplane</span></div></div>
+      <div class="card" style="grid-column:span 2;padding:10px 12px"><div style="font-weight:600;margin-bottom:6px">Display</div><div class="slot">${G(0xE706)}${slider(70)}</div></div>
+      <div class="card" style="grid-column:span 2;padding:10px 12px"><div style="font-weight:600;margin-bottom:6px">Sound</div><div class="slot">${G(0xE767)}${slider(45)}</div></div>
+      <div class="card row" style="grid-column:span 2;padding:10px 12px"><div class="app" style="width:40px;height:40px;background:linear-gradient(160deg,#ff5f6d,#ffc371)">🎵</div><div class="col grow"><span style="font-weight:600">Midnight City</span><span class="muted" style="font-size:11.5px">M83</span></div>${G(0xE892)}&nbsp;&nbsp;${G(0xE769)}&nbsp;&nbsp;${G(0xE893)}</div>
+    </div><div class="lbl" style="right:330px;bottom:76px">Quick Settings</div>`;
+  }
+  const tile = (on, icon, name) => s==="D"
+    ? `<div class="col" style="align-items:center;gap:6px"><div class="tile ${on?'on':''}" style="width:96px;height:48px;border-radius:6px;display:flex;align-items:center;justify-content:center;${on?'background:var(--accent);color:#000':'background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.06)'}">${G(icon)}</div><span style="font-size:11.5px">${name}</span></div>`
+    : `<div class="tile ${on?'on':''} row" style="padding:10px 12px;gap:8px">${G(icon)}<span style="font-size:12px">${name}</span></div>`;
+  const grid = s==="D" ? "repeat(3, 96px)" : "1fr 1fr";
+  return `<div class="panel surf" style="right:330px;bottom:96px;width:${s==='D'?360:320}px;padding:${s==='D'?'18px 18px 0':'14px'}">
+    <div style="display:grid;grid-template-columns:${grid};gap:${s==='D'?'14px 18px':'8px'};justify-content:center">
+      ${tile(1,0xE701,"Home 5G")}${tile(1,0xE702,"Bluetooth")}${tile(0,0xE709,"Airplane")}${tile(0,0xE708,"Focus")}${tile(0,0xE706,"Night light")}${tile(0,0xE88A,"Hotspot")}
+    </div>
+    <div class="row" style="margin:18px 0 10px">${G(0xE706)}<span class="grow" style="display:flex">${slider(70)}</span></div>
+    <div class="row" style="margin-bottom:14px">${G(0xE767)}<span class="grow" style="display:flex">${slider(45)}</span></div>
+    ${s==='D'?`<div class="row" style="margin:0 -18px;padding:12px 18px;border-top:1px solid rgba(255,255,255,.08);background:rgba(0,0,0,.15)">${G(0xE83F)}<span>77%</span><span class="grow"></span>${G(0xE70F)}&nbsp;&nbsp;${G(0xE713)}</div>`:''}
+  </div><div class="lbl" style="right:330px;bottom:76px">Quick Settings</div>`;
+}
+
+function calendar(s){
+  if ("BCE".includes(s)) {
+    return `<div class="panel" style="right:12px;bottom:96px;width:300px;display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div class="card" style="grid-column:span 2;padding:12px 12px 8px"><div class="row" style="margin-bottom:6px"><span class="big" style="font-size:16px">December</span><span class="muted">2026</span><span class="grow"></span>${G(0xE76B)}&nbsp;&nbsp;${G(0xE76C)}</div>${monthGrid(s)}</div>
+      <div class="card col" style="padding:10px 12px"><span style="color:#ff453a;font-size:11px;font-weight:700">WED</span><span class="big" style="font-size:28px">9</span></div>
+      <div class="card col" style="padding:10px 12px"><span class="muted" style="font-size:11px">Up next</span><span style="font-weight:600">Design review</span><span class="muted" style="font-size:11.5px">4:05 PM · in 23 min</span></div>
+      <div class="card col" style="grid-column:span 2;padding:10px 12px;gap:4px"><div class="row"><span style="font-weight:600">Notifications</span><span class="grow"></span><span class="muted" style="font-size:11.5px">2</span></div>
+        <div class="row" style="gap:8px"><div class="app" style="width:26px;height:26px;border-radius:7px;font-size:13px;background:#5865f2">💬</div><div class="col"><span style="font-size:12.5px">New message from Sam</span><span class="muted" style="font-size:11px">2 min ago</span></div></div></div>
+    </div><div class="lbl" style="right:12px;bottom:76px">Calendar (click the clock)</div>`;
+  }
+  return `<div class="panel col" style="right:12px;bottom:96px;width:310px;gap:${s==='D'?12:0}px">
+    ${s==='D'?`<div class="surf" style="padding:14px 16px"><div class="row"><span style="font-weight:600">Notifications</span><span class="grow"></span><span style="font-size:12px;color:var(--muted)">Clear all</span></div><div class="row" style="margin-top:10px;gap:10px"><div class="app" style="width:28px;height:28px;border-radius:6px;font-size:13px;background:#5865f2;margin:0">💬</div><div class="col"><span>New message from Sam</span><span class="muted" style="font-size:11.5px">2 min ago</span></div></div></div>`:''}
+    <div class="surf" style="padding:0">
+      <div class="row" style="padding:12px 16px;${s==='D'?'border-bottom:1px solid rgba(255,255,255,.08)':''}"><span style="font-weight:600">${s==='D'?'Wednesday, December 9':'December 2026'}</span><span class="grow"></span>${G(0xE70E)}</div>
+      <div style="padding:8px 12px 12px">${s==='D'?'<div class="row" style="margin:0 4px 6px"><span style="font-weight:600">December 2026</span><span class="grow"></span>'+G(0xE70E)+'&nbsp;&nbsp;'+G(0xE70D)+'</div>':''}${monthGrid(s)}</div>
+      ${s==='A'?`<div class="row" style="padding:10px 16px;border-top:1px solid rgba(255,255,255,.08)">${G(0xE7E7)}<span>Notifications</span></div>`:''}
+    </div>
+  </div><div class="lbl" style="right:12px;bottom:76px">Calendar (click the clock)</div>`;
+}
+
+function settings(s){
+  const apple = "BCE".includes(s);
+  const cls = apple ? "card" : "surf";
+  const side = [[0xE713,"General"],[0xE790,"Look"],[0xE8A9,"Dock"],[0xE74C,"Widgets"],[0xE8BD,"Pop-ups"],[0xE916,"Animations"],[0xE946,"About"]];
+  const row = (title, sub, ctl) => `<div class="rowi"><div class="col grow"><span${apple?'':' style="font-weight:500"'}>${title}</span>${sub?`<span class="muted" style="font-size:11.5px">${sub}</span>`:''}</div>${ctl}</div>`;
+  return `<div class="win ${cls}" style="${apple?'border-radius:20px':''}">
+    <div class="side" style="${apple?'background:rgba(255,255,255,.03)':''}">
+      ${apple?'<div style="padding:4px 12px 10px;font-weight:700;font-size:15px">Settings</div>':'<div style="padding:4px 12px 10px;font-size:12px" class="muted">Harbor Dock Settings</div>'}
+      ${side.map((x,i)=>`<div class="${i===1?'sel':''}">${G(x[0])}<span>${x[1]}</span></div>`).join("")}
+    </div>
+    <div class="main">
+      <div class="big" style="font-size:${apple?24:22}px;margin-bottom:14px">Look</div>
+      ${apple?'<div class="muted" style="font-size:12px;margin:0 0 6px 4px">STYLE</div>':''}
+      <div class="group">
+        ${row("Style","How the dock, pop-ups and menus look", `<div class="seg">${["Apple","Apple glass","Liquid Glass","Windows","Custom"].map((x,i)=>`<span class="${(s==='B'&&i===0)||(s==='C'&&i===1)||(s==='E'&&i===2)||(s==='D'&&i===3)||(s==='A'&&i===4)?'on':''}" onclick="[...this.parentNode.children].forEach(c=>c.classList.remove('on'));this.classList.add('on')">${x}</span>`).join("")}</div>`)}
+        ${row("Icon size","", `<div style="width:200px;display:flex">${slider(55)}</div>`)}
+        ${row("Magnify on hover","Icons grow under the mouse", sw(false))}
+      </div>
+      ${apple?'<div class="muted" style="font-size:12px;margin:12px 0 6px 4px">BEHAVIOUR</div>':''}
+      <div class="group">
+        ${row("Hide automatically","Slides away when not in use", sw(false))}
+        ${row("Minimize style","", `<span class="sel-box">Scale ${G(0xE70D)}</span>`)}
+        ${row("Reduce motion","Short fades instead of big moves", sw(false))}
+        ${row("Show app names","Above the icon under the mouse", sw(true))}
+      </div>
+    </div></div>`;
+}
+
+// The lens: a picture whose red and green say how far to bend each point, most near the edges.
+(function(){ const n=256, c=document.createElement("canvas"); c.width=c.height=n; const x=c.getContext("2d"), im=x.createImageData(n,n);
+  for (let j=0;j<n;j++) for (let i=0;i<n;i++) { const u=i/(n-1)*2-1, v=j/(n-1)*2-1;
+    const ex=Math.max(0,(Math.abs(u)-.72)/.28), ey=Math.max(0,(Math.abs(v)-.6)/.4);
+    const dx=-Math.sign(u)*ex*ex, dy=-Math.sign(v)*ey*ey, k=(i+j*n)*4;
+    im.data[k]=128+dx*127; im.data[k+1]=128+dy*127; im.data[k+2]=128; im.data[k+3]=255; }
+  x.putImageData(im,0,0); document.getElementById("lensmap").setAttribute("href", c.toDataURL()); })();
+let style = "B";
+function render(){
+  document.body.className = (style==="E" ? "C E" : style) + (document.getElementById("rt").classList.contains("on") ? " rt" : "") + (document.getElementById("wl").classList.contains("on") ? " light" : "");
+  document.querySelectorAll("header button[data-s]").forEach(b=>b.classList.toggle("on", b.dataset.s===style));
+  document.getElementById("about").textContent = about[style];
+  document.getElementById("desk").innerHTML = dock(style) + contextMenu(style) + tray(style) + quick(style) + calendar(style);
+  document.getElementById("winwrap").innerHTML = settings(style);
+  fit();
+}
+function fit(){
+  const fw = document.getElementById("fw"), d = document.getElementById("desk");
+  const k = Math.min(1, fw.clientWidth / 1500);
+  d.style.transform = `scale(${k})`; fw.style.height = (820*k) + "px";
+  const fw2 = document.getElementById("fw2"), w = document.getElementById("winwrap");
+  w.style.width = "1040px"; w.style.transformOrigin = "0 0";
+  const k2 = Math.min(1, fw2.clientWidth / 1040); w.style.transform = `scale(${k2})`; fw2.style.height = (w.offsetHeight * k2) + "px";
+}
+document.querySelectorAll("header button[data-s]").forEach(b=>b.onclick=()=>{ style=b.dataset.s; render(); });
+document.getElementById("wd").onclick=()=>{ document.getElementById("wd").classList.add("on"); document.getElementById("wl").classList.remove("on"); render(); };
+document.getElementById("wl").onclick=()=>{ document.getElementById("wl").classList.add("on"); document.getElementById("wd").classList.remove("on"); render(); };
+document.getElementById("rt").onclick=()=>{ document.getElementById("rt").classList.toggle("on"); render(); };
+addEventListener("resize", fit);
+render();
+</script>
+</body></html>
