@@ -382,6 +382,14 @@ impl Config {
         }
     }
 
+    /// The file as it is now, and its text, only if it reads cleanly (no fallback to defaults
+    /// or the backup: for building a change on top of it).
+    pub fn read_clean() -> Option<(Config, String)> {
+        let text = std::fs::read_to_string(config_path()).ok()?;
+        let cfg = serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}')).ok()?;
+        Some((cfg.sanitized(), text))
+    }
+
     pub fn save(&self) -> io::Result<String> {
         self.save_to(&config_path(), true)
     }

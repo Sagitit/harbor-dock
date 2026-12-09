@@ -2501,7 +2501,11 @@ impl Dock {
 
     /// Applies an edit only after it has reached disk.
     fn edit_config(&mut self, edit: impl FnOnce(&mut Config)) -> bool {
-        let mut next = self.cfg.clone();
+        // Settings (or another dock) may have saved since this dock last read the file (a menu
+        // holds reloads back): change the file as it is now, not this dock's older copy, so
+        // their changes aren't lost. Only a file that reads cleanly counts.
+        let on_disk = Config::read_clean().filter(|(_, text)| *text != self.cfg_text).map(|(cfg, _)| cfg);
+        let mut next = on_disk.unwrap_or_else(|| self.cfg.clone());
         edit(&mut next);
         match next.save() {
             Ok(text) => {
