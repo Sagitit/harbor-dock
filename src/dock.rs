@@ -3261,7 +3261,11 @@ impl Dock {
                 let side = if strip == crate::widgets::Strip::Right { "right" } else { "left" };
                 let entry = format!("{side}:{}", new.key());
                 let is = |e: &String, w: crate::widgets::WidgetId| e.split_once(':').map_or(e.as_str(), |p| p.1).trim().eq_ignore_ascii_case(w.key());
+                // Every widget showing gets its saved place first (one switched on in Settings
+                // may have none yet), so "after the one clicked" means where it really is.
+                let showing: Vec<_> = self.widgets.iter().map(|w| (w.strip, w.widget.id())).collect();
                 if self.edit_config(|c| {
+                    c.widget_order = crate::widgets::merge_order(&c.widget_order, &showing);
                     crate::widgets::set_enabled(c, new, true);
                     c.widget_order.retain(|e| !is(e, new));
                     let at = c.widget_order.iter().position(|e| is(e, id)).map_or(c.widget_order.len(), |p| p + 1);
