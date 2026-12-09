@@ -292,7 +292,7 @@ fn timeline(s: &GlobalSystemMediaTransportControlsSession, playing: bool) -> Res
 }
 
 /// The album art as small BGRA pixels (at most 160 px a side; it's drawn small).
-fn decode(thumb: &windows::Storage::Streams::IRandomAccessStreamReference) -> Result<(Vec<u8>, u32, u32)> {
+pub fn decode(thumb: &windows::Storage::Streams::IRandomAccessStreamReference) -> Result<(Vec<u8>, u32, u32)> {
     let stream: IRandomAccessStream = thumb.OpenReadAsync()?.get()?.cast()?;
     let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
     let (w, h) = (decoder.PixelWidth()?, decoder.PixelHeight()?);

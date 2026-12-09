@@ -126,3 +126,36 @@ pub fn paint(ctx: &Ctx, surface: &CompositionDrawingSurface, w: f32, f: impl FnO
         result
     }
 }
+
+impl Paint<'_> {
+    /// A picture (BGRA pixels, premultiplied) in a `side`-pixel square at (x, y), rounded.
+    pub fn image(&self, px: &(Vec<u8>, u32, u32), x: f32, y: f32, side: f32, radius: f32) -> Result<()> {
+        use std::mem::ManuallyDrop;
+        use windows::Foundation::Numerics::Matrix3x2;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        let (pixels, iw, ih) = px;
+        if *iw == 0 || *ih == 0 || pixels.len() < (iw * ih * 4) as usize {
+            return Ok(());
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: ManuallyDrop::new(None),
+        };
+        unsafe {
+            let bmp = self.d.CreateBitmap(D2D_SIZE_U { width: *iw, height: *ih }, Some(pixels.as_ptr() as *const _), iw * 4, &props)?;
+            // Fitted inside the square, kept in proportion, in the middle.
+            let k = side / (*iw).max(*ih) as f32;
+            let (w, h) = (*iw as f32 * k, *ih as f32 * k);
+            let (l, t) = (self.ox + x + (side - w) / 2.0, self.oy + y + (side - h) / 2.0);
+            let b = self.d.CreateBitmapBrush(&bmp, None, None)?;
+            b.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            b.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 } * Matrix3x2::translation(l, t)));
+            let rect = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h }, radiusX: radius, radiusY: radius };
+            self.d.FillRoundedRectangle(&rect, &b);
+        }
+        Ok(())
+    }
+}

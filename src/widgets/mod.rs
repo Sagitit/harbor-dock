@@ -2,6 +2,7 @@
 //! resources, stocks, notifications), each in its own glass island beside the apps.
 
 pub mod music;
+pub mod notices;
 pub mod paint;
 pub mod resources;
 pub mod slot;
@@ -83,7 +84,7 @@ pub fn make(id: WidgetId) -> Option<Box<dyn Widget>> {
         WidgetId::Resources => Some(Box::new(resources::ResourcesWidget::default())),
         WidgetId::Weather => Some(Box::new(weather::WeatherWidget::default())),
         WidgetId::Stocks => Some(Box::new(stocks::StocksWidget::default())),
-        _ => None,
+        WidgetId::Notices => Some(Box::new(notices::NoticesWidget::default())),
     }
 }
 

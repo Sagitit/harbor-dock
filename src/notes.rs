@@ -190,3 +190,40 @@ pub fn open(note: &Note) {
         crate::status::open(&format!("shell:AppsFolder\\{}", note.aumid));
     }
 }
+
+/// What the Notifications widget shows: whether reading is allowed, how many there are, and
+/// the newest (with its app's logo, if it has one).
+pub struct Newest {
+    pub allowed: bool,
+    pub count: usize,
+    pub note: Option<Note>,
+    pub logo: Option<(Vec<u8>, u32, u32)>,
+}
+
+/// Reads the newest notification (call off the dock's thread: it waits for Windows).
+pub fn newest() -> Result<Newest> {
+    let listener = UserNotificationListener::Current()?;
+    if listener.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
+        return Ok(Newest { allowed: false, count: 0, note: None, logo: None });
+    }
+    let list = listener.GetNotificationsAsync(NotificationKinds::Toast)?.get()?;
+    let count = list.Size()? as usize;
+    let mut best: Option<(i64, UserNotification)> = None;
+    for n in list {
+        let t = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
+        if best.as_ref().is_none_or(|b| t > b.0) {
+            best = Some((t, n));
+        }
+    }
+    COUNT.store(count, Ordering::Relaxed);
+    let Some((_, n)) = best else { return Ok(Newest { allowed: true, count, note: None, logo: None }) };
+    let note = to_note(&n).map(|(_, note)| note);
+    let logo = n
+        .AppInfo()
+        .and_then(|i| i.DisplayInfo())
+        .and_then(|d| d.GetLogo(windows::Foundation::Size { Width: 48.0, Height: 48.0 }))
+        .and_then(|r| r.cast::<windows::Storage::Streams::IRandomAccessStreamReference>())
+        .and_then(|r| crate::media::decode(&r))
+        .ok();
+    Ok(Newest { allowed: true, count, note, logo })
+}
