@@ -820,9 +820,7 @@ impl Gfx {
 
     /// Renders a pill-shaped name label into `surface` (resizing it); returns its size. On glass
     /// (`on_glass`) only the text is drawn, with a soft shadow so it reads on any background.
-    pub fn draw_label(&self, surface: &CompositionDrawingSurface, text: &str, scale: f32, on_glass: bool, family: crate::look::Family, light: bool) -> Result<(f32, f32)> {
-        let st = label_style(family, light);
-        let col = |c: (f32, f32, f32, f32)| D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 };
+    pub fn draw_label(&self, surface: &CompositionDrawingSurface, text: &str, scale: f32, on_glass: bool) -> Result<(f32, f32)> {
         unsafe {
             let font = 12.5 * scale;
             let format = self.engine.dwrite.CreateTextFormat(
@@ -849,15 +847,13 @@ impl Gfx {
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let (x, y) = (off.x as f32, off.y as f32);
-            let bg = ctx.CreateSolidColorBrush(&col(st.bg), None)?;
-            let edge = ctx.CreateSolidColorBrush(&col(st.edge), None)?;
-            // On liquid glass the text stays white over its shadow.
-            let fg = ctx.CreateSolidColorBrush(&col(if on_glass { (1.0, 1.0, 1.0, 0.96) } else { st.fg }), None)?;
-            let round = if st.pill { (h - 1.0) / 2.0 } else { 4.0 * scale };
+            let bg = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.12, g: 0.12, b: 0.13, a: 0.88 }, None)?;
+            let edge = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }, None)?;
+            let fg = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.96 }, None)?;
             let pill = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F { left: x + 0.5, top: y + 0.5, right: x + w - 0.5, bottom: y + h - 0.5 },
-                radiusX: round,
-                radiusY: round,
+                radiusX: (h - 1.0) / 2.0,
+                radiusY: (h - 1.0) / 2.0,
             };
             if on_glass {
                 let shade = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None)?;
@@ -870,35 +866,6 @@ impl Gfx {
             drawing.end()?;
             Ok((w, h))
         }
-    }
-}
-
-/// The clock's time size (px at 100 %), its weight, and the date's size, for a widget look.
-pub(crate) fn clock_style(family: crate::look::Family) -> (f32, DWRITE_FONT_WEIGHT, f32) {
-    match family {
-        crate::look::Family::Apple => (15.0, DWRITE_FONT_WEIGHT_BOLD, 12.0),
-        _ => (12.5, DWRITE_FONT_WEIGHT_NORMAL, 12.5),
-    }
-}
-
-/// The app-name label's colours (r, g, b, a) and shape.
-#[derive(Debug, PartialEq)]
-pub(crate) struct LabelStyle {
-    pub bg: (f32, f32, f32, f32),
-    pub edge: (f32, f32, f32, f32),
-    pub fg: (f32, f32, f32, f32),
-    /// Fully round ends; otherwise small corners (Windows' tooltips).
-    pub pill: bool,
-}
-
-pub(crate) fn label_style(family: crate::look::Family, light: bool) -> LabelStyle {
-    use crate::look::Family;
-    let dark_pill = LabelStyle { bg: (0.12, 0.12, 0.13, 0.88), edge: (1.0, 1.0, 1.0, 0.14), fg: (1.0, 1.0, 1.0, 0.96), pill: true };
-    match (family, light) {
-        (Family::Classic, _) | (Family::Apple, false) => dark_pill,
-        (Family::Apple, true) => LabelStyle { bg: (1.0, 1.0, 1.0, 0.94), edge: (0.0, 0.0, 0.0, 0.08), fg: (0.0, 0.0, 0.0, 0.88), pill: true },
-        (Family::Windows, false) => LabelStyle { bg: (0.17, 0.17, 0.17, 0.96), edge: (1.0, 1.0, 1.0, 0.08), fg: (1.0, 1.0, 1.0, 0.96), pill: false },
-        (Family::Windows, true) => LabelStyle { bg: (0.976, 0.976, 0.976, 0.96), edge: (0.0, 0.0, 0.0, 0.08), fg: (0.0, 0.0, 0.0, 0.9), pill: false },
     }
 }
 
@@ -922,20 +889,12 @@ pub struct StatusLook<'a> {
     pub pressed: Option<usize>,
     /// Light glass: draw dark instead of white.
     pub ink: bool,
-    /// Classic, Apple or Windows (the widget look): how the clock is set.
-    pub family: crate::look::Family,
-    /// The date's colour where the look has a label grey.
-    pub sub: Option<(f32, f32, f32)>,
 }
 
 impl Gfx {
     fn text_size(&self, text: &str, family: PCWSTR, size: f32) -> Result<(f32, f32)> {
-        self.text_size_w(text, family, size, DWRITE_FONT_WEIGHT_NORMAL)
-    }
-
-    fn text_size_w(&self, text: &str, family: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<(f32, f32)> {
         unsafe {
-            let f = self.engine.dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+            let f = self.engine.dwrite.CreateTextFormat(family, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
             let wide: Vec<u16> = text.encode_utf16().collect();
             let layout = self.engine.dwrite.CreateTextLayout(&wide, &f, 2000.0, 200.0)?;
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -1236,9 +1195,9 @@ impl Gfx {
         let sys_w = SYS_SLOT * s * look.glyphs.len() as f32 + 2.0 * SYS_PAD * s;
         zones.push([x, x + sys_w]);
         x += sys_w;
-        let (time_size, time_weight, date_size) = clock_style(look.family);
-        let tw = self.text_size_w(look.time, w!("Segoe UI Variable Text"), time_size * s, time_weight).map(|t| t.0).unwrap_or(40.0 * s);
-        let dw = self.text_size(look.date, w!("Segoe UI Variable Text"), date_size * s).map(|t| t.0).unwrap_or(60.0 * s);
+        let font = 12.5 * s;
+        let tw = self.text_size(look.time, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(40.0 * s);
+        let dw = self.text_size(look.date, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(60.0 * s);
         // Room either side of the time for the notifications dot (it sits just after the time).
         let clock_w = (dw.max(tw + 20.0 * s) + 8.0 * s).ceil();
         zones.push([x, x + clock_w]);
@@ -1355,46 +1314,18 @@ impl Gfx {
                     ctx.DrawText(&wide, &glyphs, &D2D_RECT_F { left: ox + l, top: oy, right: ox + l + SYS_SLOT * s, bottom: oy + h }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 // Clock: time over date, like the taskbar's.
-                let (time_size, time_weight, date_size) = clock_style(look.family);
-                if time_weight != DWRITE_FONT_WEIGHT_NORMAL {
-                    // A bold time (Apple): its own format.
-                    let f = self.engine.dwrite.CreateTextFormat(w!("Segoe UI Variable Text"), None, time_weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, time_size * s, w!("en-us"))?;
-                    f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                    return self.draw_clock(&ctx, look, zones, (ox, oy), h, s, &f, &centred(w!("Segoe UI Variable Text"), date_size * s)?, &white);
-                }
-                let time_text = centred(w!("Segoe UI Variable Text"), time_size * s)?;
-                let date_text = centred(w!("Segoe UI Variable Text"), date_size * s)?;
-                self.draw_clock(&ctx, look, zones, (ox, oy), h, s, &time_text, &date_text, &white)
-            })();
-            drawing.end()?;
-            result?;
-        }
-        Ok(())
-    }
-
-    /// The clock: time over date, like the taskbar's, and the notifications dot after the time.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_clock(&self, ctx: &ID2D1DeviceContext, look: &StatusLook, zones: &[[f32; 2]], (ox, oy): (f32, f32), h: f32, s: f32, time: &IDWriteTextFormat, date: &IDWriteTextFormat, ink: &ID2D1SolidColorBrush) -> Result<()> {
-        unsafe {
-                let first = look.overflow as usize;
+                let text = centred(w!("Segoe UI Variable Text"), 12.5 * s)?;
                 let cz = zones[first + look.tray.len() + 1];
                 let line = 17.0 * s;
-                let sub = match look.sub {
-                    Some(c) if look.family == crate::look::Family::Apple => Some(ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: 1.0 }, None)?),
-                    _ => None,
-                };
                 for (k, t) in [look.time, look.date].iter().enumerate() {
                     let top = h / 2.0 - line + k as f32 * line;
                     let wide: Vec<u16> = t.encode_utf16().collect();
-                    let (format, brush) = if k == 0 { (time, ink) } else { (date, sub.as_ref().unwrap_or(ink)) };
-                    ctx.DrawText(&wide, format, &D2D_RECT_F { left: ox + cz[0], top: oy + top, right: ox + cz[1], bottom: oy + top + line }, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    ctx.DrawText(&wide, &text, &D2D_RECT_F { left: ox + cz[0], top: oy + top, right: ox + cz[1], bottom: oy + top + line }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 // You have notifications: a small dot just after the time.
                 if look.dot {
-                    let (time_size, time_weight, _) = clock_style(look.family);
-                    let tw = self.text_size_w(look.time, w!("Segoe UI Variable Text"), time_size * s, time_weight).map(|t| t.0).unwrap_or(40.0 * s);
+                    let font = 12.5 * s;
+                    let tw = self.text_size(look.time, w!("Segoe UI Variable Text"), font).map(|t| t.0).unwrap_or(40.0 * s);
                     let r = 3.0 * s;
                     let x = ox + (cz[0] + cz[1]) / 2.0 + tw / 2.0 + 4.0 * s + r;
                     let y = oy + h / 2.0 - line / 2.0;
@@ -1403,7 +1334,11 @@ impl Gfx {
                     ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r, radiusY: r }, &dot);
                 }
                 Ok(())
+            })();
+            drawing.end()?;
+            result?;
         }
+        Ok(())
     }
 
     /// How big a tray icon is drawn, in pixels. Sharp: an icon that is already about the right
@@ -3072,38 +3007,5 @@ mod sheet {
         }
         file.extend_from_slice(&px[..(w * h * 4) as usize]);
         file
-    }
-}
-
-#[cfg(test)]
-mod look_tests {
-    use super::*;
-    use crate::look::Family;
-
-    #[test]
-    fn classic_and_windows_clocks_are_todays() {
-        for f in [Family::Classic, Family::Windows] {
-            assert_eq!(clock_style(f), (12.5, DWRITE_FONT_WEIGHT_NORMAL, 12.5));
-        }
-    }
-
-    #[test]
-    fn apple_clock_is_a_bold_time_over_a_12px_date() {
-        assert_eq!(clock_style(Family::Apple), (15.0, DWRITE_FONT_WEIGHT_BOLD, 12.0));
-    }
-
-    #[test]
-    fn classic_label_is_todays_dark_pill_even_in_light_mode() {
-        let l = label_style(Family::Classic, true);
-        assert_eq!((l.bg, l.fg, l.pill), ((0.12, 0.12, 0.13, 0.88), (1.0, 1.0, 1.0, 0.96), true));
-    }
-
-    #[test]
-    fn apple_label_turns_white_in_light_mode_and_windows_has_small_corners() {
-        let a = label_style(Family::Apple, true);
-        assert_eq!((a.bg.0, a.fg.0), (1.0, 0.0));
-        let w = label_style(Family::Windows, false);
-        assert!(!w.pill);
-        assert_eq!(w.bg, (0.17, 0.17, 0.17, 0.96));
     }
 }

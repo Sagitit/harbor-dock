@@ -219,7 +219,7 @@ impl Widget for BatteryWidget {
         let bolt = 12.0 * s;
         let widths: Vec<f32> = devices
             .iter()
-            .map(|d| icon + 4.0 * s + ctx.look.icon_gap(s) + if d.charging { bolt } else { 0.0 } + measure(ctx, &format!("{}%", d.percent), Face::Bold, size).ceil())
+            .map(|d| icon + 4.0 * s + if d.charging { bolt } else { 0.0 } + measure(ctx, &format!("{}%", d.percent), Face::Bold, size).ceil())
             .collect();
         let msg_w = message.map_or(0.0, |m| measure(ctx, m, Face::Text, size).ceil());
         let natural = if message.is_some() { 2.0 * pad + msg_w } else { 2.0 * pad + widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32 };
@@ -256,9 +256,8 @@ impl Widget for BatteryWidget {
                 }
                 let low = d.percent <= 20 && !d.charging;
                 let colour = if low { (1.0, 0.33, 0.30) } else { p.ink() };
-                let gi = p.icon_tile(x, mid, icon, crate::look::rgb(0x30, 0xD1, 0x58))?;
-                p.text(glyph(d.kind), x, mid, x + icon + 2.0, Face::Icon, 16.0 * s, gi, 0.9)?;
-                x += icon + 4.0 * s + ctx.look.icon_gap(s);
+                p.text(glyph(d.kind), x, mid, x + icon + 2.0, Face::Icon, 16.0 * s, p.ink(), 0.9)?;
+                x += icon + 4.0 * s;
                 if d.charging {
                     p.text("\u{E945}", x, mid, x + bolt + 2.0, Face::Icon, 11.0 * s, (0.35, 0.85, 0.45), 1.0)?;
                     x += bolt;

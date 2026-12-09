@@ -310,7 +310,6 @@ impl Widget for WeatherWidget {
             let mid = (p.h / 2.0).round();
             let used = if show_extra { full } else if show_word { with_word } else { base };
             let mut x = ((w - used) / 2.0 + pad).round();
-            p.icon_tile(x, mid, icon_w, crate::look::rgb(0x0A, 0x84, 0xFF))?;
             p.text(icon, x, mid, x + icon_w + 4.0 * s, Face::Emoji, 18.0 * s, p.ink(), if l.stale { 0.55 } else { 1.0 })?;
             x += icon_w + 8.0 * s;
             p.text(&main, x, mid, x + main_w + 2.0 * s, main_face, main_size, p.ink(), alpha)?;

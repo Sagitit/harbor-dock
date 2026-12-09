@@ -148,12 +148,6 @@ pub struct Config {
     pub liquid_bend: f32,
     pub liquid_rim: f32,
     pub liquid_dark: f32,
-    /// How widgets and the clock area are drawn: "classic" (as before), "apple" (a coloured tile,
-    /// big bold numbers, grey labels, green bars) or "windows" (Windows 11: Fluent icons, accent bars).
-    pub widget_look: String,
-    /// How menus are drawn: "roomy" (Windows 11, as before) or "compact" (Apple: short rows, a blue
-    /// highlight).
-    pub menu_look: String,
     /// Which display(s) get a dock: "main", "all", or a display number ("1" = leftmost).
     pub display: String,
     /// With docks on several displays: each dock only shows apps whose windows are on its display.
@@ -249,8 +243,6 @@ impl Default for Config {
             liquid_bend: 12.0,
             liquid_rim: 43.0,
             liquid_dark: 12.0,
-            widget_look: "classic".into(),
-            menu_look: "roomy".into(),
             display: "main".into(),
             only_this_display_apps: false,
             pinned: Vec::new(),
@@ -332,63 +324,6 @@ mod tests {
         cfg.select_icon_style("mono");
         assert_eq!(cfg.effective_icon_style(), crate::gfx::IconStyle::Mono);
         assert_eq!(cfg.icon_shape, "squircle");
-    }
-
-    #[test]
-    fn card_is_solid_black_in_dark_and_white_in_light() {
-        let c = Config { background_color: "card".into(), ..Config::default() };
-        let d = c.glass_with(true, true);
-        assert_eq!(d.tint, (22, 22, 24, 255));
-        assert!(!d.light);
-        let l = c.glass_with(false, true);
-        assert_eq!(l.tint, (255, 255, 255, 255));
-        assert!(l.light);
-    }
-
-    #[test]
-    fn card_glass_is_frosted_and_follows_light_mode() {
-        let c = Config { background_color: "card-glass".into(), ..Config::default() };
-        let d = c.glass_with(true, true);
-        assert_eq!(d.tint, (28, 28, 30, 148));
-        assert!(d.blur);
-        assert!(c.glass_with(false, true).light);
-    }
-
-    #[test]
-    fn transparency_off_frosts_liquid_glass_without_the_lens() {
-        let c = Config { background_color: "liquid".into(), ..Config::default() };
-        let g = c.glass_with(true, false);
-        assert!(!g.liquid && !g.blur);
-        assert_eq!(g.tint.3, 237);
-    }
-
-    #[test]
-    fn transparency_off_keeps_solid_backgrounds_solid() {
-        for bg in ["card", "#000000FF"] {
-            let c = Config { background_color: bg.into(), ..Config::default() };
-            assert_eq!(c.glass_with(true, false).tint.3, 255, "{bg}");
-        }
-    }
-
-    #[test]
-    fn transparency_off_keeps_a_light_glass_light() {
-        let c = Config { background_color: "card-glass".into(), ..Config::default() };
-        assert!(c.glass_with(false, false).light);
-    }
-
-    #[test]
-    fn todays_backgrounds_are_unchanged_with_transparency_on() {
-        let cases = [
-            ("system", (28, 28, 30, 102), true, false),
-            ("liquid", (16, 16, 20, 31), true, true),
-            ("acrylic", (44, 44, 44, 190), true, false),
-            ("mica", (32, 32, 32, 190), false, false),
-            ("#1C1C1E66", (28, 28, 30, 102), true, false),
-        ];
-        for (bg, tint, blur, liquid) in cases {
-            let g = Config { background_color: bg.into(), ..Config::default() }.glass_with(true, true);
-            assert_eq!((g.tint, g.blur, g.liquid), (tint, blur, liquid), "{bg}");
-        }
     }
 
     #[test]
@@ -617,34 +552,19 @@ pub const LIGHT_GLASS: (u8, u8, u8, u8) = (242, 242, 247, 153);
 
 impl Config {
     pub fn glass(&self) -> Glass {
-        self.glass_with(crate::look::dark(), crate::look::transparency())
-    }
-
-    /// [`Config::glass`] for Windows in dark mode or not, with its transparency effects on or off.
-    pub fn glass_with(&self, dark: bool, transparency: bool) -> Glass {
-        let mut border = parse_color(&self.border_color, (255, 255, 255, 46));
-        let kind = self.background_color.trim().to_lowercase();
-        let (tint, liquid) = match kind.as_str() {
-            "system" => (if dark { DARK_GLASS } else { LIGHT_GLASS }, false),
+        let border = parse_color(&self.border_color, (255, 255, 255, 46));
+        let (tint, liquid) = match self.background_color.trim().to_lowercase().as_str() {
+            "system" => (if crate::tiles::dark_mode() { DARK_GLASS } else { LIGHT_GLASS }, false),
             "liquid" => ((16, 16, 20, (self.liquid_dark * 2.55).round() as u8), true),
-            "acrylic" => (if dark { (44, 44, 44, 190) } else { (249, 249, 249, 185) }, false),
-            "mica" => (if dark { (32, 32, 32, 190) } else { (243, 243, 243, 140) }, false),
-            // Apple's widget cards: solid near-black, or white in light mode.
-            "card" => (if dark { (22, 22, 24, 255) } else { (255, 255, 255, 255) }, false),
-            // The same cards in frosted glass.
-            "card-glass" => (if dark { (28, 28, 30, 148) } else { (246, 246, 248, 170) }, false),
+            "acrylic" => (if crate::tiles::dark_mode() { (44, 44, 44, 190) } else { (249, 249, 249, 185) }, false),
+            "mica" => (if crate::tiles::dark_mode() { (32, 32, 32, 190) } else { (243, 243, 243, 140) }, false),
             c => (parse_color(c, DARK_GLASS), false),
         };
         let (r, g, b, a) = tint;
         let light = a >= 96 && 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 160.0;
-        // A white edge vanishes on a white card: light cards get a faint dark one.
-        if light && kind.starts_with("card") && border.3 > 0 {
-            border = (0, 0, 0, 15);
-        }
+        let kind = self.background_color.trim().to_lowercase();
         let (grain, mica) = (kind == "acrylic", kind == "mica");
-        let blur = (self.background_blur || liquid || grain || kind == "card-glass") && !mica && kind != "card";
-        let glass = Glass { tint, border, blur, liquid, grain, mica, light };
-        if transparency { glass } else { crate::look::frost(glass) }
+        Glass { tint, border, blur: (self.background_blur || liquid || grain) && !mica, liquid, grain, mica, light }
     }
 }
 
@@ -711,10 +631,6 @@ SETTINGS
                      "#0A84FFFF" (blue), "#30D158FF" (green), "#FF9F0AFF" (orange).
   indicator_style    How running apps are marked: "dot" (default), "line" (a short bar)
                      or "none".
-  widget_look        How widgets and the clock are drawn: "classic" (default), "apple" (coloured
-                     tile, big bold numbers, grey labels) or "windows" (Windows 11).
-                     Settings > Look > Style sets this and the looks above in one go.
-  menu_look          How menus are drawn: "roomy" (Windows 11, default) or "compact" (Apple).
   show_labels        true/false: show app names when hovering.
   animation_ms       Dock icon animation length. 80 = snappy, 140 = default, 250 = floaty. 0 = none.
   anim_speed         Speed of every animation in %. 100 = default, 200 = twice as fast, 50 = half.

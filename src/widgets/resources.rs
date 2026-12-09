@@ -311,7 +311,7 @@ impl Widget for ResourcesWidget {
     fn draw(&mut self, ctx: &Ctx, surface: &CompositionDrawingSurface) -> Result<Drawn> {
         let s = ctx.s;
         let (pad, gap, icon_w, size) = (14.0 * s, 16.0 * s, 18.0 * s, 13.0 * s);
-        let item_w: Vec<f32> = self.items.iter().map(|i| icon_w + 6.0 * s + ctx.look.icon_gap(s) + measure(ctx, i.widest, Face::Bold, size).ceil()).collect();
+        let item_w: Vec<f32> = self.items.iter().map(|i| icon_w + 6.0 * s + measure(ctx, i.widest, Face::Bold, size).ceil()).collect();
         let full = 2.0 * pad + item_w.iter().sum::<f32>() + gap * (item_w.len().saturating_sub(1)) as f32;
         let min = (2.0 * pad + item_w[0]).ceil();
         let max = (520.0 * s).max(min);
@@ -339,10 +339,9 @@ impl Widget for ResourcesWidget {
             let mut x = x0;
             for (k, it) in items.iter().enumerate() {
                 let tmid = if it.frac.is_some() { mid - 3.0 * s } else { mid };
-                let gi = p.icon_tile(x, tmid, icon_w, crate::look::rgb(0x40, 0xC8, 0xE0))?;
-                p.text(&it.icon.to_string(), x, tmid, x + icon_w, Face::Icon, 15.0 * s, gi, 0.85)?;
-                let tx = x + icon_w + 6.0 * s + ctx.look.icon_gap(s);
-                let tw = item_w[k] - icon_w - 6.0 * s - ctx.look.icon_gap(s);
+                p.text(&it.icon.to_string(), x, tmid, x + icon_w, Face::Icon, 15.0 * s, p.ink(), 0.85)?;
+                let tx = x + icon_w + 6.0 * s;
+                let tw = item_w[k] - icon_w - 6.0 * s;
                 let face = if it.frac.is_some() { Face::Bold } else { Face::Text };
                 p.text(&it.value, tx, tmid, tx + tw + 2.0 * s, face, size, p.ink(), 0.96)?;
                 if let Some(f) = it.frac {

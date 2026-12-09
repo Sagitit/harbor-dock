@@ -609,7 +609,7 @@ impl Dock {
         // the icon (see `layout_marks`). The group sits at the icon's centre line.
         let dot = c.CreateContainerVisual()?;
         // The usual white dot would vanish on light glass: dark there.
-        let mut dot_col = crate::look::mark_color(&self.cfg);
+        let mut dot_col = parse_color(&self.cfg.indicator_color, (255, 255, 255, 224));
         if self.cfg.glass().light && dot_col.0 > 200 && dot_col.1 > 200 && dot_col.2 > 200 {
             dot_col = (0, 0, 0, 190);
         }
@@ -1278,7 +1278,7 @@ impl Dock {
         if self.label_for.as_ref() != Some(&key) {
             let first_show = self.label_for.is_none() || label.Opacity().unwrap_or(0.0) < 0.01;
             if let Some(surface) = &self.label_surface {
-                if let Ok((w, h)) = self.gfx.draw_label(surface, &text, m.s, self.cfg.glass().liquid, crate::look::widget_look(&self.cfg, false, (0.0, 0.0, 0.0)).family, self.cfg.glass().light) {
+                if let Ok((w, h)) = self.gfx.draw_label(surface, &text, m.s, self.cfg.glass().liquid) {
                     let _ = label.SetSize(v2(w, h));
                 }
             }
@@ -2822,9 +2822,7 @@ pub fn grip_cursor() -> bool {
 /// What a widget is drawn with: sized with the dock, like the clock.
 fn widget_ctx<'a>(gfx: &'a Gfx, cfg: &'a Config, m: &Metrics, c: &'a Compositor, hover: Option<usize>, pressed: Option<usize>, width: Option<f32>) -> crate::widgets::Ctx<'a> {
     let k = ((cfg.icon_size + 2.0 * cfg.padding) / (52.0 + 2.0 * 9.0)).clamp(0.6, 1.4);
-    let light = cfg.glass().light;
-    let look = crate::look::widget_look_now(cfg, light);
-    crate::widgets::Ctx { gfx, c, cfg, h: m.plate_h, s: m.s * k, radius: (cfg.corner_radius * m.s).min(m.plate_h / 2.0), light, look, hover, pressed, width }
+    crate::widgets::Ctx { gfx, c, cfg, h: m.plate_h, s: m.s * k, radius: (cfg.corner_radius * m.s).min(m.plate_h / 2.0), light: cfg.glass().light, hover, pressed, width }
 }
 
 impl Dock {
@@ -3961,8 +3959,6 @@ impl Dock {
             pressed: st.pressed,
             lit,
             ink: self.cfg.glass().light,
-            family: crate::look::widget_look(&self.cfg, false, (0.0, 0.0, 0.0)).family,
-            sub: crate::look::widget_look(&self.cfg, self.cfg.glass().light, (0.0, 0.0, 0.0)).sub,
         };
         let look_dot = look.dot;
         // The clock and tray grow and shrink with the dock (sized for the default 52 px icons).

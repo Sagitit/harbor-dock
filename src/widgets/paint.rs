@@ -21,12 +21,12 @@ pub enum Face {
     Emoji,
 }
 
-fn format(dwrite: &IDWriteFactory, face: Face, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
-    let family = match face {
-        Face::Bold => w!("Segoe UI Variable Display"),
-        Face::Text => w!("Segoe UI Variable Text"),
-        Face::Icon => w!("Segoe Fluent Icons"),
-        Face::Emoji => w!("Segoe UI Emoji"),
+fn format(dwrite: &IDWriteFactory, face: Face, size: f32) -> Result<IDWriteTextFormat> {
+    let (family, weight) = match face {
+        Face::Bold => (w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD),
+        Face::Text => (w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_NORMAL),
+        Face::Icon => (w!("Segoe Fluent Icons"), DWRITE_FONT_WEIGHT_NORMAL),
+        Face::Emoji => (w!("Segoe UI Emoji"), DWRITE_FONT_WEIGHT_NORMAL),
     };
     unsafe {
         let f = dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
@@ -44,8 +44,7 @@ fn format(dwrite: &IDWriteFactory, face: Face, size: f32, weight: DWRITE_FONT_WE
 /// How wide `t` is (pixels) at `size` pixels (already scaled).
 pub fn measure(ctx: &Ctx, t: &str, face: Face, size: f32) -> f32 {
     let dwrite = ctx.gfx.dwrite();
-    let (weight, size) = text_style(&ctx.look, face, size, ctx.s);
-    let Ok(f) = format(&dwrite, face, size, weight) else { return 0.0 };
+    let Ok(f) = format(&dwrite, face, size) else { return 0.0 };
     let wide: Vec<u16> = t.encode_utf16().collect();
     unsafe {
         let Ok(layout) = dwrite.CreateTextLayout(&wide, &f, 10_000.0, 1_000.0) else { return 0.0 };
@@ -72,7 +71,6 @@ pub struct Paint<'a> {
     /// The glass's corner radius (pixels).
     r: f32,
     ink: f32,
-    look: crate::look::WidgetLook,
 }
 
 impl Paint<'_> {
@@ -87,9 +85,7 @@ impl Paint<'_> {
 
     /// Text from `x`, centred on `mid` top to bottom, clipped at `right`. Returns its width.
     pub fn text(&self, t: &str, x: f32, mid: f32, right: f32, face: Face, size: f32, colour: (f32, f32, f32), a: f32) -> Result<f32> {
-        let (weight, size) = text_style(&self.look, face, size, self.s);
-        let (colour, a) = text_colour(&self.look, self.ink(), colour, a);
-        let f = format(&self.dwrite, face, size, weight)?;
+        let f = format(&self.dwrite, face, size)?;
         let wide: Vec<u16> = t.encode_utf16().collect();
         unsafe {
             let layout = self.dwrite.CreateTextLayout(&wide, &f, (right - x).max(1.0), size * 2.0)?;
@@ -112,7 +108,6 @@ impl Paint<'_> {
 
     /// A thin bar from `x`, `w` wide, filled `frac` of the way (its fill in `colour`).
     pub fn bar(&self, x: f32, top: f32, w: f32, frac: f32, colour: (f32, f32, f32)) -> Result<()> {
-        let colour = bar_colour(&self.look, self.ink(), colour);
         let bh = (3.0 * self.s).round().max(2.0);
         self.round(x, top, x + w, top + bh, bh / 2.0, self.ink(), 0.22)?;
         let fw = (w * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { bh } else { 0.0 });
@@ -128,46 +123,6 @@ impl Paint<'_> {
     pub fn hover(&self, l: f32, r: f32, pressed: bool) -> Result<()> {
         let (gap, radius) = hover_shape(self.r, self.s, self.h, r - l);
         self.round(l + gap, gap, r - gap, self.h - gap, radius, self.ink(), if pressed { 0.05 } else { 0.09 })
-    }
-}
-
-impl Paint<'_> {
-    /// In the Apple look, a rounded tile in `colour` behind an icon drawn from `x`, `side` wide,
-    /// centred on `mid`. Returns the colour to draw the icon in: white on the tile, else the ink.
-    pub fn icon_tile(&self, x: f32, mid: f32, side: f32, colour: (f32, f32, f32)) -> Result<(f32, f32, f32)> {
-        if !self.look.app_tile {
-            return Ok(self.ink());
-        }
-        let t = (side + 8.0 * self.s).min(self.h - 12.0 * self.s).round();
-        let (l, top) = ((x + side / 2.0 - t / 2.0).round(), (mid - t / 2.0).round());
-        self.round(l, top, l + t, top + t, t * 0.28, colour, 1.0)?;
-        Ok((1.0, 1.0, 1.0))
-    }
-}
-
-/// The weight and size (pixels) text is drawn at in `look`; `s` is the scale.
-fn text_style(look: &crate::look::WidgetLook, face: Face, size: f32, s: f32) -> (DWRITE_FONT_WEIGHT, f32) {
-    match face {
-        Face::Bold => (DWRITE_FONT_WEIGHT(look.bold as i32), size * look.big_scale),
-        Face::Text => (DWRITE_FONT_WEIGHT_NORMAL, size.max(look.small_min * s)),
-        Face::Icon | Face::Emoji => (DWRITE_FONT_WEIGHT_NORMAL, size),
-    }
-}
-
-/// Faded ink is a small label: the look's grey, solid, where it has one.
-fn text_colour(look: &crate::look::WidgetLook, ink: (f32, f32, f32), colour: (f32, f32, f32), a: f32) -> ((f32, f32, f32), f32) {
-    match look.sub {
-        Some(sub) if colour == ink && a < 0.8 => (sub, 1.0),
-        _ => (colour, a),
-    }
-}
-
-/// A bar's colour: the look's, except the amber and red warnings.
-fn bar_colour(look: &crate::look::WidgetLook, _ink: (f32, f32, f32), colour: (f32, f32, f32)) -> (f32, f32, f32) {
-    let warning = colour.0 > 0.9 && colour.1 < 0.75;
-    match look.good {
-        Some(good) if !warning => good,
-        _ => colour,
     }
 }
 
@@ -191,7 +146,7 @@ pub fn paint(ctx: &Ctx, surface: &CompositionDrawingSurface, w: f32, f: impl FnO
         let (d, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
         d.SetDpi(96.0, 96.0);
         d.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-        let p = Paint { d: &d, dwrite: ctx.gfx.dwrite(), ox: off.x as f32, oy: off.y as f32, s: ctx.s, h: ctx.h, r: ctx.radius, ink: if ctx.light { 0.0 } else { 1.0 }, look: ctx.look };
+        let p = Paint { d: &d, dwrite: ctx.gfx.dwrite(), ox: off.x as f32, oy: off.y as f32, s: ctx.s, h: ctx.h, r: ctx.radius, ink: if ctx.light { 0.0 } else { 1.0 } };
         let result = f(&p);
         drawing.end()?;
         result
@@ -233,54 +188,7 @@ impl Paint<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::config::Config;
-    use crate::look::widget_look;
-
-    const ACCENT: (f32, f32, f32) = (0.0, 0.47, 0.84);
-    fn look(id: &str) -> crate::look::WidgetLook {
-        widget_look(&Config { widget_look: id.into(), ..Config::default() }, false, ACCENT)
-    }
-
-    #[test]
-    fn classic_text_and_bars_are_unchanged() {
-        let l = look("classic");
-        for face in [Face::Bold, Face::Text, Face::Icon, Face::Emoji] {
-            assert_eq!(text_style(&l, face, 11.5, 1.0).1, 11.5);
-        }
-        assert_eq!(text_style(&l, Face::Bold, 16.0, 1.0).0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        assert_eq!(text_colour(&l, (1.0, 1.0, 1.0), (1.0, 1.0, 1.0), 0.6), ((1.0, 1.0, 1.0), 0.6));
-        assert_eq!(bar_colour(&l, (1.0, 1.0, 1.0), (1.0, 1.0, 1.0)), (1.0, 1.0, 1.0));
-    }
-
-    #[test]
-    fn apple_small_text_grows_to_12px_and_numbers_get_bigger_and_bolder() {
-        let l = look("apple");
-        assert_eq!(text_style(&l, Face::Text, 11.5 * 1.5, 1.5).1, 18.0);
-        assert_eq!(text_style(&l, Face::Text, 13.0, 1.0).1, 13.0);
-        let (weight, size) = text_style(&l, Face::Bold, 16.0, 1.0);
-        assert_eq!(weight, DWRITE_FONT_WEIGHT_BOLD);
-        assert!(size > 16.0);
-        assert_eq!(text_style(&l, Face::Icon, 11.0, 1.0).1, 11.0);
-    }
-
-    #[test]
-    fn faded_ink_becomes_the_grey_label_but_full_ink_and_colours_stay() {
-        let l = look("apple");
-        let white = (1.0, 1.0, 1.0);
-        assert_eq!(text_colour(&l, white, white, 0.6), (crate::look::rgb(0x98, 0x98, 0x9F), 1.0));
-        assert_eq!(text_colour(&l, white, white, 0.96), (white, 0.96));
-        assert_eq!(text_colour(&l, white, (1.0, 0.33, 0.30), 0.6), ((1.0, 0.33, 0.30), 0.6));
-    }
-
-    #[test]
-    fn bars_take_the_look_colour_but_keep_warnings() {
-        let white = (1.0, 1.0, 1.0);
-        assert_eq!(bar_colour(&look("windows"), white, white), ACCENT);
-        assert_eq!(bar_colour(&look("apple"), white, (0.40, 0.65, 1.0)), crate::look::rgb(0x30, 0xD1, 0x58));
-        assert_eq!(bar_colour(&look("apple"), white, (1.0, 0.35, 0.3)), (1.0, 0.35, 0.3));
-        assert_eq!(bar_colour(&look("apple"), white, (1.0, 0.7, 0.2)), (1.0, 0.7, 0.2));
-    }
+    use super::hover_shape;
 
     #[test]
     fn hover_pill_follows_the_glass_corners() {

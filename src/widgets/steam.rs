@@ -610,10 +610,7 @@ impl Widget for SteamWidget {
             let top_y = mid - icon / 2.0;
             match first.icon.as_deref() {
                 Some(pic) => p.image(pic, pad, top_y, icon, 6.0 * s)?,
-                None => {
-                    let gi = p.icon_tile(pad, mid, icon, crate::look::rgb(0x2A, 0x47, 0x5E))?;
-                    p.text("\u{E896}", pad, mid, pad + icon, Face::Icon, 16.0 * s, gi, 0.9).map(|_| ())?
-                }
+                None => p.text("\u{E896}", pad, mid, pad + icon, Face::Icon, 16.0 * s, p.ink(), 0.9).map(|_| ())?,
             }
             // Where it comes from: a small logo on the icon's corner (its own shape, no box
             // behind it).
