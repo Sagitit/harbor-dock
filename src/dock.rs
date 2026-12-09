@@ -3821,6 +3821,15 @@ impl Dock {
         let glyphs = self.sys.glyphs();
         let overflow_open = crate::overflow::is_open();
         let Some(st) = self.status.as_mut() else { return };
+        // The system icons, then the clock, come after the "^" and the tray icons.
+        let after = overflow as usize + tray.len();
+        let lit = if crate::calendar::is_open() {
+            Some(after + 1)
+        } else if crate::quick::is_open() {
+            Some(after)
+        } else {
+            None
+        };
         let look = crate::gfx::StatusLook {
             overflow,
             overflow_open,
@@ -3831,6 +3840,7 @@ impl Dock {
             dot: crate::notes::count() > 0,
             hover: st.hover,
             pressed: st.pressed,
+            lit,
             ink: self.cfg.glass().light,
         };
         let look_dot = look.dot;
@@ -4262,11 +4272,13 @@ impl Dock {
                 self.on_mouse_leave();
                 let (from, from_r) = self.zone_shape(i);
                 crate::quick::toggle(&self.gfx.engine(), zone, dock_top, from, from_r);
+                self.redraw_status();
             }
             Some(Zone::Clock) if !right => {
                 self.on_mouse_leave();
                 let (from, from_r) = self.zone_shape(i);
                 crate::calendar::toggle(&self.gfx.engine(), zone, dock_top, from, from_r);
+                self.redraw_status();
             }
             Some(Zone::System) => self.small_menu(&[
                 ("Sound settings", "ms-settings:sound"),

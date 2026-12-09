@@ -884,6 +884,8 @@ pub struct StatusLook<'a> {
     /// There are notifications: a dot by the clock.
     pub dot: bool,
     pub hover: Option<usize>,
+    /// The zone whose panel is open (the clock or the system icons): it stays lit.
+    pub lit: Option<usize>,
     pub pressed: Option<usize>,
     /// Light glass: draw dark instead of white.
     pub ink: bool,
@@ -1224,6 +1226,18 @@ impl Gfx {
                 // Hover highlight (WinUI subtle fill), pill-shaped like the taskbar's.
                 let pill_h = (h - 14.0 * s).min(44.0 * s);
                 let pill_top = (h - pill_h) / 2.0;
+                // What opened a panel stays lit while it is open, as if still pointed at.
+                let lit = look.lit.filter(|&i| look.hover != Some(i)).and_then(|i| zones.get(i));
+                if let Some(z) = lit {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: ox + z[0] + 1.0 * s, top: oy + pill_top, right: ox + z[1] - 1.0 * s, bottom: oy + pill_top + pill_h },
+                            radiusX: 6.0 * s,
+                            radiusY: 6.0 * s,
+                        },
+                        &brush(0.08)?,
+                    );
+                }
                 if let Some(z) = look.hover.and_then(|i| zones.get(i)) {
                     let a = if look.pressed == look.hover { 0.045 } else { 0.08 };
                     ctx.FillRoundedRectangle(

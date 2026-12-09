@@ -501,6 +501,8 @@ pub fn close() {
         }
     }
     hook(false);
+    // The dock's system icons stop being lit.
+    crate::tray::changed();
 }
 
 fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32) {

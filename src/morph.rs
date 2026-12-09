@@ -21,12 +21,55 @@ use windows::core::*;
 
 /// How long opening takes, at the speed set in Animations (a short fade with Reduce motion).
 pub fn open_ms() -> u32 {
-    if crate::motion::reduced() { 160 } else { crate::motion::ms(350, crate::motion::Kind::Popup) }
+    if crate::motion::reduced() { 160 } else { (open_spring().1 * pace()).round().max(1.0) as u32 }
 }
 
 pub fn close_ms() -> u32 {
-    if crate::motion::reduced() { 130 } else { crate::motion::ms(300, crate::motion::Kind::Popup) }
+    if crate::motion::reduced() { 130 } else { crate::motion::ms(220, crate::motion::Kind::Popup) }
 }
+
+/// How much quicker or slower than normal pop-ups are (Animations → Pop-ups).
+fn pace() -> f32 {
+    crate::motion::msf(1000.0, crate::motion::Kind::Popup) / 1000.0
+}
+
+/// The spring a pop-up opens on: a little give past where it lands, then still. Worked out
+/// once (points along it, and how long it takes at normal speed).
+fn open_spring() -> &'static (Vec<(f32, f32)>, f32) {
+    static S: std::sync::OnceLock<(Vec<(f32, f32)>, f32)> = std::sync::OnceLock::new();
+    S.get_or_init(|| spring(0.74, 330.0))
+}
+
+/// When the glass is fully there, and when the contents start and finish fading in, opening
+/// (ms at normal speed).
+const GLASS_IN_MS: f32 = 40.0;
+const CONTENT_IN_MS: (f32, f32) = (90.0, 230.0);
+/// A real spring's way from 0 to 1: how it speeds up, overshoots (if `damping` < 1) and
+/// settles. `period_ms` is how long one swing would take with no damping. Returns points along
+/// it (time from 0 to 1, how far) and how long it takes to settle, in ms.
+pub fn spring(damping: f32, period_ms: f32) -> (Vec<(f32, f32)>, f32) {
+    let w = std::f32::consts::TAU / period_ms.max(1.0);
+    let z = damping.clamp(0.05, 1.0);
+    let at = |t: f32| -> f32 {
+        if z >= 0.999 {
+            // Critically damped: no overshoot at all.
+            1.0 - (-w * t).exp() * (1.0 + w * t)
+        } else {
+            let wd = w * (1.0 - z * z).sqrt();
+            1.0 - (-z * w * t).exp() * ((wd * t).cos() + z * w / wd * (wd * t).sin())
+        }
+    };
+    // Settled: within a hair of the end from then on (checked a little ahead).
+    let mut total = 1.0f32;
+    while total < 3000.0 && (0..40).any(|k| (1.0 - at(total + k as f32 * 2.0)).abs() > 0.004) {
+        total += 1.0;
+    }
+    const N: usize = 30;
+    let mut frames: Vec<(f32, f32)> = (0..N).map(|i| (i as f32 / N as f32, at(total * i as f32 / N as f32))).collect();
+    frames.push((1.0, 1.0));
+    (frames, total)
+}
+
 /// The timer a pop-up gets when its panel has finished opening: it hands it to [`Stage::settle`].
 pub const TIMER_SETTLE: usize = 0x4D50;
 
@@ -106,8 +149,8 @@ impl Stage {
             jumped: Cell::new(false),
             // Overshoots by about 2% and settles back: a slight give rather than a hard stop.
             open_ease: c.CreateCubicBezierEasingFunction(v2(0.25, 1.0), v2(0.3, 1.08))?,
-            // The opening curve backwards (without its give: backwards that would be a bulge).
-            close_ease: c.CreateCubicBezierEasingFunction(v2(0.7, 0.0), v2(0.75, 0.0))?,
+            // Speeds up as it sinks back into the shape (the contents gone first).
+            close_ease: c.CreateCubicBezierEasingFunction(v2(0.45, 0.0), v2(0.8, 0.45))?,
             // Quick to start, gentle to land, no overshoot (it must stay inside the window).
             slide_ease: c.CreateCubicBezierEasingFunction(v2(0.2, 0.9), v2(0.3, 1.0))?,
         })
@@ -302,56 +345,89 @@ impl Stage {
         }
         let (target, ease, dur) = if open { (to, &self.open_ease, open_ms()) } else { (from, &self.close_ease, close_ms()) };
         let start = HSTRING::from("this.StartingValue");
+        // Opening (moving): on a real spring, from wherever it is now (opened again while
+        // closing, it turns round with no jump). `at(t)`: how far along, `t` from 0 to 1.
+        let springy = open && !still;
+        let (frames, total) = open_spring();
         let run = || -> Result<()> {
+            let linear = c.CreateLinearEasingFunction()?;
+            // From where it is to `to` (an expression's Vector2/Vector3/number), on the spring.
+            let spring_to = |a: &KeyFrameAnimation, to: &str, cap: Option<f32>| -> Result<()> {
+                for &(t, x) in frames.iter().skip(1) {
+                    let x = cap.map_or(x, |m| x.min(m));
+                    a.InsertExpressionKeyFrameWithEasingFunction(t, &HSTRING::from(format!("this.StartingValue + ({to} - this.StartingValue) * {x:.5}")), &linear)?;
+                }
+                Ok(())
+            };
+            let v3s = |v: windows::Foundation::Numerics::Vector3| format!("Vector3({:.3}, {:.3}, {:.3})", v.X, v.Y, v.Z);
+            let v2s = |v: windows::Foundation::Numerics::Vector2| format!("Vector2({:.3}, {:.3})", v.X, v.Y);
             let a = c.CreateVector3KeyFrameAnimation()?;
             a.InsertExpressionKeyFrame(0.0, &start)?;
-            a.InsertKeyFrameWithEasingFunction(1.0, pos(target), ease)?;
+            if springy {
+                spring_to(&a.cast()?, &v3s(pos(target)), None)?;
+            } else {
+                a.InsertKeyFrameWithEasingFunction(1.0, pos(target), ease)?;
+            }
             a.SetDuration(ms(dur))?;
             g.panel.StartAnimation(&HSTRING::from("Offset"), &a)?;
             let a = c.CreateVector2KeyFrameAnimation()?;
             a.InsertExpressionKeyFrame(0.0, &start)?;
-            a.InsertKeyFrameWithEasingFunction(1.0, size(target), ease)?;
+            if springy {
+                spring_to(&a.cast()?, &v2s(size(target)), None)?;
+            } else {
+                a.InsertKeyFrameWithEasingFunction(1.0, size(target), ease)?;
+            }
             a.SetDuration(ms(dur))?;
             g.panel.StartAnimation(&HSTRING::from("Size"), &a)?;
             // Moves exactly against the panel (same curve, same time), so the contents stay put.
             let a = c.CreateVector2KeyFrameAnimation()?;
             a.InsertExpressionKeyFrame(0.0, &start)?;
-            a.InsertKeyFrameWithEasingFunction(1.0, if open { v2(0.0, 0.0) } else { shift }, ease)?;
+            if springy {
+                spring_to(&a.cast()?, &v2s(v2(0.0, 0.0)), None)?;
+            } else {
+                a.InsertKeyFrameWithEasingFunction(1.0, if open { v2(0.0, 0.0) } else { shift }, ease)?;
+            }
             a.SetDuration(ms(dur))?;
             g.brush.StartAnimation(&HSTRING::from("Offset"), &a)?;
-            // The corners go from the shape's to the panel's (and back) with the size.
+            // The corners go from the shape's to the panel's (and back) with the size (never
+            // rounder than the panel's own, even as it gives a little past its size).
             if let Some(p) = g.round.corners() {
                 let a = c.CreateScalarKeyFrameAnimation()?;
                 a.InsertExpressionKeyFrame(0.0, &start)?;
-                a.InsertKeyFrameWithEasingFunction(1.0, if open { 1.0 } else { corner_from }, ease)?;
+                if springy {
+                    spring_to(&a.cast()?, "1.0", Some(1.0))?;
+                } else {
+                    a.InsertKeyFrameWithEasingFunction(1.0, if open { 1.0 } else { corner_from }, ease)?;
+                }
                 a.SetDuration(ms(dur))?;
                 p.StartAnimation(&HSTRING::from(SCALE), &a)?;
             }
-            // The glass is there, solid, the whole way: it lifts straight off the shape (only a
-            // blink to come in) and lands back in it (only a blink to go).
+            // The glass comes in at once as it lifts off the shape; going, it fades as it
+            // sinks back (after the contents have gone).
             let a = c.CreateScalarKeyFrameAnimation()?;
             a.InsertExpressionKeyFrame(0.0, &start)?;
             // (Not moving, it fades the whole time instead.)
             if open {
-                a.InsertKeyFrame(if still { 1.0 } else { 0.06 }, 1.0)?;
+                a.InsertKeyFrame(if still { 1.0 } else { (GLASS_IN_MS / total).min(1.0) }, 1.0)?;
             } else {
                 if !still {
-                    a.InsertExpressionKeyFrame(0.94, &start)?;
+                    a.InsertExpressionKeyFrame(0.25, &start)?;
                 }
                 a.InsertKeyFrame(1.0, 0.0)?;
             }
             a.SetDuration(ms(dur))?;
             g.panel.StartAnimation(&HSTRING::from("Opacity"), &a)?;
-            // The contents fade in early (the glass is already most of the way: no empty box),
-            // and out at the mirror of that, gone just before the glass reaches the shape.
+            // The contents come in once there's room for them, and go first when closing.
             let a = c.CreateScalarKeyFrameAnimation()?;
             a.InsertExpressionKeyFrame(0.0, &start)?;
-            if open {
+            if springy {
+                a.InsertExpressionKeyFrame((CONTENT_IN_MS.0 / total).min(0.9), &start)?;
+                a.InsertKeyFrame((CONTENT_IN_MS.1 / total).min(1.0), 1.0)?;
+            } else if open {
                 a.InsertExpressionKeyFrame(0.15, &start)?;
                 a.InsertKeyFrame(0.65, 1.0)?;
             } else {
-                a.InsertExpressionKeyFrame(0.35, &start)?;
-                a.InsertKeyFrame(0.85, 0.0)?;
+                a.InsertKeyFrame(0.55, 0.0)?;
                 a.InsertKeyFrame(1.0, 0.0)?;
             }
             a.SetDuration(ms(dur))?;
@@ -367,6 +443,23 @@ impl Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spring_speeds_up_settles_and_ends_where_it_should() {
+        // Some give: past the end a little, then back, and still at the end.
+        let (frames, ms) = spring(0.72, 300.0);
+        assert!(frames.len() >= 10);
+        assert_eq!(frames.first().copied(), Some((0.0, 0.0)));
+        assert_eq!(frames.last().copied(), Some((1.0, 1.0)));
+        let most = frames.iter().map(|f| f.1).fold(0.0f32, f32::max);
+        assert!(most > 1.02 && most < 1.15, "{most}");
+        assert!(ms > 200.0 && ms < 600.0, "{ms}");
+        // Time only goes forward.
+        assert!(frames.windows(2).all(|w| w[1].0 > w[0].0));
+        // Firm enough not to wobble: never past the end.
+        let (frames, _) = spring(1.0, 300.0);
+        assert!(frames.iter().all(|f| f.1 <= 1.0001));
+    }
 
     #[test]
     fn the_window_holds_the_shape_clicked_and_the_panel_with_room_to_spare() {
