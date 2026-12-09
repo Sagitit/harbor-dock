@@ -368,6 +368,12 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 unsafe { SetTimer(hwnd, id, 150, None) };
                 return LRESULT(0);
             }
+            // Nor while an icon or widget is being dragged: the drop is worked out from the dock as
+            // it was when the drag began (which app is at which place).
+            if matches!(id, TIMER_CONFIG | TIMER_REBUILD) && DOCKS.with(|d| d.try_borrow().is_ok_and(|docks| docks.iter().any(Dock::dragging))) {
+                unsafe { SetTimer(hwnd, id, 150, None) };
+                return LRESULT(0);
+            }
             match id {
                 TIMER_REFRESH => for_each_dock(|d| d.refresh()),
                 TIMER_MEDIA => unsafe {

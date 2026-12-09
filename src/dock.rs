@@ -2524,6 +2524,11 @@ impl Dock {
         }
     }
 
+    /// An app icon or a widget is being dragged (a reload waits for the drop).
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some() || self.widget_held.is_some()
+    }
+
     /// Called (debounced) when config.json changes on disk.
     pub fn reload_config(&mut self) {
         let (cfg, text) = Config::load();
