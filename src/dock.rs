@@ -1219,7 +1219,9 @@ impl Dock {
             None
         } else if let Some(i) = self.hit(self.mouse.0, self.mouse.1).filter(|_| self.cfg.show_labels) {
             let it = &self.items[i];
-            Some((it.key.clone(), it.name.clone(), self.layout.centers[i], m.win_h - m.pad - m.base * self.layout.scales[i]))
+            // On one line with the widgets' and clock's labels, unless the icon is magnified above it.
+            let icon_top = m.win_h - m.pad - m.base * self.layout.scales[i];
+            Some((it.key.clone(), it.name.clone(), self.layout.centers[i], icon_top.min(m.win_h - m.plate_h + 4.0 * m.s)))
         } else if let Some((i, Some(z))) = self.widget_at(self.mouse.0, self.mouse.1) {
             self.widget_tip(i, z).map(|(key, tip, cx)| (key, tip, cx, m.win_h - m.plate_h + 4.0 * m.s))
         } else if let Some(z) = self.status_zone(self.mouse.0, self.mouse.1) {
@@ -1299,6 +1301,10 @@ impl Dock {
         let x = (cx - sz.X / 2.0).clamp(0.0, (self.win_w - sz.X).max(0.0)).round();
         let y = (top - 8.0 * m.s - sz.Y).max(0.0).round();
         let _ = label.SetOffset(v3(x, y, 0.0));
+        // Labels show only while the mouse is on the dock: make room for this one.
+        if !self.tucked {
+            self.set_hover_region_with(Some((x - 2.0, x + sz.X + 2.0)));
+        }
     }
 
     // ---------------------------------------------------------------- input regions
@@ -1555,15 +1561,21 @@ impl Dock {
 
     /// While magnified, the input/drawing area grows to fit the enlarged icons.
     fn set_hover_region(&self) {
+        self.set_hover_region_with(None);
+    }
+
+    /// The hover area, plus `extra` (a label reaching past the dock's ends: the region also
+    /// clips what's drawn, so without it a long label is cut off at an invisible edge).
+    fn set_hover_region_with(&self, extra: Option<(f32, f32)>) {
         let m = self.metrics();
         let grow = (m.mag - 1.0) * m.base * (2.0 * self.cfg.magnify_range + 1.0) + m.pad;
+        let (mut left, mut right) = ((self.rest.outer_left - grow).max(0.0), (self.rest.outer_right + grow).min(self.win_w));
+        if let Some((l, r)) = extra {
+            left = left.min(l.floor().max(0.0));
+            right = right.max(r.ceil().min(self.win_w));
+        }
         unsafe {
-            let rgn = CreateRectRgn(
-                (self.rest.outer_left - grow).max(0.0) as i32,
-                0,
-                (self.rest.outer_right + grow).min(self.win_w) as i32,
-                (m.win_h + self.margin_px()) as i32,
-            );
+            let rgn = CreateRectRgn(left as i32, 0, right as i32, (m.win_h + self.margin_px()) as i32);
             SetWindowRgn(self.hwnd, rgn, true);
         }
     }
