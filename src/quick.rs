@@ -1777,6 +1777,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(|c| c.edit_step());
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == crate::morph::TIMER_START => {
+                with(|c| c.stage.start(hwnd, &c.gfx.compositor, &c.glass()));
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == crate::morph::TIMER_SETTLE => {
                 with(|c| c.stage.settle(hwnd));
                 LRESULT(0)

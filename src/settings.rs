@@ -677,6 +677,7 @@ impl View<'_> {
             "icon_tint" => crate::gfx::IconTint::from_setting(&c.icon_tint).setting().into(),
             "icon_background" => preset(&TILES, if c.icon_background.trim().is_empty() { "auto" } else { &c.icon_background }),
             "indicator_color" => preset(&MARK_COLORS, &c.indicator_color),
+            "lamp_style" => if c.lamp_style.trim().eq_ignore_ascii_case("genie") { "genie".into() } else { "scale".into() },
             "indicator_style" => match c.indicator_style.trim().to_lowercase().as_str() {
                 "line" | "bar" => "line".into(),
                 "none" | "off" | "hidden" => "none".into(),
@@ -966,6 +967,16 @@ impl View<'_> {
                             Row {
                                 enabled: !reduce,
                                 ..row("magic_lamp", "\u{E945}", "Magic-lamp minimize", "Windows pour into their dock icon when minimized, and back out when restored", Toggle)
+                            },
+                            Row {
+                                enabled: !reduce && c.magic_lamp,
+                                ..row(
+                                    "lamp_style",
+                                    "\u{E945}",
+                                    "Minimize style",
+                                    "Scale: the window shrinks straight into its icon. Genie: it bends into a funnel and pours in",
+                                    Choice(vec![("scale".into(), "Scale".into()), ("genie".into(), "Genie".into())]),
+                                )
                             },
                             Row { enabled: !reduce, ..row("bounce_on_launch", "\u{E768}", "Bounce when opening an app", "", Toggle) },
                             row("reduce_motion", "\u{E7B3}", "Reduce motion", "Short fades instead of big moves: pop-ups fade in place, no magic lamp, no bouncing", Toggle),
@@ -1378,6 +1389,7 @@ impl Settings {
             "icon_style" => self.cfg.select_icon_style(v),
             "icon_tint" => self.cfg.icon_tint = v.into(),
             "indicator_style" => self.cfg.indicator_style = v.into(),
+            "lamp_style" => self.cfg.lamp_style = v.into(),
             "icon_background" => {
                 let Some(t) = TILES.iter().find(|t| t.0 == v) else { return };
                 self.cfg.icon_background = t.2.into();
@@ -1557,6 +1569,7 @@ impl Settings {
             }
             2 => {
                 c.magic_lamp = d.magic_lamp;
+                c.lamp_style = d.lamp_style.clone();
                 c.bounce_on_launch = d.bounce_on_launch;
                 c.reduce_motion = d.reduce_motion;
                 c.animation_ms = d.animation_ms;
@@ -2857,7 +2870,7 @@ mod tests {
         "background", "steady_blur", "background_opacity", "border", "corner_radius", "padding", "spacing", "bottom_margin", "show_labels", "liquid_bend",
         "liquid_blur", "liquid_vivid", "liquid_dark", "liquid_rim", "auto_hide", "smart_hide", "auto_hide_delay_ms", "hide_in_fullscreen", "show_running_apps",
         "window_previews", "preview_title_size", "preview_title_bold", "startup", "startup_mode", "startup_tips", "oled_care", "status_area", "clock_seconds",
-        "tip_delay_ms", "hide_taskbar", "tips", "magic_lamp", "bounce_on_launch", "reduce_motion", "anim_speed", "animation_ms", "popup_speed", "lamp_speed",
+        "tip_delay_ms", "hide_taskbar", "tips", "magic_lamp", "lamp_style", "bounce_on_launch", "reduce_motion", "anim_speed", "animation_ms", "popup_speed", "lamp_speed",
         "preview_speed", "display", "only_this_display_apps", "qs_brightness", "qs_brightness_all", "qs_volume", "qs_mic", "qs_devices", "qs_battery", "qs_tips",
         "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
         "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",

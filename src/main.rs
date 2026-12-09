@@ -982,7 +982,9 @@ fn main() {
 
         let engine = gfx::Engine::new().unwrap_or_else(|e| fatal(&format!("Graphics setup failed.\n\n{e}")));
         minanim::prepare(&engine);
-        minanim::set_enabled(config::Config::load().0.lamp());
+        let cfg = config::Config::load().0;
+        minanim::set_enabled(cfg.lamp());
+        minanim::set_genie(cfg.lamp_style.trim().eq_ignore_ascii_case("genie"));
         ENGINE.with(|e| *e.borrow_mut() = Some(engine));
         let (cfg, _) = config::Config::load(); // creates the settings file on first run
         if cfg.hide_taskbar {

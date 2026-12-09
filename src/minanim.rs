@@ -29,7 +29,7 @@ const STRIP_PX: f32 = 3.0;
 const MAX_STRIPS: usize = 360;
 /// Length of the whole effect.
 fn duration_ms() -> u32 {
-    crate::motion::ms(480, crate::motion::Kind::Lamp)
+    crate::motion::ms(if genie() { 480 } else { 300 }, crate::motion::Kind::Lamp)
 }
 /// Share of the effect spent bending before the slide starts.
 const BEND: f32 = 0.35;
@@ -117,6 +117,18 @@ fn restore_path(t: f32) -> f32 {
     const C: f32 = 0.12;
     let x = 1.0 - ease_out(t);
     if x <= C { x * BEND / C } else { BEND + (x - C) * (1.0 - BEND) / (1.0 - C) }
+}
+
+/// The plain shrink's timing (cubic bezier 0.4, 0, 0.2, 1): quick to start, gentle to land.
+fn scale_ease(t: f32) -> f32 {
+    let (x1, y1, x2, y2) = (0.4f32, 0.0f32, 0.2f32, 1.0f32);
+    let bez = |a: f32, b: f32, u: f32| 3.0 * a * u * (1.0 - u) * (1.0 - u) + 3.0 * b * u * u * (1.0 - u) + u * u * u;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if bez(x1, x2, mid) < t { lo = mid } else { hi = mid }
+    }
+    bez(y1, y2, (lo + hi) / 2.0)
 }
 
 /// Ease-out timing for restoring: it leaves the icon at once and settles gently into place.
@@ -218,6 +230,17 @@ thread_local! {
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// The genie (bending into a funnel) rather than a plain shrink into the icon ("lamp_style").
+static GENIE: AtomicBool = AtomicBool::new(false);
+
+/// Genie or plain shrink (the "lamp_style" setting).
+pub fn set_genie(on: bool) {
+    GENIE.store(on, Ordering::Relaxed);
+}
+
+fn genie() -> bool {
+    GENIE.load(Ordering::Relaxed)
+}
 
 /// Turns the effect on or off (the "magic_lamp" setting). Off: Windows' own shrink into the icon.
 /// On: Windows' own animation stays on, but is switched off for a moment around each minimize
@@ -1419,7 +1442,14 @@ impl Lamp {
         let ((fx, fy, fw, fh), (tx, ty, tw, th)) = (from, to);
         let (fcx, tcx) = (fx + fw / 2.0, tx + tw / 2.0);
         // The progress at each key frame, worked out once for all the strips.
-        let progress: Vec<f32> = (0..=STEPS).map(|s| s as f32 / STEPS as f32).map(|t| if path.minimizing { ease(t) } else { restore_path(t) }).collect();
+        let progress: Vec<f32> = (0..=STEPS).map(|s| s as f32 / STEPS as f32).map(|t| match (genie(), path.minimizing) {
+            (true, true) => ease(t),
+            (true, false) => restore_path(t),
+            // Plain shrink: quick to start, gentle to land, both ways.
+            (false, true) => scale_ease(t),
+            (false, false) => 1.0 - scale_ease(t),
+        }).collect();
+        let genie = genie();
         for i in 0..n {
             // This strip's rows of the picture: the shared picture, shifted up so they show.
             // Each strip keeps its rows' own size and is only scaled, which is cheap for the
@@ -1450,15 +1480,15 @@ impl Lamp {
             // below its own rows (the next strip's first ones), not its rows stretched taller,
             // which would leave the whole picture slightly soft.
             let at = |p: f32| -> (windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector3, windows::Foundation::Numerics::Vector2) {
-                let bend = (p / BEND).clamp(0.0, 1.0);
-                let slide = ((p - BEND) / (1.0 - BEND)).clamp(0.0, 1.0);
+                // (Plain shrink: no bending, every strip moves as one picture into the icon.)
+                let (bend, slide) = if genie { ((p / BEND).clamp(0.0, 1.0), ((p - BEND) / (1.0 - BEND)).clamp(0.0, 1.0)) } else { (0.0, p) };
                 let y = ys + (ye - ys) * slide;
                 let h = hs + (he - hs) * slide;
                 // How close the strip is to the icon, shaped into a genie funnel: the top part
                 // stays square, then the sides curve in (S-shaped) to the icon's width.
                 let f = ((y + h / 2.0 - path.wy) / path.span).clamp(0.0, 1.0);
                 let g = ((f - NECK_FROM) / (1.0 - NECK_FROM)).clamp(0.0, 1.0);
-                let k = bend * g * g * g * (g * (g * 6.0 - 15.0) + 10.0);
+                let k = if genie { bend * g * g * g * (g * (g * 6.0 - 15.0) + 10.0) } else { p };
                 let w = fw + (tw - fw) * k;
                 let cx = fcx + (tcx - fcx) * k;
                 let shown = rows + (overlap * rows / h.max(0.05)).min(rows);
@@ -1548,6 +1578,21 @@ impl Lamp {
         let kids = self.gfx.root.Children()?;
         kids.RemoveAll()?;
         let linear = c.CreateLinearEasingFunction()?;
+        // The plain shrink fades into the icon over its last quarter (and out of it, restoring):
+        // all of it at once, so rows the strips overlap don't show as bands.
+        let _ = self.gfx.root.StopAnimation(&HSTRING::from("Opacity"));
+        self.gfx.root.SetOpacity(1.0)?;
+        if !genie() {
+            let fade = c.CreateScalarKeyFrameAnimation()?;
+            for s in 0..=STEPS {
+                let t = s as f32 / STEPS as f32;
+                let p = if minimizing { scale_ease(t) } else { 1.0 - scale_ease(t) };
+                fade.InsertKeyFrameWithEasingFunction(t, (1.0 - (p - 0.75) / 0.25).clamp(0.0, 1.0), &linear)?;
+            }
+            fade.SetDuration(ms(duration_ms()))?;
+            self.gfx.root.SetOpacity(if minimizing { 1.0 } else { 0.0 })?;
+            self.gfx.root.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
+        }
         // The picture goes to the graphics card once; each strip shows its own rows of it.
         let picture = match picture {
             Some(p) => p,

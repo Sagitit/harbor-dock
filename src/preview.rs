@@ -24,13 +24,21 @@ use windows::core::*;
 const TIMER_FADE: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_REGION: usize = 3;
+/// Shown see-through a frame ago: it starts growing (see `Stage::start` in morph.rs for why).
+const TIMER_POP: usize = 4;
 
 /// Motion (ms), close to WinUI's: flyouts open in ~250 ms with a strong ease-out.
 fn open_ms() -> u32 {
-    crate::motion::ms(240, crate::motion::Kind::Preview)
+    crate::motion::ms(pop_spring().1.round() as u32, crate::motion::Kind::Preview)
 }
 fn close_ms() -> u32 {
-    crate::motion::ms(120, crate::motion::Kind::Preview)
+    crate::motion::ms(170, crate::motion::Kind::Preview)
+}
+
+/// The spring a preview opens on (worked out once): a little give, then still.
+fn pop_spring() -> &'static (Vec<(f32, f32)>, f32) {
+    static S: std::sync::OnceLock<(Vec<(f32, f32)>, f32)> = std::sync::OnceLock::new();
+    S.get_or_init(|| crate::morph::spring(0.78, 340.0))
 }
 fn glide_ms() -> u32 {
     crate::motion::ms(260, crate::motion::Kind::Preview)
@@ -85,6 +93,10 @@ pub struct Preview {
     fade_delay_ms: u32,
     ease: CubicBezierEasingFunction,
     glide: ImplicitAnimationCollection,
+    /// Still growing until then: clicks wait (what's drawn isn't where it will be).
+    growing_until: Option<Instant>,
+    /// Still shrinking away until then: opened again before, it turns round from there.
+    closing_until: Option<Instant>,
 }
 
 impl Preview {
@@ -183,6 +195,8 @@ impl Preview {
                 fade_delay_ms: 0,
                 ease,
                 glide,
+                growing_until: None,
+                closing_until: None,
             })
         }
     }
@@ -344,10 +358,31 @@ impl Preview {
             let _ = self.panel.SetCenterPoint(v3(w / 2.0, h, 0.0));
             let _ = self.layers[1 - new].root.SetOpacity(0.0);
             let _ = self.layers[new].root.SetOpacity(1.0);
-            self.fade(&self.panel.clone(), 0.0, 1.0, open_ms() * 2 / 3, 0);
-            self.scale_anim(0.92, 1.0, open_ms());
-            self.set_region(x, x + w);
-            self.start_pictures(open_ms() / 3);
+            // (Still going away: it turns round from where it is. Reduce motion: no growing.)
+            let closing = self.closing_until.is_some_and(|t| Instant::now() < t);
+            if !closing {
+                let k = if crate::motion::reduced() { 1.0 } else { 0.35 };
+                let _ = self.panel.SetScale(v3(k, k, 1.0));
+                let _ = self.panel.SetOpacity(0.0);
+            }
+            self.closing_until = None;
+            self.growing_until = Some(Instant::now() + std::time::Duration::from_millis(open_ms() as u64 * 2 / 5));
+            if closing {
+                self.pop(true);
+            } else {
+                // From nothing: a frame see-through first, or after a quiet spell it would just appear.
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_POP, 25, None);
+                }
+            }
+            // (A little wider while it springs: it gives a touch past its size.)
+            let give = (w * 0.03).ceil();
+            self.set_region(x - give, x + w + give);
+            unsafe {
+                SetTimer(self.hwnd, TIMER_REGION, open_ms() + 20, None);
+            }
+            // The live pictures once it has nearly finished growing (they don't shrink with it).
+            self.start_pictures(open_ms() * 3 / 5);
         }
     }
 
@@ -359,8 +394,12 @@ impl Preview {
         self.clear_thumbs();
         self.windows.clear();
         self.hover = None;
-        self.fade(&self.panel.clone(), 1.0, 0.0, close_ms(), 0);
-        self.scale_anim(1.0, 0.96, close_ms());
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_POP);
+        }
+        self.growing_until = None;
+        self.closing_until = Some(Instant::now() + std::time::Duration::from_millis(close_ms() as u64));
+        self.pop(false);
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_REGION);
             SetTimer(self.hwnd, TIMER_HIDE, close_ms() + 10, None);
@@ -371,6 +410,14 @@ impl Preview {
     pub fn on_timer(&mut self, id: usize) {
         match id {
             TIMER_FADE => self.step_pictures(),
+            TIMER_POP => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_POP);
+                }
+                if self.key.is_some() {
+                    self.pop(true);
+                }
+            }
             TIMER_HIDE => unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_HIDE);
                 if self.key.is_none() {
@@ -511,18 +558,48 @@ impl Preview {
         }
     }
 
-    fn scale_anim(&self, from: f32, to: f32, duration: u32) {
+    /// Springs out of the icon (from small, just above it), or shrinks back towards it as it
+    /// fades, from wherever it is now.
+    fn pop(&self, open: bool) {
         let c = &self.gfx.compositor;
         let run = || -> Result<()> {
+            let (frames, total) = pop_spring();
             let a = c.CreateVector3KeyFrameAnimation()?;
-            a.InsertKeyFrame(0.0, v3(from, from, 1.0))?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v3(to, to, 1.0), &self.ease)?;
-            a.SetDuration(ms(duration))?;
+            let fade = c.CreateScalarKeyFrameAnimation()?;
+            // Reduce motion: it only fades, where it is.
+            let still = crate::motion::reduced();
+            if open && still {
+                a.InsertKeyFrame(1.0, v3(1.0, 1.0, 1.0))?;
+                a.SetDuration(ms(1))?;
+                fade.InsertKeyFrame(1.0, 1.0)?;
+                fade.SetDuration(ms(crate::motion::ms(160, crate::motion::Kind::Preview)))?;
+            } else if open {
+                let linear = c.CreateLinearEasingFunction()?;
+                for &(t, k) in frames.iter().skip(1) {
+                    // Gives a little past full width, but not upwards: the window ends there.
+                    let e = format!("this.StartingValue + (Vector3(1, 1, 1) - this.StartingValue) * {k:.5}");
+                    let e = if k > 1.0 { format!("Vector3(({e}).X, 1, 1)") } else { e };
+                    a.InsertExpressionKeyFrameWithEasingFunction(t, &HSTRING::from(e), &linear)?;
+                }
+                a.SetDuration(ms(crate::motion::ms(total.round() as u32, crate::motion::Kind::Preview)))?;
+                fade.InsertKeyFrame(1.0, 1.0)?;
+                fade.SetDuration(ms(crate::motion::ms(80, crate::motion::Kind::Preview)))?;
+            } else {
+                let ease = c.CreateCubicBezierEasingFunction(v2(0.4, 0.0), v2(0.9, 0.5))?;
+                let k = if still { 1.0 } else { 0.4 };
+                a.InsertKeyFrameWithEasingFunction(1.0, v3(k, k, 1.0), &ease)?;
+                a.SetDuration(ms(close_ms()))?;
+                fade.InsertKeyFrame(1.0, 0.0)?;
+                fade.SetDuration(ms(close_ms()))?;
+            }
             self.panel.StartAnimation(&HSTRING::from("Scale"), &a)?;
+            self.panel.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
             Ok(())
         };
         if run().is_err() {
-            let _ = self.panel.SetScale(v3(to, to, 1.0));
+            let k = if open { 1.0 } else { 0.4 };
+            let _ = self.panel.SetScale(v3(k, k, 1.0));
+            let _ = self.panel.SetOpacity(if open { 1.0 } else { 0.0 });
         }
     }
 
@@ -572,6 +649,9 @@ impl Preview {
 
     /// What a click at (x, y) means.
     pub fn click(&self, x: f32, y: f32) -> PreviewClick {
+        if self.growing_until.is_some_and(|t| Instant::now() < t) {
+            return PreviewClick::Nothing;
+        }
         let x = x - self.panel_x;
         let inside = |r: &[f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
         match self.tiles.iter().find(|t| inside(&t.rect)) {

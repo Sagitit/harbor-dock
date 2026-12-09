@@ -1191,8 +1191,8 @@ impl Dock {
                 set(&g, "TM", l.status_left);
             }
         }
-        glide(&c, &g, "L", &mut self.pl, rest.left.round(), dur);
-        glide(&c, &g, "R", &mut self.pr, rest.right.round(), dur);
+        glide_firm(&c, &g, "L", &mut self.pl, rest.left.round(), dur);
+        glide_firm(&c, &g, "R", &mut self.pr, rest.right.round(), dur);
         if mouse.is_some() {
             set(&g, "ML", l.left);
             set(&g, "MR", l.right);
@@ -2178,19 +2178,24 @@ impl Dock {
         let m = self.metrics();
         let c = &self.gfx.compositor;
         let run = || -> Result<()> {
-            let a = c.CreateVector3KeyFrameAnimation()?;
-            let up = c.CreateCubicBezierEasingFunction(v2(0.3, 0.7), v2(0.55, 1.0))?;
-            let down = c.CreateCubicBezierEasingFunction(v2(0.45, 0.0), v2(0.75, 0.35))?;
-            let h = m.base * 0.38;
-            let frames = [(0.18, -h, &up), (0.36, 0.0, &down), (0.54, -h * 0.55, &up), (0.72, 0.0, &down), (0.84, -h * 0.15, &up), (1.0, 0.0, &down)];
-            // From where the picture rests (it may overhang its spot: see make_item).
-            let o = self.items[i].sprite.Offset()?;
-            a.InsertKeyFrame(0.0, o)?;
-            for (t, y, e) in frames {
-                a.InsertKeyFrameWithEasingFunction(t, v3(o.X, o.Y + y, o.Z), e)?;
+            let sprite = &self.items[i].sprite;
+            let (frames, total) = crate::motion::bounce_path(m.base);
+            let linear = c.CreateLinearEasingFunction()?;
+            // From where the picture rests (it may overhang its spot: see make_item); it
+            // squashes towards its bottom middle, where it lands.
+            let o = sprite.Offset()?;
+            let size = sprite.Size()?;
+            sprite.SetCenterPoint(v3(size.X / 2.0, size.Y, 0.0))?;
+            let up = c.CreateVector3KeyFrameAnimation()?;
+            let squash = c.CreateVector3KeyFrameAnimation()?;
+            for &(t, y, sx, sy) in &frames {
+                up.InsertKeyFrameWithEasingFunction(t, v3(o.X, o.Y + y, o.Z), &linear)?;
+                squash.InsertKeyFrameWithEasingFunction(t, v3(sx, sy, 1.0), &linear)?;
             }
-            a.SetDuration(ms(1300))?;
-            self.items[i].sprite.StartAnimation(&HSTRING::from("Offset"), &a)?;
+            for (prop, a) in [("Offset", &up), ("Scale", &squash)] {
+                a.SetDuration(ms(total.round() as u32))?;
+                sprite.StartAnimation(&HSTRING::from(prop), a)?;
+            }
             Ok(())
         };
         let _ = run();
@@ -2564,6 +2569,7 @@ impl Dock {
         // so icons glide instead of the whole dock being rebuilt.
         let looks_same = Config { pinned: Vec::new(), ..cfg.clone() } == Config { pinned: Vec::new(), ..self.cfg.clone() };
         crate::minanim::set_enabled(cfg.lamp());
+        crate::minanim::set_genie(cfg.lamp_style.trim().eq_ignore_ascii_case("genie"));
         self.cfg = cfg;
         self.cfg_text = text;
         if looks_same {
@@ -2664,6 +2670,17 @@ fn glide_eased(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mu
 }
 
 fn glide(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32, v: f32, duration_ms: u32) {
+    glide_on(c, p, name, last, v, duration_ms, dock_spring());
+}
+
+/// Like `glide`, without the give: for the dock's own edges, which must not pass the area kept
+/// for them (see `set_rest_region`).
+fn glide_firm(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32, v: f32, duration_ms: u32) {
+    static S: std::sync::OnceLock<(Vec<(f32, f32)>, f32)> = std::sync::OnceLock::new();
+    glide_on(c, p, name, last, v, duration_ms, S.get_or_init(|| crate::morph::spring(1.0, 320.0)));
+}
+
+fn glide_on(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32, v: f32, duration_ms: u32, spring: &(Vec<(f32, f32)>, f32)) {
     if (*last - v).abs() < 0.01 {
         return;
     }
@@ -2672,16 +2689,28 @@ fn glide(c: &Compositor, p: &CompositionPropertySet, name: &str, last: &mut f32,
         return;
     }
     *last = v;
+    // On a spring with a little give, from wherever it is now (so a change mid-way turns round
+    // smoothly). It takes as long as the spring needs, scaled by the dock's speed setting
+    // (140 ms, the default, is the spring's own pace).
+    let (frames, total) = spring;
     let run = || -> Result<()> {
-        let ease = c.CreateCubicBezierEasingFunction(v2(0.2, 0.8), v2(0.25, 1.0))?;
+        let linear = c.CreateLinearEasingFunction()?;
         let a = c.CreateScalarKeyFrameAnimation()?;
-        a.InsertKeyFrameWithEasingFunction(1.0, v, &ease)?;
-        a.SetDuration(ms(duration_ms))?;
+        for &(t, x) in frames.iter().skip(1) {
+            a.InsertExpressionKeyFrameWithEasingFunction(t, &HSTRING::from(format!("this.StartingValue + ({v:.3} - this.StartingValue) * {x:.5}")), &linear)?;
+        }
+        a.SetDuration(ms((total * duration_ms as f32 / 140.0).round().max(1.0) as u32))?;
         p.StartAnimation(&HSTRING::from(name), &a)
     };
     if run().is_err() {
         snap(p, name, last, v);
     }
+}
+
+/// The spring things on the dock slide on (worked out once).
+fn dock_spring() -> &'static (Vec<(f32, f32)>, f32) {
+    static S: std::sync::OnceLock<(Vec<(f32, f32)>, f32)> = std::sync::OnceLock::new();
+    S.get_or_init(|| crate::morph::spring(0.7, 320.0))
 }
 
 pub fn startup_enabled() -> bool {

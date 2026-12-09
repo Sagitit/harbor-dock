@@ -72,6 +72,11 @@ pub fn spring(damping: f32, period_ms: f32) -> (Vec<(f32, f32)>, f32) {
 
 /// The timer a pop-up gets when its panel has finished opening: it hands it to [`Stage::settle`].
 pub const TIMER_SETTLE: usize = 0x4D50;
+/// The timer a pop-up gets when it has just been shown, still see-through: its opening starts then
+/// (see [`Stage::start`]).
+pub const TIMER_START: usize = 0x4D51;
+/// How long that is: a frame or so, so Windows has drawn the screen once since the window showed.
+const START_AFTER_MS: u32 = 25;
 
 /// The layers that move: the panel (its blur, tint and outline stretch with it), its contents
 /// (which fade), and the contents' picture (shifted so the contents stay put as the panel moves).
@@ -132,6 +137,8 @@ pub struct Stage {
     /// The window moved since the glass last started moving: where the glass is drawn now
     /// is no longer where it was on the screen.
     jumped: Cell<bool>,
+    /// Shown, still see-through, waiting a frame before it starts opening.
+    waiting: Cell<bool>,
     open_ease: CubicBezierEasingFunction,
     close_ease: CubicBezierEasingFunction,
     slide_ease: CubicBezierEasingFunction,
@@ -147,6 +154,7 @@ impl Stage {
             opened: Cell::new(None),
             clipped: Cell::new(None),
             jumped: Cell::new(false),
+            waiting: Cell::new(false),
             // Overshoots by about 2% and settles back: a slight give rather than a hard stop.
             open_ease: c.CreateCubicBezierEasingFunction(v2(0.25, 1.0), v2(0.3, 1.08))?,
             // Speeds up as it sinks back into the shape (the contents gone first).
@@ -258,6 +266,16 @@ impl Stage {
         }
     }
 
+    /// [`TIMER_START`] came: the pop-up, shown see-through a frame ago, starts opening.
+    pub fn start(&self, hwnd: HWND, c: &Compositor, g: &Glass) {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_START);
+        }
+        if self.waiting.replace(false) {
+            self.grow(hwnd, c, g, true);
+        }
+    }
+
     /// Opened: only the panel is left in the window (the rest would only block the mouse).
     pub fn settle(&self, hwnd: HWND) {
         unsafe {
@@ -327,7 +345,8 @@ impl Stage {
         let (fw, fh) = ((from.right - from.left) as f32, (from.bottom - from.top) as f32);
         let corner_from = if still { 1.0 } else { g.round.corner_scale(self.from_r, fw, fh) };
         let jumped = self.jumped.replace(false);
-        if jumped || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        let fresh = jumped || !unsafe { IsWindowVisible(hwnd) }.as_bool();
+        if fresh {
             self.rest(g);
             let _ = g.panel.SetOffset(pos(from));
             let _ = g.panel.SetSize(size(from));
@@ -338,6 +357,24 @@ impl Stage {
             let _ = g.panel.SetOpacity(0.0);
             let _ = g.content.SetOpacity(0.0);
         }
+        // Opening from nothing: it waits a frame, see-through, before it starts. When nothing on
+        // the screen has moved for a while, Windows stops drawing it, and an animation started then
+        // counts from the last time it did: it would be over before it was ever seen (the panel
+        // just appearing, open). Showing the window makes Windows draw again.
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_START);
+        }
+        if open && fresh {
+            self.waiting.set(true);
+            self.opened.set(Some(Instant::now()));
+            self.clip(hwnd, None);
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_SETTLE);
+                SetTimer(hwnd, TIMER_START, START_AFTER_MS, None);
+            }
+            return;
+        }
+        self.waiting.set(false);
         self.opened.set(open.then(Instant::now));
         self.clip(hwnd, None);
         unsafe {

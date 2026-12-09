@@ -1597,6 +1597,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == crate::morph::TIMER_START => {
+                with(|m| m.stage.start(hwnd, &m.gfx.compositor, &m.glass()));
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == crate::morph::TIMER_SETTLE => {
                 let _ = KillTimer(hwnd, crate::morph::TIMER_SETTLE);
                 with(|m| m.clip_to_region());
