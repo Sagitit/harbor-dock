@@ -2140,12 +2140,84 @@ fn create_d3d_device() -> Result<ID3D11Device> {
 pub struct Rounded {
     layers: Vec<(SpriteVisual, CompositionBrush)>,
     border: Vec<SpriteVisual>,
-    look: Option<(f32, f32, (u8, u8, u8, u8), bool, u32, usize)>,
+    look: Option<(f32, f32, (u8, u8, u8, u8), bool, u32, usize, u64)>,
+    /// Separate cards (pixels, in the panel at rest): the glass shows only under them, the gaps
+    /// show the desktop. Empty: one card, the whole panel.
+    cards: Vec<D2D_RECT_F>,
+    /// The pop-up's picture: the cards' shape moves with it as the panel opens.
+    picture: Option<CompositionSurfaceBrush>,
     /// "Scale": how big the corners are against the radius fitted (1: as fitted). Every corner
     /// piece follows it, so a panel growing out of a rounder shape can start with its corners.
     corners: Option<CompositionPropertySet>,
     /// The radius fitted (pixels).
     radius: f32,
+}
+
+/// A number standing for a list of cards (0: none), so `fit` knows when they change.
+fn cards_key(cards: &[D2D_RECT_F]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if cards.is_empty() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in cards {
+        for v in [c.left, c.top, c.right, c.bottom] {
+            v.to_bits().hash(&mut h);
+        }
+    }
+    h.finish() | 1
+}
+
+/// The cards drawn once at full size, filled white (a mask) or outlined in `stroke`; pinned
+/// to the top left and moving with `picture` (the pop-up's drawing), so as the panel opens
+/// the cards are uncovered, not squeezed.
+fn cards_brush(gfx: &Gfx, cards: &[D2D_RECT_F], r: f32, stroke: Option<(f32, Color)>, picture: Option<&CompositionSurfaceBrush>) -> Result<CompositionSurfaceBrush> {
+    let w = cards.iter().fold(1.0f32, |m, c| m.max(c.right)).ceil() + 2.0;
+    let h = cards.iter().fold(1.0f32, |m, c| m.max(c.bottom)).ceil() + 2.0;
+    let surface = gfx.new_surface(w, h)?;
+    unsafe {
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        let mut off = POINT::default();
+        let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
+        ctx.SetDpi(96.0, 96.0);
+        ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let (x, y) = (off.x as f32, off.y as f32);
+        ctx.PushAxisAlignedClip(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, D2D1_ANTIALIAS_MODE_ALIASED);
+        ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        let result = (|| -> Result<()> {
+            for c in cards {
+                let rect = D2D_RECT_F { left: x + c.left, top: y + c.top, right: x + c.right, bottom: y + c.bottom };
+                match stroke {
+                    None => {
+                        let white = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
+                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, &white);
+                    }
+                    Some((t, col)) => {
+                        let k = D2D1_COLOR_F { r: col.R as f32 / 255.0, g: col.G as f32 / 255.0, b: col.B as f32 / 255.0, a: col.A as f32 / 255.0 };
+                        let b = ctx.CreateSolidColorBrush(&k, None)?;
+                        let i = t / 2.0;
+                        let inner = D2D_RECT_F { left: rect.left + i, top: rect.top + i, right: rect.right - i, bottom: rect.bottom - i };
+                        ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inner, radiusX: (r - i).max(0.0), radiusY: (r - i).max(0.0) }, &b, t, None);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        ctx.PopAxisAlignedClip();
+        drawing.end()?;
+        result?;
+    }
+    let c = &gfx.compositor;
+    let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+    brush.SetStretch(CompositionStretch::None)?;
+    brush.SetHorizontalAlignmentRatio(0.0)?;
+    brush.SetVerticalAlignmentRatio(0.0)?;
+    if let Some(p) = picture {
+        let ex = c.CreateExpressionAnimationWithExpression(&HSTRING::from("p.Offset"))?;
+        ex.SetReferenceParameter(&HSTRING::from("p"), p)?;
+        brush.StartAnimation(&HSTRING::from("Offset"), &ex)?;
+    }
+    Ok(brush)
 }
 
 /// The corner pieces of `nine` follow `corners`' "Scale".
@@ -2209,7 +2281,14 @@ impl Rounded {
         if let Some(p) = &corners {
             let _ = p.InsertScalar(&HSTRING::from("Scale"), 1.0);
         }
-        Rounded { layers, border: Vec::new(), look: None, corners, radius: 0.0 }
+        Rounded { layers, border: Vec::new(), look: None, cards: Vec::new(), picture: None, corners, radius: 0.0 }
+    }
+
+    /// Shapes the glass as separate cards (empty: the whole panel). `picture` is the pop-up's
+    /// drawing, which the shape follows while the panel opens. Takes effect at the next `fit`.
+    pub fn set_cards(&mut self, cards: Vec<D2D_RECT_F>, picture: &CompositionSurfaceBrush) {
+        self.cards = cards;
+        self.picture = Some(picture.clone());
     }
 
     /// The property set whose "Scale" sizes the corners (see [`Rounded::corner_scale`]).
@@ -2245,7 +2324,7 @@ impl Rounded {
             crate::liquid::refresh();
         }
         let lens_key = area.as_ref().map(|a| std::rc::Rc::as_ptr(a) as usize).unwrap_or(0);
-        let look = (r, thick, (edge.A, edge.R, edge.G, edge.B), liquid, cfg.liquid_rim.round() as u32, lens_key);
+        let look = (r, thick, (edge.A, edge.R, edge.G, edge.B), liquid, cfg.liquid_rim.round() as u32, lens_key, cards_key(&self.cards));
         if self.look == Some(look) {
             return Ok(());
         }
@@ -2259,9 +2338,15 @@ impl Rounded {
                 }
             }
         };
-        let mask_grid = gfx.rounded_brush(r, None)?;
-        follow(&mask_grid);
-        let mask: CompositionBrush = mask_grid.cast()?;
+        let cards = (!self.cards.is_empty()).then(|| self.cards.clone());
+        let mask: CompositionBrush = match &cards {
+            Some(list) => cards_brush(gfx, list, r, None, self.picture.as_ref())?.cast()?,
+            None => {
+                let mask_grid = gfx.rounded_brush(r, None)?;
+                follow(&mask_grid);
+                mask_grid.cast()?
+            }
+        };
         for (sprite, brush) in &self.layers {
             if let (true, Some(a)) = (brush.cast::<CompositionBackdropBrush>().is_ok(), area.as_ref()) {
                 sprite.SetBrush(&lens(c, panel, a, r, reach, scale, &mask)?)?;
@@ -2279,7 +2364,14 @@ impl Rounded {
         for old in self.border.drain(..) {
             let _ = panel.Children()?.Remove(&old);
         }
-        if liquid {
+        if let Some(list) = &cards {
+            // Each card's own outline (a plain line, also in liquid glass).
+            let border = c.CreateSpriteVisual()?;
+            border.SetBrush(&cards_brush(gfx, list, r, Some((thick, edge)), self.picture.as_ref())?)?;
+            border.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            panel.Children()?.InsertAtTop(&border)?;
+            self.border = vec![border];
+        } else if liquid {
             // The same light as the dock's glass (sized by this panel's own scale: `thick`).
             self.border = liquid_rim_with(gfx, panel, r, thick, cfg.liquid_rim / 100.0, &follow)?;
         } else {
@@ -3078,6 +3170,16 @@ mod sheet {
 #[cfg(test)]
 mod look_tests {
     use super::*;
+
+    #[test]
+    fn card_shapes_change_the_key_and_none_is_todays() {
+        assert_eq!(cards_key(&[]), 0);
+        let a = [D2D_RECT_F { left: 0.0, top: 0.0, right: 100.0, bottom: 60.0 }];
+        let b = [D2D_RECT_F { left: 0.0, top: 0.0, right: 100.0, bottom: 70.0 }];
+        assert_ne!(cards_key(&a), 0);
+        assert_ne!(cards_key(&a), cards_key(&b));
+        assert_eq!(cards_key(&a), cards_key(&a.clone()));
+    }
     use crate::look::Family;
 
     #[test]

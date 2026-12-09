@@ -32,14 +32,10 @@ use windows::core::*;
 const W: f32 = 360.0;
 const SIDE: f32 = 16.0;
 const TILE_Y: f32 = 16.0;
-const TILE_H: f32 = 48.0;
 const TILE_GAP: f32 = 12.0;
 const LABEL_H: f32 = 24.0;
-/// One row of tiles with their names.
-const PITCH: f32 = TILE_H + LABEL_H + 8.0;
 /// The "Add" title over the tiles you can add, while editing.
 const ADD_H: f32 = 28.0;
-const SLIDER_H: f32 = 48.0;
 const FOOT_H: f32 = 48.0;
 const RADIUS: f32 = 8.0;
 
@@ -84,6 +80,8 @@ enum Hit {
     Settings,
     /// The power button: Lock, Sleep, Sign out, Restart, Shut down.
     Power,
+    /// Now Playing (Apple look): 0 the art (opens the player), 1 back, 2 play/pause, 3 next.
+    Media(u8),
 }
 
 /// What the helper thread found out.
@@ -392,6 +390,10 @@ struct Quick {
     drag: Option<Drag>,
     /// What it shows (from Settings, read as it opens).
     opts: Opts,
+    /// Sizes for the buttons and sliders (Windows, or Apple cards), read when it opens.
+    look: crate::look::QsLook,
+    /// The Apple look's cards, laid out (see [`bento`]).
+    bento: Bento,
     /// The microphone's level and whether it's muted (None: no microphone).
     mic: Option<(f32, bool)>,
 }
@@ -528,6 +530,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32)
         c.volume = crate::status::volume();
         OPENING.fetch_add(1, Ordering::Relaxed);
         c.opts = Opts::load();
+        c.look = crate::look::qs_look(&crate::config::Config::load().0);
         c.mic = crate::audio::mic();
         // Only the displays it shows now (the setting, or the screens, may have changed).
         let shown = c.displays();
@@ -674,6 +677,8 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
             add_from: None,
             drag: None,
             opts: Opts { brightness: true, brightness_all: true, volume: true, mic: true, devices: true, battery: true },
+            look: crate::look::qs_look(&crate::config::Config::default()),
+            bento: Bento::default(),
             mic: None,
         })
     }
@@ -685,18 +690,23 @@ impl Quick {
         crate::tiles::ALL.iter().copied().filter(|t| !self.tiles.contains(t)).collect()
     }
 
+    /// Drawn as Apple's bento of cards (not while choosing tiles, which keeps the grid).
+    fn bento_on(&self) -> bool {
+        self.look.cards && !self.editing && self.edit_anim.is_none()
+    }
+
     fn rows(n: usize) -> f32 {
         n.div_ceil(3) as f32
     }
 
     /// Where the "Add" section starts (while editing).
     fn spares_y(&self) -> f32 {
-        TILE_Y + Self::rows(self.tiles.len()) * PITCH
+        TILE_Y + Self::rows(self.tiles.len()) * self.look.pitch
     }
 
     /// How tall the "Add" section is, fully open.
     fn add_h(&self) -> f32 {
-        ADD_H + Self::rows(self.spares().len()) * PITCH
+        ADD_H + Self::rows(self.spares().len()) * self.look.pitch
     }
 
     fn sliders_y(&self) -> f32 {
@@ -704,11 +714,14 @@ impl Quick {
     }
 
     fn height(&self) -> f32 {
+        if self.bento_on() {
+            return self.bento.h;
+        }
         self.foot_y() + FOOT_H
     }
 
     fn foot_y(&self) -> f32 {
-        self.sliders_y() + SLIDER_H * self.sliders.len() as f32 + 8.0
+        self.sliders_y() + self.look.slider_h * self.sliders.len() as f32 + 8.0
     }
 
     /// The layers that move as it opens and closes.
@@ -744,6 +757,7 @@ impl Quick {
     /// after it opens). Returns true if the window moved.
     fn layout(&mut self) -> bool {
         self.sliders = self.wanted_sliders();
+        self.bento = bento(&self.tiles, self.sliders.len(), crate::media::current().is_some());
         let have = self.sliders.iter().filter(|s| matches!(s, Slider::Brightness(_))).count();
         let may_come = self.displays().len().saturating_sub(have);
         unsafe {
@@ -758,7 +772,7 @@ impl Quick {
             let x = crate::gfx::fit(centre - w / 2, screen.left + (8.0 * s) as i32, screen.right - w - (8.0 * s) as i32);
             let y = self.dock_top - (10.0 * s) as i32 - h;
             let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let spare = (SLIDER_H * may_come as f32 * s).round() as i32;
+            let spare = (self.look.slider_h * may_come as f32 * s).round() as i32;
             // And room for the "Add" section to open in without moving the window.
             let adding = (self.add_h() * (1.0 - self.add_open) * s).round() as i32;
             let room = RECT { top: panel.top - spare - adding, ..panel };
@@ -766,7 +780,10 @@ impl Quick {
             let _ = self.surface.Resize(SizeInt32 { Width: w, Height: h });
             let (dark, _) = crate::settings::theme();
             let edge = if dark { Color { A: 40, R: 255, G: 255, B: 255 } } else { Color { A: 30, R: 0, G: 0, B: 0 } };
-            let _ = self.round.fit(&self.gfx, &self.panel, RADIUS * s, s.max(1.0).round(), edge);
+            // Apple: each card its own glass, the gaps clear.
+            let (cards, radius) = if self.bento_on() { (self.bento.cards.iter().map(|c| c.px(s)).collect(), BENTO_R) } else { (Vec::new(), RADIUS) };
+            self.round.set_cards(cards, &self.brush);
+            let _ = self.round.fit(&self.gfx, &self.panel, radius * s, s.max(1.0).round(), edge);
             moved
         }
     }
@@ -932,7 +949,7 @@ impl Quick {
 
     /// The dragged tile's rectangle, where the mouse has it.
     fn drag_rect(&self, d: &Drag) -> D2D_RECT_F {
-        let (w, h) = (self.tile_w() * self.s, TILE_H * self.s);
+        let (w, h) = (self.tile_w() * self.s, self.look.tile_h * self.s);
         let (l, t) = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
         D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h }
     }
@@ -1016,20 +1033,43 @@ impl Quick {
 
     fn rect(&self, hit: Hit) -> D2D_RECT_F {
         let s = self.s;
+        if self.bento_on() {
+            let b = &self.bento;
+            let slider = |sl: Slider| self.sliders.iter().position(|&x| x == sl).and_then(|i| b.sliders.get(i)).copied().unwrap_or_default();
+            let media = b.media.unwrap_or_default();
+            let bx = match hit {
+                Hit::Tile(i) => b.tiles.get(i).map_or(Bx::default(), |t| t.0),
+                Hit::Spare(_) | Hit::Icon(_) => Bx::default(),
+                Hit::Track(sl) => slider(sl).track,
+                Hit::Devices(sl) => slider(sl).devices,
+                Hit::Media(0) => media.art,
+                Hit::Media(1) => media.prev,
+                Hit::Media(2) => media.toggle,
+                Hit::Media(_) => media.next,
+                Hit::Edit => b.foot.edit,
+                Hit::Battery => b.foot.battery,
+                Hit::Settings => b.foot.settings,
+                Hit::Power => b.foot.power,
+            };
+            return bx.px(s);
+        }
         let r = |l: f32, t: f32, w: f32, h: f32| D2D_RECT_F { left: l * s, top: t * s, right: (l + w) * s, bottom: (t + h) * s };
         let sy = self.sliders_y();
-        let row = |sl: Slider| sy + SLIDER_H * self.sliders.iter().position(|&x| x == sl).unwrap_or(0) as f32;
-        let cell = |i: usize, top: f32| r(SIDE + (i % 3) as f32 * (self.tile_w() + TILE_GAP), top + (i / 3) as f32 * PITCH, self.tile_w(), TILE_H);
+        // The 36-pixel controls sit in the middle of their row.
+        let pad_y = (self.look.slider_h - 36.0) / 2.0;
+        let row = |sl: Slider| sy + self.look.slider_h * self.sliders.iter().position(|&x| x == sl).unwrap_or(0) as f32;
+        let cell = |i: usize, top: f32| { let (x, y, w, h) = cell(&self.look, i, top); r(x, y, w, h) };
         match hit {
             Hit::Tile(i) => cell(i, TILE_Y),
             Hit::Spare(i) => cell(i, self.spares_y() + ADD_H),
             Hit::Edit => r(W - SIDE - 116.0, self.foot_y() + 6.0, 36.0, 36.0),
-            Hit::Icon(sl) => r(SIDE - 4.0, row(sl) + 6.0, 36.0, 36.0),
-            Hit::Track(sl) => r(SIDE + 40.0, row(sl) + 6.0, W - SIDE * 2.0 - 40.0 - 44.0 - self.arrow_room(), 36.0),
-            Hit::Devices(sl) => r(W - SIDE - 28.0, row(sl) + 6.0, 28.0, 36.0),
+            Hit::Icon(sl) => r(SIDE - 4.0, row(sl) + pad_y, 36.0, 36.0),
+            Hit::Track(sl) => r(SIDE + 40.0, row(sl) + pad_y, W - SIDE * 2.0 - 40.0 - 44.0 - self.arrow_room(), 36.0),
+            Hit::Devices(sl) => r(W - SIDE - 28.0, row(sl) + pad_y, 28.0, 36.0),
             Hit::Battery => r(SIDE - 4.0, self.foot_y() + 6.0, 120.0, 36.0),
             Hit::Settings => r(W - SIDE - 76.0, self.foot_y() + 6.0, 36.0, 36.0),
             Hit::Power => r(W - SIDE - 36.0, self.foot_y() + 6.0, 36.0, 36.0),
+            Hit::Media(_) => r(0.0, 0.0, 0.0, 0.0),
         }
     }
 
@@ -1061,6 +1101,9 @@ impl Quick {
         if self.opts.battery && crate::status::battery_now().is_some() {
             all.push(Hit::Battery);
         }
+        if self.bento_on() && self.bento.media.is_some() && crate::media::current().is_some() {
+            all.extend((0..4).map(Hit::Media));
+        }
         for &sl in &self.sliders {
             all.push(Hit::Icon(sl));
             all.push(Hit::Track(sl));
@@ -1082,6 +1125,11 @@ impl Quick {
     /// The level the mouse at x points to on a slider's track.
     fn level_at(&self, sl: Slider, x: f32) -> f32 {
         let r = self.rect(Hit::Track(sl));
+        if self.bento_on() {
+            // The bar's fill always covers its icon: half its height at each end.
+            let h = r.bottom - r.top;
+            return ((x - r.left - h / 2.0) / (r.right - r.left - h).max(1.0)).clamp(0.0, 1.0);
+        }
         let pad = 10.0 * self.s;
         ((x - r.left - pad) / (r.right - r.left - pad * 2.0)).clamp(0.0, 1.0)
     }
@@ -1108,6 +1156,201 @@ impl Quick {
     fn draw(&self) {
         let _ = self.paint();
     }
+
+    /// Apple's bento (the cards themselves are the glass: see `layout`): the buttons, the
+    /// sliders and Now Playing. The footer is drawn with the rest of `paint`.
+    fn paint_bento(&self, ctx: &ID2D1DeviceContext, dark: bool, muted: bool) -> Result<()> {
+        use crate::tiles::Tile;
+        let s = self.s;
+        let l = live();
+        let ink = if dark { (1.0, 1.0, 1.0) } else { (0.0, 0.0, 0.0) };
+        let colour = |c: (f32, f32, f32), a: f32| D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a };
+        unsafe {
+            let fill = |r: D2D_RECT_F, rad: f32, c: D2D1_COLOR_F| -> Result<()> {
+                ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad * s, radiusY: rad * s }, &ctx.CreateSolidColorBrush(&c, None)?);
+                Ok(())
+            };
+            let circle = |cx: f32, cy: f32, rad: f32, c: D2D1_COLOR_F| -> Result<()> {
+                ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rad * s, radiusY: rad * s }, &ctx.CreateSolidColorBrush(&c, None)?);
+                Ok(())
+            };
+            let text = |txt: &str, r: D2D_RECT_F, size: f32, bold: bool, align: DWRITE_TEXT_ALIGNMENT, c: D2D1_COLOR_F, font: PCWSTR| -> Result<()> {
+                let fmt = self.dwrite.CreateTextFormat(font, None, if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL }, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * s, w!("en-us"))?;
+                fmt.SetTextAlignment(align)?;
+                fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                let _ = fmt.SetTrimming(&trim, None);
+                let wide: Vec<u16> = txt.encode_utf16().collect();
+                ctx.DrawText(&wide, &fmt, &r, &ctx.CreateSolidColorBrush(&c, None)?, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                Ok(())
+            };
+            let ui = w!("Segoe UI Variable Text");
+            let icons = w!("Segoe Fluent Icons");
+            // Small grey words (Apple's secondary label).
+            let grey = if dark { colour(crate::look::rgb(0x98, 0x98, 0x9F), 1.0) } else { colour(crate::look::rgb(0x6E, 0x6E, 0x73), 1.0) };
+            let strong = colour(ink, 0.92);
+            let white = colour((1.0, 1.0, 1.0), 1.0);
+            let hovered = |h: Hit| self.hover == Some(h);
+
+            // The buttons.
+            for (i, &tile) in self.tiles.iter().enumerate() {
+                let Some(&(bx, form)) = self.bento.tiles.get(i) else { continue };
+                let r = bx.px(s);
+                let onoff = |v: Option<bool>| match v {
+                    Some(true) => "On".to_string(),
+                    Some(false) => "Off".to_string(),
+                    None => String::new(),
+                };
+                let (glyph, name, status, on): (Option<&str>, String, String, bool) = match tile {
+                    Tile::Wifi => {
+                        let wired = l.network == "Ethernet";
+                        let status = if wired {
+                            "Connected".into()
+                        } else if l.wifi == Some(true) && !l.network.is_empty() {
+                            short(&l.network)
+                        } else {
+                            onoff(l.wifi)
+                        };
+                        (if wired { Some("\u{E839}") } else { tile.glyph() }, if wired { "Ethernet".into() } else { "Wi-Fi".into() }, status, l.wifi == Some(true) || wired)
+                    }
+                    Tile::Bluetooth => {
+                        let status = match (l.bluetooth, l.paired.as_slice()) {
+                            (Some(true), [one]) => short(one),
+                            (Some(true), [first, rest @ ..]) if !rest.is_empty() => format!("{} +{}", short(first), rest.len()),
+                            (v, _) => onoff(v),
+                        };
+                        (tile.glyph(), tile.label().into(), status, l.bluetooth == Some(true))
+                    }
+                    Tile::Mute => (Some(if muted { "\u{E74F}" } else { "\u{E767}" }), "Mute".into(), onoff(self.volume.map(|(_, m)| m)), muted),
+                    Tile::Hdr => (None, "HDR".into(), onoff(l.hdr), l.hdr == Some(true)),
+                    Tile::DarkMode => {
+                        let d = crate::tiles::dark_mode();
+                        (tile.glyph(), tile.label().into(), onoff(Some(d)), d)
+                    }
+                    _ => (tile.glyph(), tile.label().into(), String::new(), false),
+                };
+                let disc = if on { colour(self.look.on_disc, 1.0) } else { colour(ink, if dark { 0.14 } else { 0.08 }) };
+                let gcol = if on { white } else { strong };
+                let draw_glyph = |c: D2D_RECT_F| -> Result<()> {
+                    match glyph {
+                        Some(g) => text(g, c, 14.0, false, DWRITE_TEXT_ALIGNMENT_CENTER, gcol, icons),
+                        None => text("HDR", c, 9.0, true, DWRITE_TEXT_ALIGNMENT_CENTER, gcol, ui),
+                    }
+                };
+                match form {
+                    Form::Row => {
+                        if hovered(Hit::Tile(i)) {
+                            fill(r, 12.0, colour(ink, 0.06))?;
+                        }
+                        let (cx, cy) = (r.left + 24.0 * s, (r.top + r.bottom) / 2.0);
+                        circle(cx, cy, 16.0, disc)?;
+                        draw_glyph(D2D_RECT_F { left: cx - 16.0 * s, top: cy - 16.0 * s, right: cx + 16.0 * s, bottom: cy + 16.0 * s })?;
+                        let tx = r.left + 46.0 * s;
+                        if status.is_empty() {
+                            text(&name, D2D_RECT_F { left: tx, top: r.top, right: r.right - 4.0 * s, bottom: r.bottom }, 13.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, strong, ui)?;
+                        } else {
+                            text(&name, D2D_RECT_F { left: tx, top: cy - 17.0 * s, right: r.right - 4.0 * s, bottom: cy }, 13.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, strong, ui)?;
+                            text(&status, D2D_RECT_F { left: tx, top: cy, right: r.right - 4.0 * s, bottom: cy + 16.0 * s }, 11.5, false, DWRITE_TEXT_ALIGNMENT_LEADING, grey, ui)?;
+                        }
+                    }
+                    Form::Round => {
+                        let (cx, cy) = ((r.left + r.right) / 2.0, r.top + 24.0 * s);
+                        let k = if hovered(Hit::Tile(i)) { 17.5 } else { 16.0 };
+                        circle(cx, cy, k, disc)?;
+                        draw_glyph(D2D_RECT_F { left: cx - 16.0 * s, top: cy - 16.0 * s, right: cx + 16.0 * s, bottom: cy + 16.0 * s })?;
+                        text(&name, D2D_RECT_F { left: r.left + 2.0 * s, top: r.top + 42.0 * s, right: r.right - 2.0 * s, bottom: r.top + 56.0 * s }, 11.0, false, DWRITE_TEXT_ALIGNMENT_CENTER, grey, ui)?;
+                    }
+                }
+            }
+
+            // The sliders: a title, and a thick bar with its icon inside.
+            let screens = self.sliders.iter().filter(|x| matches!(x, Slider::Brightness(_))).count();
+            let mut screen = 0;
+            for (i, &sl) in self.sliders.iter().enumerate() {
+                let Some(b) = self.bento.sliders.get(i) else { continue };
+                let v = self.value(sl);
+                let title = match sl {
+                    Slider::Brightness(_) => {
+                        screen += 1;
+                        if screens > 1 { format!("Display {screen}") } else { "Display".into() }
+                    }
+                    Slider::Volume => "Sound".into(),
+                    Slider::Mic => "Microphone".into(),
+                };
+                text(&title, b.title.px(s), 13.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, strong, ui)?;
+                if self.devices_for(sl) {
+                    let dr = b.devices.px(s);
+                    if hovered(Hit::Devices(sl)) {
+                        fill(dr, 8.0, colour(ink, 0.08))?;
+                    }
+                    text("\u{E76C}", dr, 12.0, false, DWRITE_TEXT_ALIGNMENT_CENTER, strong, icons)?;
+                }
+                let tr = b.track.px(s);
+                let h = tr.bottom - tr.top;
+                let dim = (sl == Slider::Volume && muted) || (sl == Slider::Mic && self.mic.is_some_and(|(_, m)| m));
+                fill(tr, b.track.h / 2.0, colour(ink, if dark { 0.14 } else { 0.08 }))?;
+                // White on dark; near-black on light (white wouldn't show on a light card).
+                let (bar, on_bar) = if dark { ((1.0, 1.0, 1.0), (0.07, 0.07, 0.08)) } else { ((0.11, 0.11, 0.12), (1.0, 1.0, 1.0)) };
+                let full = D2D_RECT_F { right: tr.left + h + (tr.right - tr.left - h) * v, ..tr };
+                fill(full, b.track.h / 2.0, colour(bar, if dim { 0.45 } else if self.sliding == Some(sl) { 1.0 } else { 0.94 }))?;
+                let glyph = match sl {
+                    Slider::Brightness(_) => "\u{E706}",
+                    Slider::Mic if dim => "\u{EC54}",
+                    Slider::Mic => "\u{E720}",
+                    Slider::Volume if muted || v <= 0.001 => "\u{E74F}",
+                    Slider::Volume if v < 0.34 => "\u{E993}",
+                    Slider::Volume if v < 0.67 => "\u{E994}",
+                    Slider::Volume => "\u{E995}",
+                };
+                text(glyph, D2D_RECT_F { right: tr.left + h, ..tr }, 12.0, false, DWRITE_TEXT_ALIGNMENT_CENTER, colour(on_bar, 1.0), icons)?;
+            }
+
+            // Now Playing.
+            if let (Some(m), Some(now)) = (self.bento.media, crate::media::current()) {
+                let art = m.art.px(s);
+                let mut drawn = false;
+                if let Some(a) = now.art.as_ref() {
+                    let (px, iw, ih) = (&a.0, a.1, a.2);
+                    let props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    };
+                    if let Ok(bmp) = ctx.CreateBitmap(D2D_SIZE_U { width: iw, height: ih }, Some(px.as_ptr() as *const _), iw * 4, &props) {
+                        // Cropped to a square from the middle, with rounded corners.
+                        let side = iw.min(ih) as f32;
+                        let src = D2D_RECT_F { left: (iw as f32 - side) / 2.0, top: (ih as f32 - side) / 2.0, right: (iw as f32 + side) / 2.0, bottom: (ih as f32 + side) / 2.0 };
+                        let tile = ctx.CreateBitmapBrush(&bmp, None, None)?;
+                        let k = (art.right - art.left) / side;
+                        tile.SetTransform(&(Matrix3x2::translation(-src.left, -src.top) * Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: art.left, M32: art.top }));
+                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: art, radiusX: 9.0 * s, radiusY: 9.0 * s }, &tile);
+                        drawn = true;
+                    }
+                }
+                if !drawn {
+                    fill(art, 9.0, colour((1.0, 0.37, 0.43), 1.0))?;
+                    text("\u{E8D6}", art, 16.0, false, DWRITE_TEXT_ALIGNMENT_CENTER, white, icons)?;
+                }
+                let tl = art.right + 12.0 * s;
+                let tr = m.prev.px(s).left - 6.0 * s;
+                let mid = (art.top + art.bottom) / 2.0;
+                text(&now.title, D2D_RECT_F { left: tl, top: mid - 18.0 * s, right: tr, bottom: mid }, 13.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, strong, ui)?;
+                text(&now.artist, D2D_RECT_F { left: tl, top: mid, right: tr, bottom: mid + 16.0 * s }, 11.5, false, DWRITE_TEXT_ALIGNMENT_LEADING, grey, ui)?;
+                for (k, g, can) in [(1u8, "\u{E892}", now.can_prev), (2, if now.playing { "\u{E769}" } else { "\u{E768}" }, now.can_toggle), (3, "\u{E893}", now.can_next)] {
+                    let br = self.rect(Hit::Media(k));
+                    if hovered(Hit::Media(k)) && can {
+                        circle((br.left + br.right) / 2.0, (br.top + br.bottom) / 2.0, 16.0, colour(ink, 0.08))?;
+                    }
+                    text(g, br, 15.0, false, DWRITE_TEXT_ALIGNMENT_CENTER, colour(ink, if can { 0.92 } else { 0.35 }), icons)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
 
     fn paint(&self) -> Result<()> {
         let s = self.s;
@@ -1180,6 +1423,7 @@ impl Quick {
                     done
                 };
 
+                let look = self.look;
                 // Your tiles, then (while choosing) the ones you could add, fading in.
                 let mut cells: Vec<(Hit, crate::tiles::Tile)> = self.tiles.iter().enumerate().map(|(i, &t)| (Hit::Tile(i), t)).collect();
                 if et > 0.0 {
@@ -1194,6 +1438,10 @@ impl Quick {
                 }
                 // Where each tile is now (gliding to a new place, or held by the mouse: that one
                 // is drawn last, over the others, lifted a little with a shadow).
+                // (Apple's bento draws its own cards: see `paint_bento`.)
+                if self.bento_on() {
+                    cells.clear();
+                }
                 let rects = self.tile_rects();
                 let dragged = self.drag.filter(|d| d.started);
                 cells.sort_by_key(|(_, t)| dragged.is_some_and(|d| d.tile == *t));
@@ -1209,11 +1457,11 @@ impl Quick {
                         None => rects.iter().find(|x| x.0 == tile).map_or_else(|| self.rect(hit), |x| x.1),
                     };
                     if lifted.is_some() {
-                        let sh = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.left, top: r.top + 4.0 * s, right: r.right, bottom: r.bottom + 4.0 * s }, radiusX: 5.0 * s, radiusY: 5.0 * s };
+                        let sh = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.left, top: r.top + 4.0 * s, right: r.right, bottom: r.bottom + 4.0 * s }, radiusX: (look.tile_r + 1.0) * s, radiusY: (look.tile_r + 1.0) * s };
                         ctx.FillRoundedRectangle(&sh, &ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.28 }, None)?);
                         // Solid underneath, so the tiles it passes over don't show through.
                         let base = if dark { D2D1_COLOR_F { r: 0.17, g: 0.17, b: 0.18, a: 0.97 } } else { D2D1_COLOR_F { r: 0.95, g: 0.95, b: 0.96, a: 0.97 } };
-                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s }, &ctx.CreateSolidColorBrush(&base, None)?);
+                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: look.tile_r * s, radiusY: look.tile_r * s }, &ctx.CreateSolidColorBrush(&base, None)?);
                     }
                     let shown = |draw: &mut dyn FnMut() -> Result<()>| -> Result<()> { if spare { in_add(draw) } else { draw() } };
                     shown(&mut || {
@@ -1236,18 +1484,31 @@ impl Quick {
                         Tile::DarkMode => (tile.glyph(), tile.label().into(), Some(crate::tiles::dark_mode())),
                         _ => (tile.glyph(), tile.label().into(), Some(false)),
                     };
-                    let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s };
+                    let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: look.tile_r * s, radiusY: look.tile_r * s };
                     // A tile that's on loses its colour while you choose tiles.
                     let lit = if state == Some(true) { 1.0 - et } else { 0.0 };
                     let on = lit > 0.5;
                     let state = if et > 0.5 { Some(false) } else { state };
                     let hovered = self.hover == Some(hit);
-                    if lit < 1.0 {
+                    // Apple: a card with a round icon at the top left (blue when on) and the
+                    // name inside, under it.
+                    let disc = D2D_RECT_F { left: r.left + 10.0 * s, top: r.top + 8.0 * s, right: r.left + 38.0 * s, bottom: r.top + 36.0 * s };
+                    if look.cards {
+                        let (cr, cg, cb, ca) = crate::look::card_fill(dark);
+                        let k = if hovered { 1.6 } else { 1.0 };
+                        ctx.FillRoundedRectangle(&rr, &ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: cr, g: cg, b: cb, a: ca * k }, None)?);
+                        let round = D2D1_ELLIPSE { point: D2D_POINT_2F { x: (disc.left + disc.right) / 2.0, y: (disc.top + disc.bottom) / 2.0 }, radiusX: 14.0 * s, radiusY: 14.0 * s };
+                        ctx.FillEllipse(&round, &brush(if dark { 0.12 } else { 0.08 })?);
+                        if lit > 0.0 {
+                            let blue = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: look.on_disc.0, g: look.on_disc.1, b: look.on_disc.2, a: lit }, None)?;
+                            ctx.FillEllipse(&round, &blue);
+                        }
+                    } else if lit < 1.0 {
                         ctx.FillRoundedRectangle(&rr, &brush(if hovered && lit == 0.0 { 0.12 } else { 0.06 })?);
                         let edge = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 }, ..rr };
                         ctx.DrawRoundedRectangle(&edge, &brush(0.08)?, 1.0, None);
                     }
-                    if lit > 0.0 {
+                    if lit > 0.0 && !look.cards {
                         accent_b.SetOpacity(lit);
                         ctx.FillRoundedRectangle(&rr, &accent_b);
                         accent_b.SetOpacity(1.0);
@@ -1255,16 +1516,17 @@ impl Quick {
                             ctx.FillRoundedRectangle(&rr, &brush(0.12)?);
                         }
                     }
-                    let gb: ID2D1Brush = if on { on_accent.cast()? } else { brush(if state.is_none() || spare { 0.45 } else { 0.9 })?.cast()? };
+                    let gb: ID2D1Brush = if on && look.cards { ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?.cast()? } else if on { on_accent.cast()? } else { brush(if state.is_none() || spare { 0.45 } else { 0.9 })?.cast()? };
+                    let gr = if look.cards { disc } else { r };
                     match glyph {
-                        Some(g) => text(g, r, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &gb, icons)?,
+                        Some(g) => text(g, gr, if look.cards { 14.0 } else { 16.0 }, DWRITE_TEXT_ALIGNMENT_CENTER, &gb, icons)?,
                         // HDR has no icon: the word itself, small and bold.
                         None => {
-                            let fmt = self.dwrite.CreateTextFormat(ui, None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0 * s, w!("en-us"))?;
+                            let fmt = self.dwrite.CreateTextFormat(ui, None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, if look.cards { 9.0 } else { 12.0 } * s, w!("en-us"))?;
                             fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                             let wide: Vec<u16> = "HDR".encode_utf16().collect();
-                            ctx.DrawText(&wide, &fmt, &r, &gb, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                            ctx.DrawText(&wide, &fmt, &gr, &gb, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                         }
                     }
                     if pop > 0.05 {
@@ -1276,14 +1538,26 @@ impl Quick {
                         let br = D2D_RECT_F { left: c.x - rad, top: c.y - rad, right: c.x + rad, bottom: c.y + rad };
                         text(if spare { "\u{E710}" } else { "\u{E738}" }, br, 9.0 * pop, DWRITE_TEXT_ALIGNMENT_CENTER, &on_accent.cast()?, icons)?;
                     }
-                    let lr = D2D_RECT_F { left: r.left - 4.0 * s, top: r.bottom + 2.0 * s, right: r.right + 4.0 * s, bottom: r.bottom + LABEL_H * s };
-                    text(&label, lr, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(if spare { 0.6 } else { 0.9 })?.cast()?, ui)
+                    let (lr, align) = if look.label_inside {
+                        (D2D_RECT_F { left: r.left + 10.0 * s, top: r.bottom - 26.0 * s, right: r.right - 8.0 * s, bottom: r.bottom - 6.0 * s }, DWRITE_TEXT_ALIGNMENT_LEADING)
+                    } else {
+                        (D2D_RECT_F { left: r.left - 4.0 * s, top: r.bottom + 2.0 * s, right: r.right + 4.0 * s, bottom: r.bottom + LABEL_H * s }, DWRITE_TEXT_ALIGNMENT_CENTER)
+                    };
+                    text(&label, lr, 12.0, align, &brush(if spare { 0.6 } else { 0.9 })?.cast()?, ui)
                     })?;
                 }
 
                 // Sliders.
-                for &sl in &self.sliders {
+                let shown_sliders: &[Slider] = if self.bento_on() { &[] } else { &self.sliders };
+                for &sl in shown_sliders {
                     let icon_r = self.rect(Hit::Icon(sl));
+                    if look.cards {
+                        // Apple: each slider on its own wide card.
+                        let card = D2D_RECT_F { left: (SIDE - 6.0) * s, top: icon_r.top - 6.0 * s, right: (W - SIDE + 6.0) * s, bottom: icon_r.bottom + 6.0 * s };
+                        let (cr, cg, cb, ca) = crate::look::card_fill(dark);
+                        let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: look.tile_r * s, radiusY: look.tile_r * s };
+                        ctx.FillRoundedRectangle(&rr, &ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: cr, g: cg, b: cb, a: ca }, None)?);
+                    }
                     if self.hover == Some(Hit::Icon(sl)) {
                         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 4.0 * s, radiusY: 4.0 * s }, &hover_fill);
                     }
@@ -1312,27 +1586,37 @@ impl Quick {
                     let (x0, x1) = (tr.left + pad, tr.right - pad);
                     let cy = (tr.top + tr.bottom) / 2.0;
                     let xv = x0 + (x1 - x0) * v;
+                    // Apple: a thick bar filled in white (dark ink on light), with a round knob.
+                    let half = if look.cards { 6.0 } else { 2.0 };
                     let line = |a: f32, b: f32, br: &ID2D1Brush| {
-                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: a, top: cy - 2.0 * s, right: b, bottom: cy + 2.0 * s }, radiusX: 2.0 * s, radiusY: 2.0 * s }, br);
+                        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: a - if look.cards { half * s } else { 0.0 }, top: cy - half * s, right: b + if look.cards { half * s } else { 0.0 }, bottom: cy + half * s }, radiusX: half * s, radiusY: half * s }, br);
                     };
-                    line(x0, x1, &brush(if dark { 0.35 } else { 0.3 })?.cast()?);
                     let dim = (sl == Slider::Volume && muted) || (sl == Slider::Mic && self.mic.is_some_and(|(_, m)| m));
-                    if dim {
-                        line(x0, xv, &brush(0.55)?.cast()?);
+                    if look.cards {
+                        line(x0, x1, &brush(if dark { 0.16 } else { 0.1 })?.cast()?);
+                        line(x0, xv, &brush(if dim { 0.4 } else if dark { 0.92 } else { 0.7 })?.cast()?);
+                        let knob = D2D1_ELLIPSE { point: D2D_POINT_2F { x: xv, y: cy }, radiusX: 8.0 * s, radiusY: 8.0 * s };
+                        ctx.FillEllipse(&knob, &ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?);
+                        ctx.DrawEllipse(&knob, &ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.18 }, None)?, 1.0, None);
                     } else {
-                        line(x0, xv, &accent_b.cast()?);
-                    }
-                    // The thumb: a ring with an accent dot, bigger while hovered or dragged.
-                    let active = self.sliding == Some(sl) || self.hover == Some(Hit::Track(sl));
-                    let ring = D2D1_ELLIPSE { point: D2D_POINT_2F { x: xv, y: cy }, radiusX: 10.0 * s, radiusY: 10.0 * s };
-                    let ring_b = ctx.CreateSolidColorBrush(&if dark { D2D1_COLOR_F { r: 0.27, g: 0.27, b: 0.27, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }, None)?;
-                    ctx.FillEllipse(&ring, &ring_b);
-                    let dot_r = if active { 7.0 } else { 5.0 } * s;
-                    let dot = D2D1_ELLIPSE { point: D2D_POINT_2F { x: xv, y: cy }, radiusX: dot_r, radiusY: dot_r };
-                    if dim {
-                        ctx.FillEllipse(&dot, &brush(0.55)?);
-                    } else {
-                        ctx.FillEllipse(&dot, &accent_b);
+                        line(x0, x1, &brush(if dark { 0.35 } else { 0.3 })?.cast()?);
+                        if dim {
+                            line(x0, xv, &brush(0.55)?.cast()?);
+                        } else {
+                            line(x0, xv, &accent_b.cast()?);
+                        }
+                        // The thumb: a ring with an accent dot, bigger while hovered or dragged.
+                        let active = self.sliding == Some(sl) || self.hover == Some(Hit::Track(sl));
+                        let ring = D2D1_ELLIPSE { point: D2D_POINT_2F { x: xv, y: cy }, radiusX: 10.0 * s, radiusY: 10.0 * s };
+                        let ring_b = ctx.CreateSolidColorBrush(&if dark { D2D1_COLOR_F { r: 0.27, g: 0.27, b: 0.27, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }, None)?;
+                        ctx.FillEllipse(&ring, &ring_b);
+                        let dot_r = if active { 7.0 } else { 5.0 } * s;
+                        let dot = D2D1_ELLIPSE { point: D2D_POINT_2F { x: xv, y: cy }, radiusX: dot_r, radiusY: dot_r };
+                        if dim {
+                            ctx.FillEllipse(&dot, &brush(0.55)?);
+                        } else {
+                            ctx.FillEllipse(&dot, &accent_b);
+                        }
                     }
                     let end = W - SIDE - self.arrow_room();
                     let pr = D2D_RECT_F { left: tr.right, top: tr.top, right: end * s, bottom: tr.bottom };
@@ -1349,8 +1633,12 @@ impl Quick {
                 // Footer: battery, editing the tiles, all settings, and power.
                 let fy = self.foot_y() * s;
                 let footer = D2D_RECT_F { left: 0.0, top: fy, right: W * s, bottom: self.height() * s };
-                ctx.FillRectangle(&footer, &brush(if dark { 0.04 } else { 0.03 })?);
-                ctx.FillRectangle(&D2D_RECT_F { left: 0.0, top: fy, right: W * s, bottom: fy + 1.0 }, &brush(0.08)?);
+                if self.bento_on() {
+                    self.paint_bento(&ctx, dark, muted)?;
+                } else {
+                    ctx.FillRectangle(&footer, &brush(if dark { 0.04 } else { 0.03 })?);
+                    ctx.FillRectangle(&D2D_RECT_F { left: 0.0, top: fy, right: W * s, bottom: fy + 1.0 }, &brush(0.08)?);
+                }
                 if let Some((pct, plugged)) = crate::status::battery_now().filter(|_| self.opts.battery) {
                     let br = self.rect(Hit::Battery);
                     if self.hover == Some(Hit::Battery) {
@@ -1522,6 +1810,15 @@ impl Quick {
             Hit::Battery => return Some("ms-settings:batterysaver"),
             Hit::Settings => return Some("ms-settings:"),
             Hit::Power => return Some(POWER),
+            Hit::Media(k) => {
+                use crate::media::Button;
+                match k {
+                    0 => crate::media::open_player(),
+                    1 => crate::media::press(Button::Previous),
+                    2 => crate::media::press(Button::PlayPause),
+                    _ => crate::media::press(Button::Next),
+                }
+            }
             Hit::Track(_) => {}
         }
         self.draw();
@@ -1536,6 +1833,9 @@ impl Quick {
         }
         let sl = match self.hit(x, y) {
             Some(Hit::Track(sl) | Hit::Icon(sl)) => sl,
+            // Anywhere else on a slider's row (its card, in the Apple look) is that slider too.
+            _ if self.bento_on() && let Some(i) = self.bento.sliders.iter().position(|b| { let c = b.card.px(self.s); y >= c.top && y < c.bottom }) => self.sliders[i],
+            _ if !self.bento_on() && let Some(i) = slider_row(&self.look, self.sliders_y(), self.sliders.len(), y / self.s) => self.sliders[i],
             _ if self.sliders.contains(&Slider::Volume) => Slider::Volume,
             _ => return,
         };
@@ -1875,8 +2175,288 @@ unsafe extern "system" fn close_soon(_: HWND, _: u32, id: usize, _: u32) {
     }
 }
 
+// ---- Apple's bento layout: cards of different sizes fitted together, like Control Center.
+
+/// A box (x, y, width, height) in DIPs.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+struct Bx {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Bx {
+    fn px(self, s: f32) -> D2D_RECT_F {
+        D2D_RECT_F { left: self.x * s, top: self.y * s, right: (self.x + self.w) * s, bottom: (self.y + self.h) * s }
+    }
+}
+
+/// How a button is drawn in the bento: a row (round icon, name and state beside it) or a round
+/// button with its name under it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Row,
+    Round,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SliderBox {
+    card: Bx,
+    title: Bx,
+    /// The thick bar (its icon inside).
+    track: Bx,
+    devices: Bx,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MediaBox {
+    card: Bx,
+    art: Bx,
+    prev: Bx,
+    toggle: Bx,
+    next: Bx,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FootBox {
+    card: Bx,
+    battery: Bx,
+    edit: Bx,
+    settings: Bx,
+    power: Bx,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Bento {
+    h: f32,
+    /// Every card (the glass shows only under these).
+    cards: Vec<Bx>,
+    /// Each of your buttons, in order: where, and how it's drawn.
+    tiles: Vec<(Bx, Form)>,
+    sliders: Vec<SliderBox>,
+    media: Option<MediaBox>,
+    foot: FootBox,
+}
+
+/// The gap between cards, a row of cards, and their corners.
+const BENTO_GAP: f32 = 10.0;
+const BENTO_U: f32 = 60.0;
+const BENTO_R: f32 = 18.0;
+/// A connection button's row in the tall card.
+const BENTO_LINE: f32 = 44.0;
+
+/// Lays out the bento: the connection buttons (Wi-Fi, Bluetooth) as rows on a tall card at the
+/// left; the next button on a card of its own; the rest two to a card as round buttons; then a
+/// card for each slider, Now Playing (`media`), and the footer.
+fn bento(tiles: &[crate::tiles::Tile], sliders: usize, media: bool) -> Bento {
+    use crate::tiles::Tile;
+    let (g, u) = (BENTO_GAP, BENTO_U);
+    let cw = (W - g) / 2.0;
+    let mut b = Bento { tiles: vec![(Bx::default(), Form::Round); tiles.len()], ..Default::default() };
+    let conn: Vec<usize> = (0..tiles.len()).filter(|&i| matches!(tiles[i], Tile::Wifi | Tile::Bluetooth)).collect();
+    let tall = conn.len() >= 2;
+    // Places on the grid of half-width cards, row by row; the tall card takes the left of the
+    // first two rows.
+    let mut slots: Vec<(f32, f32)> = Vec::new();
+    let next_slot = |slots: &mut Vec<(f32, f32)>| {
+        let i = slots.len();
+        let (col, row) = if tall {
+            match i {
+                0 => (1, 0),
+                1 => (1, 1),
+                k => ((k - 2) % 2, 2 + (k - 2) / 2),
+            }
+        } else {
+            (i % 2, i / 2)
+        };
+        let p = (col as f32 * (cw + g), row as f32 * (u + g));
+        slots.push(p);
+        p
+    };
+    let mut rest: Vec<usize> = (0..tiles.len()).collect();
+    if tall {
+        let card = Bx { x: 0.0, y: 0.0, w: cw, h: 2.0 * u + g };
+        b.cards.push(card);
+        let top = card.y + (card.h - BENTO_LINE * conn.len() as f32) / 2.0;
+        for (k, &i) in conn.iter().enumerate() {
+            b.tiles[i] = (Bx { x: card.x + 6.0, y: top + k as f32 * BENTO_LINE, w: cw - 12.0, h: BENTO_LINE }, Form::Row);
+        }
+        rest.retain(|i| !conn.contains(i));
+    }
+    let mut rows_used = if tall { 2.0 } else { 0.0 };
+    let mut k = 0;
+    while k < rest.len() {
+        let (x, y) = next_slot(&mut slots);
+        // A button left on its own at the start of a row: a row on a card across the panel.
+        let alone = k == rest.len() - 1 && x == 0.0;
+        let card = Bx { x, y, w: if alone { W } else { cw }, h: u };
+        b.cards.push(card);
+        rows_used = f32::max(rows_used, (y + u + g) / (u + g));
+        if k == 0 || alone {
+            // The first one (and one left alone): a row on a card of its own.
+            b.tiles[rest[k]] = (Bx { x: x + 6.0, y: y + (u - BENTO_LINE) / 2.0, w: card.w - 12.0, h: BENTO_LINE }, Form::Row);
+            k += 1;
+        } else {
+            let half = cw / 2.0;
+            for (j, &i) in rest[k..rest.len().min(k + 2)].iter().enumerate() {
+                b.tiles[i] = (Bx { x: x + j as f32 * half, y, w: half, h: u }, Form::Round);
+            }
+            k += 2;
+        }
+    }
+    let mut y = rows_used * (u + g);
+    for _ in 0..sliders {
+        let card = Bx { x: 0.0, y, w: W, h: 72.0 };
+        b.cards.push(card);
+        b.sliders.push(SliderBox {
+            card,
+            title: Bx { x: 14.0, y: y + 8.0, w: W - 70.0, h: 22.0 },
+            track: Bx { x: 14.0, y: y + 36.0, w: W - 28.0, h: 26.0 },
+            devices: Bx { x: W - 42.0, y: y + 4.0, w: 32.0, h: 30.0 },
+        });
+        y += card.h + g;
+    }
+    if media {
+        let card = Bx { x: 0.0, y, w: W, h: 64.0 };
+        b.cards.push(card);
+        let btn = |k: f32| Bx { x: W - 12.0 - 32.0 * (k + 1.0) - 4.0 * k, y: y + 16.0, w: 32.0, h: 32.0 };
+        b.media = Some(MediaBox { card, art: Bx { x: 12.0, y: y + 12.0, w: 40.0, h: 40.0 }, prev: btn(2.0), toggle: btn(1.0), next: btn(0.0) });
+        y += card.h + g;
+    }
+    let card = Bx { x: 0.0, y, w: W, h: 48.0 };
+    b.cards.push(card);
+    let btn = |from_right: f32| Bx { x: W - 6.0 - from_right, y: y + 6.0, w: 36.0, h: 36.0 };
+    b.foot = FootBox { card, battery: Bx { x: 6.0, y: y + 6.0, w: 120.0, h: 36.0 }, edit: btn(116.0), settings: btn(76.0), power: btn(36.0) };
+    b.h = y + card.h;
+    b
+}
+
+/// Which slider row (counted from the top) a height `y` falls in, if any.
+fn slider_row(look: &crate::look::QsLook, top: f32, n: usize, y: f32) -> Option<usize> {
+    let i = ((y - top) / look.slider_h).floor();
+    (y >= top && (i as usize) < n).then_some(i as usize)
+}
+
+/// Where button i sits (x, y, width, height) in rows of three from `top`: the same numbers
+/// draw it and decide what a click hits.
+fn cell(look: &crate::look::QsLook, i: usize, top: f32) -> (f32, f32, f32, f32) {
+    let tw = (W - SIDE * 2.0 - TILE_GAP * 2.0) / 3.0;
+    (SIDE + (i % 3) as f32 * (tw + TILE_GAP), top + (i / 3) as f32 * look.pitch, tw, look.tile_h)
+}
+
 thread_local! {
     /// Which device menu was open last (true: the microphone's): a press on the *other*
     /// arrow that closed it should still open that one.
     static LAST_DEVICE_MENU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classic_cells_are_todays() {
+        let look = crate::look::qs_look(&crate::config::Config::default());
+        let tw = (W - SIDE * 2.0 - TILE_GAP * 2.0) / 3.0;
+        assert_eq!(cell(&look, 0, TILE_Y), (SIDE, TILE_Y, tw, 48.0));
+        assert_eq!(cell(&look, 4, TILE_Y), (SIDE + tw + TILE_GAP, TILE_Y + 80.0, tw, 48.0));
+    }
+
+    use crate::tiles::Tile;
+
+    fn inside(a: Bx, b: Bx) -> bool {
+        a.x >= b.x - 0.01 && a.y >= b.y - 0.01 && a.x + a.w <= b.x + b.w + 0.01 && a.y + a.h <= b.y + b.h + 0.01
+    }
+
+    fn overlap(a: Bx, b: Bx) -> bool {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    }
+
+    #[test]
+    fn connection_buttons_share_a_tall_card_and_the_next_ones_fill_the_right() {
+        let tiles = [Tile::Wifi, Tile::Bluetooth, Tile::Mute, Tile::Hdr, Tile::DarkMode, Tile::Snip];
+        let b = bento(&tiles, 2, false);
+        let tall = b.cards[0];
+        assert_eq!((tall.x, tall.y), (0.0, 0.0));
+        assert!(tall.h > 2.0 * BENTO_U);
+        assert!(inside(b.tiles[0].0, tall) && inside(b.tiles[1].0, tall));
+        assert_eq!((b.tiles[0].1, b.tiles[1].1), (Form::Row, Form::Row));
+        // Mute: a card of its own at the top right; HDR and dark mode: round buttons sharing one.
+        assert_eq!(b.tiles[2].1, Form::Row);
+        assert!(b.tiles[2].0.x > tall.x + tall.w && b.tiles[2].0.y < BENTO_U);
+        assert_eq!((b.tiles[3].1, b.tiles[4].1), (Form::Round, Form::Round));
+        assert_eq!(b.tiles[3].0.y, b.tiles[4].0.y);
+        // Snip: below the tall card.
+        assert!(b.tiles[5].0.y >= tall.y + tall.h);
+    }
+
+    #[test]
+    fn a_lone_last_button_gets_a_full_width_row_card() {
+        // Ethernet and Bluetooth (tall card), Mute (row), HDR and Snip (pair): dark mode is alone.
+        let tiles = [Tile::Wifi, Tile::Bluetooth, Tile::Mute, Tile::Hdr, Tile::Snip, Tile::DarkMode];
+        let b = bento(&tiles, 0, false);
+        assert_eq!(b.tiles[5].1, Form::Row);
+        let card = *b.cards.iter().find(|c| inside(b.tiles[5].0, **c)).unwrap();
+        assert_eq!((card.x, card.w), (0.0, W));
+    }
+
+    #[test]
+    fn sliders_media_and_footer_are_full_width_cards_below_the_buttons() {
+        let b = bento(&[Tile::Wifi, Tile::Mute], 2, true);
+        let low = b.tiles.iter().fold(0.0f32, |m, t| m.max(t.0.y + t.0.h));
+        for s in &b.sliders {
+            assert_eq!((s.card.x, s.card.w), (0.0, W));
+            assert!(s.card.y >= low && inside(s.track, s.card) && inside(s.devices, s.card));
+        }
+        let m = b.media.expect("media card");
+        assert_eq!(m.card.w, W);
+        assert!(m.card.y > b.sliders[1].card.y);
+        assert!(b.foot.card.y > m.card.y);
+        assert_eq!(b.h, b.foot.card.y + b.foot.card.h);
+    }
+
+    #[test]
+    fn every_hit_sits_in_a_card_and_cards_never_overlap() {
+        let all: Vec<Tile> = crate::tiles::ALL.to_vec();
+        for n in 0..=all.len() {
+            for (sliders, media) in [(0, false), (3, true)] {
+                let b = bento(&all[..n], sliders, media);
+                for (i, a) in b.cards.iter().enumerate() {
+                    for c in &b.cards[i + 1..] {
+                        assert!(!overlap(*a, *c), "{n} tiles: {a:?} {c:?}");
+                    }
+                    assert!(a.x >= 0.0 && a.x + a.w <= W + 0.01);
+                }
+                let in_a_card = |r: Bx| b.cards.iter().any(|c| inside(r, *c));
+                assert_eq!(b.tiles.len(), n);
+                assert!(b.tiles.iter().all(|t| in_a_card(t.0)));
+                assert!(b.sliders.iter().all(|s| in_a_card(s.track) && in_a_card(s.devices)));
+                assert!(b.media.iter().all(|m| [m.art, m.prev, m.toggle, m.next].into_iter().all(in_a_card)));
+                let f = b.foot;
+                assert!([f.battery, f.edit, f.settings, f.power].into_iter().all(in_a_card));
+            }
+        }
+    }
+
+    #[test]
+    fn the_wheel_goes_to_the_slider_row_under_the_mouse() {
+        let look = crate::look::qs_look(&crate::config::Config { popup_look: "apple".into(), ..Default::default() });
+        let top = 200.0;
+        assert_eq!(slider_row(&look, top, 3, top + 1.0), Some(0));
+        assert_eq!(slider_row(&look, top, 3, top + look.slider_h + 1.0), Some(1));
+        assert_eq!(slider_row(&look, top, 3, top - 1.0), None);
+        assert_eq!(slider_row(&look, top, 3, top + 3.0 * look.slider_h + 1.0), None);
+    }
+
+    #[test]
+    fn apple_cells_are_taller_and_pitch_follows() {
+        let look = crate::look::qs_look(&crate::config::Config { popup_look: "apple".into(), ..Default::default() });
+        let (_, y0, _, h) = cell(&look, 0, TILE_Y);
+        let (_, y3, _, _) = cell(&look, 3, TILE_Y);
+        assert_eq!(h, look.tile_h);
+        assert_eq!(y3 - y0, look.pitch);
+        // The next row never overlaps the card above it.
+        assert!(look.pitch > look.tile_h);
+    }
 }

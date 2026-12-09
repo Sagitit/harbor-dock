@@ -29,6 +29,7 @@ mod jumplist;
 mod tiles;
 mod calendar;
 mod effects;
+mod events;
 mod liquid;
 mod look;
 mod mica;

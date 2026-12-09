@@ -183,6 +183,8 @@ struct Calendar {
     notes: Vec<crate::notes::Note>,
     notes_allowed: bool,
     /// Height of the notifications part (DIPs), and where the dock's top is.
+    /// Windows, or Apple cards (read when it opens).
+    look: crate::look::CalLook,
     nh: f32,
     dock_top: i32,
     fx: Option<Fx>,
@@ -322,6 +324,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32)
         c.from_r = from_r;
         c.open = true;
         c.dock_top = dock_top;
+        c.look = crate::look::cal_look(&crate::config::Config::load().0);
         c.nh = c.notes_height();
         c.layout(dock_top);
         crate::notes::fetch(c.hwnd, WM_APP_NOTES);
@@ -428,6 +431,7 @@ fn create(engine: &Rc<Engine>) -> Option<Calendar> {
             notes: Vec::new(),
             notes_allowed: true,
             nh: NOTE_HEAD + EMPTY_H + NOTE_PAD,
+            look: crate::look::cal_look(&crate::config::Config::default()),
             fx: None,
             dock_top: 0,
         })
@@ -845,6 +849,16 @@ impl Calendar {
                 let nrow = |l: f32, top: f32, r: f32, h: f32| D2D_RECT_F { left: l * s, top: top * s, right: r * s, bottom: (top + h) * s };
                 // The calendar part sits below the notifications.
                 let row = |l: f32, top: f32, r: f32, h: f32| nrow(l, self.nh + top, r, h);
+                // Apple: the notifications and the month each on their own card.
+                if self.look.cards {
+                    let (cr, cg, cb, ca) = crate::look::card_fill(dark);
+                    let fill = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: cr, g: cg, b: cb, a: ca }, None)?;
+                    let card = |top: f32, bottom: f32| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 8.0 * s, top: top * s, right: (W - 8.0) * s, bottom: bottom * s }, radiusX: 16.0 * s, radiusY: 16.0 * s };
+                    if self.nh > 12.0 {
+                        ctx.FillRoundedRectangle(&card(4.0, self.nh - 4.0), &fill);
+                    }
+                    ctx.FillRoundedRectangle(&card(self.nh + 4.0, self.nh + H - 4.0), &fill);
+                }
                 // Hover highlight.
                 if let Some(hv) = self.hover {
                     if !matches!(hv, Hit::Day(_) | Hit::Note(_) | Hit::Dismiss(_)) {
@@ -883,7 +897,9 @@ impl Calendar {
                         text("No new notifications", nrow(SIDE, NOTE_HEAD, W - SIDE, EMPTY_H), 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6 * q)?.cast()?, ui)?;
                     }
                     // Cards stay inside the notifications part as they move.
-                    ctx.PushAxisAlignedClip(&nrow(0.0, NOTE_HEAD - 4.0, W, (self.nh - NOTE_HEAD + 2.0).max(0.0)), D2D1_ANTIALIAS_MODE_ALIASED);
+                    // (In the Apple look, inside its card too.)
+                    let edge = if self.look.cards { 8.0 } else { 0.0 };
+                    ctx.PushAxisAlignedClip(&nrow(edge, NOTE_HEAD - 4.0, W - edge, (self.nh - NOTE_HEAD + 2.0).max(0.0)), D2D1_ANTIALIAS_MODE_ALIASED);
                     for (i, r, fade) in self.card_layout() {
                         let Some(note) = self.notes.get(i) else { continue };
                         if fade <= 0.001 {
@@ -938,7 +954,9 @@ impl Calendar {
                     }
                     ctx.PopAxisAlignedClip();
                 }
-                ctx.FillRectangle(&nrow(0.0, self.nh - 1.0, W, 1.0 / s), &brush(if dark { 0.09 } else { 0.08 })?);
+                if !self.look.cards {
+                    ctx.FillRectangle(&nrow(0.0, self.nh - 1.0, W, 1.0 / s), &brush(if dark { 0.09 } else { 0.08 })?);
+                }
                 // Today's date, in full.
                 text(&format(t, "dddd, d MMMM"), row(SIDE, TITLE_Y, W - SIDE, 36.0), 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?, ui)?;
                 let line = brush(if dark { 0.09 } else { 0.08 })?;
@@ -956,14 +974,16 @@ impl Calendar {
                 }
                 // The days.
                 let accent_brush = ctx.CreateSolidColorBrush(&accent, None)?;
-                let on_accent = ctx.CreateSolidColorBrush(&if dark { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }, None)?;
+                let (today_fill, today_ink) = today_colours(&self.look, accent, dark);
+                let today_brush = ctx.CreateSolidColorBrush(&today_fill, None)?;
+                let on_accent = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: today_ink.0, g: today_ink.1, b: today_ink.2, a: 1.0 }, None)?;
                 for (i, d) in days.iter().enumerate() {
                     let r = self.cell(i);
                     let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
                     let dot = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 17.0 * s, radiusY: 17.0 * s };
                     let is_today = *d == t;
                     if is_today {
-                        ctx.FillEllipse(&dot, &accent_brush);
+                        ctx.FillEllipse(&dot, &today_brush);
                     } else if self.hover == Some(Hit::Day(i)) {
                         ctx.FillEllipse(&dot, &brush(if dark { 0.08 } else { 0.05 })?);
                     }
@@ -1206,5 +1226,35 @@ unsafe extern "system" fn close_soon(_: HWND, _: u32, id: usize, _: u32) {
     }
     if is_open() {
         close();
+    }
+}
+
+/// Today's circle and its number: the Windows accent (number in black on dark, white on light),
+/// or Apple's red with a white number.
+fn today_colours(look: &crate::look::CalLook, accent: D2D1_COLOR_F, dark: bool) -> (D2D1_COLOR_F, (f32, f32, f32)) {
+    match look.today {
+        Some(c) => (D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: 1.0 }, (1.0, 1.0, 1.0)),
+        None => (accent, if dark { (0.0, 0.0, 0.0) } else { (1.0, 1.0, 1.0) }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn today_is_the_accent_in_windows_and_red_with_white_in_apple() {
+        let accent = D2D1_COLOR_F { r: 0.2, g: 0.4, b: 0.8, a: 1.0 };
+        let classic = crate::look::cal_look(&crate::config::Config::default());
+        let (fill, ink) = today_colours(&classic, accent, true);
+        assert_eq!((fill.r, fill.g, fill.b), (0.2, 0.4, 0.8));
+        assert_eq!(ink, (0.0, 0.0, 0.0));
+        assert_eq!(today_colours(&classic, accent, false).1, (1.0, 1.0, 1.0));
+        let apple = crate::look::cal_look(&crate::config::Config { popup_look: "apple".into(), ..Default::default() });
+        for dark in [true, false] {
+            let (fill, ink) = today_colours(&apple, accent, dark);
+            assert_eq!((fill.r, fill.g, fill.b), crate::look::rgb(0xD7, 0x00, 0x15));
+            assert_eq!(ink, (1.0, 1.0, 1.0));
+        }
     }
 }

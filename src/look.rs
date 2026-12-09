@@ -140,6 +140,55 @@ pub fn menu_look(cfg: &Config) -> MenuLook {
     }
 }
 
+/// How Quick Settings is laid out (pixels at 100 %).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QsLook {
+    pub tile_h: f32,
+    /// The button's name sits inside its card (Apple), not under it.
+    pub label_inside: bool,
+    /// From one row of buttons to the next.
+    pub pitch: f32,
+    pub slider_h: f32,
+    pub tile_r: f32,
+    /// Buttons and sliders sit on their own cards.
+    pub cards: bool,
+    /// Apple: the round icon of a button that's on.
+    pub on_disc: (f32, f32, f32),
+}
+
+pub fn qs_look(cfg: &Config) -> QsLook {
+    if apple_popups(cfg) {
+        QsLook { tile_h: 64.0, label_inside: true, pitch: 74.0, slider_h: 54.0, tile_r: 16.0, cards: true, on_disc: rgb(0x00, 0x64, 0xD2) }
+    } else {
+        QsLook { tile_h: 48.0, label_inside: false, pitch: 80.0, slider_h: 48.0, tile_r: 4.0, cards: false, on_disc: rgb(0x00, 0x64, 0xD2) }
+    }
+}
+
+/// How the calendar is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalLook {
+    /// Notifications and the month sit on their own cards.
+    pub cards: bool,
+    /// Today's circle; None: the Windows accent.
+    pub today: Option<(f32, f32, f32)>,
+    /// Windows 11: the notifications in a panel of their own, above the calendar.
+    pub split: bool,
+}
+
+pub fn cal_look(cfg: &Config) -> CalLook {
+    let split = cfg.popup_look.trim().eq_ignore_ascii_case("windows");
+    if apple_popups(cfg) { CalLook { cards: true, today: Some(rgb(0xD7, 0x00, 0x15)), split: false } } else { CalLook { cards: false, today: None, split } }
+}
+
+fn apple_popups(cfg: &Config) -> bool {
+    cfg.popup_look.trim().eq_ignore_ascii_case("apple")
+}
+
+/// A card inside a pop-up: a plain fill (never glass on glass), lighter on dark, darker on light.
+pub fn card_fill(dark: bool) -> (f32, f32, f32, f32) {
+    if dark { (1.0, 1.0, 1.0, 0.09) } else { (0.0, 0.0, 0.0, 0.05) }
+}
+
 /// The running-app mark's colour: the setting, or the Windows accent for "accent".
 pub fn mark_color(cfg: &Config) -> (u8, u8, u8, u8) {
     if cfg.indicator_color.trim().eq_ignore_ascii_case("accent") {
@@ -166,6 +215,7 @@ struct Values {
     indicator_color: &'static str,
     widget_look: &'static str,
     menu_look: &'static str,
+    popup_look: &'static str,
 }
 
 fn values(id: &str) -> Option<Values> {
@@ -180,6 +230,7 @@ fn values(id: &str) -> Option<Values> {
         indicator_color: "#FFFFFFE0",
         widget_look: "apple",
         menu_look: "compact",
+        popup_look: "apple",
     };
     Some(match id {
         "apple" => apple("card", false, "#FFFFFF12", 20.0),
@@ -196,6 +247,7 @@ fn values(id: &str) -> Option<Values> {
             indicator_color: "accent",
             widget_look: "windows",
             menu_look: "roomy",
+            popup_look: "windows",
         },
         _ => return None,
     })
@@ -218,6 +270,7 @@ pub fn apply_style(cfg: &mut Config, id: &str) {
     cfg.indicator_color = v.indicator_color.into();
     cfg.widget_look = v.widget_look.into();
     cfg.menu_look = v.menu_look.into();
+    cfg.popup_look = v.popup_look.into();
 }
 
 /// The style the look settings match exactly, or "custom".
@@ -238,6 +291,7 @@ pub fn current_style(cfg: &Config) -> &'static str {
                 && same(&cfg.indicator_color, v.indicator_color)
                 && same(&cfg.widget_look, v.widget_look)
                 && same(&cfg.menu_look, v.menu_look)
+                && same(&cfg.popup_look, v.popup_look)
         })
         .map_or("custom", |s| s.0)
 }
@@ -335,6 +389,49 @@ mod tests {
         assert_eq!(current_style(&c), "custom");
         apply_style(&mut c, "windows");
         assert_eq!(c.menu_look, "roomy");
+    }
+
+    #[test]
+    fn popup_look_loads_as_classic_and_follows_the_style() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.popup_look, "classic");
+        let mut c = Config::default();
+        apply_style(&mut c, "liquid");
+        assert_eq!(c.popup_look, "apple");
+        c.popup_look = "classic".into();
+        assert_eq!(current_style(&c), "custom");
+        apply_style(&mut c, "windows");
+        assert_eq!(c.popup_look, "windows");
+    }
+
+    #[test]
+    fn classic_popups_are_todays() {
+        let q = qs_look(&Config::default());
+        assert_eq!((q.tile_h, q.label_inside, q.pitch, q.slider_h, q.tile_r, q.cards), (48.0, false, 80.0, 48.0, 4.0, false));
+        let c = cal_look(&Config::default());
+        assert_eq!((c.cards, c.today, c.split), (false, None, false));
+    }
+
+    #[test]
+    fn windows_popups_split_the_calendar_and_keep_quick_settings() {
+        let cfg = Config { popup_look: "windows".into(), ..Config::default() };
+        let c = cal_look(&cfg);
+        assert!(c.split && !c.cards && c.today.is_none());
+        assert_eq!(qs_look(&cfg), qs_look(&Config::default()));
+    }
+
+    #[test]
+    fn apple_popups_are_cards() {
+        let cfg = Config { popup_look: "apple".into(), ..Config::default() };
+        let q = qs_look(&cfg);
+        assert!(q.cards && q.label_inside && q.tile_h > 48.0 && q.tile_r >= 16.0);
+        // Deep enough behind white text to read easily (at least 4.5:1).
+        assert_eq!(cal_look(&cfg).today, Some(rgb(0xD7, 0x00, 0x15)));
+        assert_eq!(q.on_disc, rgb(0x00, 0x64, 0xD2));
+        // With five sliders and the Add section open, no taller than Windows (it must fit
+        // above the dock on small screens).
+        let classic = qs_look(&Config::default());
+        assert!(5.0 * q.slider_h + 4.0 * q.pitch <= 5.0 * classic.slider_h + 4.0 * classic.pitch + 8.0);
     }
 
     #[test]

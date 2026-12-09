@@ -695,6 +695,11 @@ impl View<'_> {
                 BACKGROUNDS.iter().find(|b| rgb(b.2) == rgb(&c.background_color)).map_or("custom".into(), |b| b.0.to_string())
             }
             "style" => crate::look::current_style(c).into(),
+            "popup_look" => match c.popup_look.trim().to_ascii_lowercase().as_str() {
+                "apple" => "apple".into(),
+                "windows" => "windows".into(),
+                _ => "classic".into(),
+            },
             "menu_look" => if c.menu_look.trim().eq_ignore_ascii_case("compact") { "compact".into() } else { "roomy".into() },
             "widget_look" => match c.widget_look.trim().to_ascii_lowercase().as_str() {
                 "apple" => "apple".into(),
@@ -857,7 +862,7 @@ impl View<'_> {
                     });
                 }
                 background.push(Section {
-                    header: Some("Widgets, clock and menus"),
+                    header: Some("Widgets, clock, menus and pop-ups"),
                     rows: vec![
                         row(
                             "widget_look",
@@ -872,6 +877,13 @@ impl View<'_> {
                             "Menus",
                             "Roomy like Windows 11, or compact like a Mac with a blue highlight",
                             Choice(vec![("roomy".into(), "Roomy (Windows)".into()), ("compact".into(), "Compact (Apple)".into())]),
+                        ),
+                        row(
+                            "popup_look",
+                            "\u{E9E9}",
+                            "Quick Settings and calendar",
+                            "As before, Windows 11, or Apple cards like Control Center",
+                            Choice(vec![("classic".into(), "Classic".into()), ("windows".into(), "Windows 11".into()), ("apple".into(), "Apple cards".into())]),
                         ),
                     ],
                 });
@@ -894,7 +906,7 @@ impl View<'_> {
                 styles.push(("custom".into(), "Custom".into()));
                 let style = row(
                     "style",
-                    "{E790}",
+                    "\u{E790}",
                     "Style",
                     "How the dock looks, in one go. Changing any look setting below makes it Custom",
                     Choice(styles),
@@ -1444,6 +1456,7 @@ impl Settings {
             "style" => crate::look::apply_style(&mut self.cfg, v),
             "widget_look" => self.cfg.widget_look = v.into(),
             "menu_look" => self.cfg.menu_look = v.into(),
+            "popup_look" => self.cfg.popup_look = v.into(),
             "border" => {
                 let Some(t) = OUTLINES.iter().find(|t| t.0 == v) else { return };
                 self.cfg.border_color = t.2.into();
@@ -1576,6 +1589,7 @@ impl Settings {
                 c.indicator_color = d.indicator_color;
                 c.widget_look = d.widget_look.clone();
                 c.menu_look = d.menu_look.clone();
+                c.popup_look = d.popup_look.clone();
                 c.background_color = d.background_color;
                 c.background_blur = d.background_blur;
                 c.steady_blur = d.steady_blur;
@@ -2918,7 +2932,7 @@ mod tests {
         "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
         "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",
         "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "widgets_tips",
-        "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit", "style", "widget_look", "menu_look",
+        "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit", "style", "widget_look", "menu_look", "popup_look",
     ];
 
     #[test]
@@ -2960,6 +2974,22 @@ mod tests {
         let mut want = ALL_KEYS.to_vec();
         want.sort();
         assert_eq!(sorted, want);
+    }
+
+    #[test]
+    fn every_row_icon_is_one_glyph() {
+        let cfg = liquid();
+        let v = View { cfg: &cfg, startup: true, displays: &[] };
+        for p in 0..PAGES.len() {
+            let page = v.page(p);
+            let mut rows: Vec<&Row> = page.sections.iter().flat_map(|s| s.rows.iter()).collect();
+            for card in &page.cards {
+                rows.extend(card.sections.iter().flat_map(|s| s.rows.iter()));
+            }
+            for r in rows {
+                assert!(r.icon.chars().count() <= 1, "{}: {:?}", r.key, r.icon);
+            }
+        }
     }
 
     #[test]
