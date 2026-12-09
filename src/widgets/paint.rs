@@ -57,6 +57,8 @@ pub struct Paint<'a> {
     oy: f32,
     pub s: f32,
     pub h: f32,
+    /// The glass's corner radius (pixels).
+    r: f32,
     ink: f32,
 }
 
@@ -104,11 +106,23 @@ impl Paint<'_> {
         Ok(())
     }
 
-    /// The soft pill behind a part under the mouse (lighter while held down).
+    /// The soft pill behind the part from `l` to `r` under the mouse (lighter while held down):
+    /// the same gap from the glass's edge all round, its corners following the glass's (same
+    /// centre, smaller by the gap), so the curves run evenly side by side.
     pub fn hover(&self, l: f32, r: f32, pressed: bool) -> Result<()> {
-        let m = 7.0 * self.s;
-        self.round(l, m, r, self.h - m, 10.0 * self.s, self.ink(), if pressed { 0.05 } else { 0.09 })
+        let (gap, radius) = hover_shape(self.r, self.s, self.h, r - l);
+        self.round(l + gap, gap, r - gap, self.h - gap, radius, self.ink(), if pressed { 0.05 } else { 0.09 })
     }
+}
+
+/// The hover pill's gap from the glass's edge and its corner radius, for glass with corners
+/// `glass_r` round, `h` tall, and a part `w` wide (pixels): concentric with the glass's corners,
+/// never rounder than a pill.
+fn hover_shape(glass_r: f32, s: f32, h: f32, w: f32) -> (f32, f32) {
+    let gap = (5.0 * s).round();
+    let most = ((h - 2.0 * gap) / 2.0).min((w - 2.0 * gap) / 2.0).max(0.0);
+    let r = (glass_r - gap).max(3.0 * s).min(most);
+    (gap, r)
 }
 
 /// Draws a widget `w` wide (sizing its surface), clear first; `f` paints it.
@@ -120,7 +134,7 @@ pub fn paint(ctx: &Ctx, surface: &CompositionDrawingSurface, w: f32, f: impl FnO
         let (d, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
         d.SetDpi(96.0, 96.0);
         d.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-        let p = Paint { d: &d, dwrite: ctx.gfx.dwrite(), ox: off.x as f32, oy: off.y as f32, s: ctx.s, h: ctx.h, ink: if ctx.light { 0.0 } else { 1.0 } };
+        let p = Paint { d: &d, dwrite: ctx.gfx.dwrite(), ox: off.x as f32, oy: off.y as f32, s: ctx.s, h: ctx.h, r: ctx.radius, ink: if ctx.light { 0.0 } else { 1.0 } };
         let result = f(&p);
         drawing.end()?;
         result
@@ -157,5 +171,26 @@ impl Paint<'_> {
             self.d.FillRoundedRectangle(&rect, &b);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hover_shape;
+
+    #[test]
+    fn hover_pill_follows_the_glass_corners() {
+        // 64 px glass, corners 16 px, scale 1: the same gap all round, curves sharing a centre.
+        let (gap, r) = hover_shape(16.0, 1.0, 64.0, 200.0);
+        assert!((gap + r - 16.0).abs() < 0.01, "gap {gap} + radius {r} = glass radius");
+        // A pill-shaped dock: the highlight is a pill too, never rounder than half its height.
+        let (gap, r) = hover_shape(32.0, 1.0, 64.0, 200.0);
+        assert!((r - (64.0 - 2.0 * gap) / 2.0).abs() < 0.01);
+        // Square corners: only slightly softened, not 10 px round.
+        let (_, r) = hover_shape(0.0, 1.0, 64.0, 200.0);
+        assert!(r <= 3.0);
+        // A narrow part can't be rounder than half its width.
+        let (gap, r) = hover_shape(16.0, 1.0, 64.0, 20.0);
+        assert!(r <= (20.0 - 2.0 * gap) / 2.0 + 0.01);
     }
 }

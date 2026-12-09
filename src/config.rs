@@ -117,7 +117,6 @@ pub struct Config {
     /// Stocks widget: on, and the symbols it follows ("AAPL, MSFT").
     pub stocks: bool,
     pub stocks_symbols: String,
-    /// Notifications widget: on, and showing the newest notification's text.
     /// BatteryHub widget (wireless devices' batteries) and Steam downloads widget.
     pub battery_hub: bool,
     pub steam_downloads: bool,

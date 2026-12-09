@@ -23,6 +23,8 @@ pub struct Ctx<'a> {
     /// The dock's height and the widget's scale (the display's, sized with the dock).
     pub h: f32,
     pub s: f32,
+    /// How round its glass's corners are (pixels), so what sits inside follows them.
+    pub radius: f32,
     /// Light glass: draw dark.
     pub light: bool,
     /// The part under the mouse, and the part held down.
@@ -185,6 +187,104 @@ pub fn enabled(cfg: &Config, id: WidgetId) -> bool {
         WidgetId::Stocks => cfg.stocks,
         WidgetId::Battery => cfg.battery_hub,
         WidgetId::Steam => cfg.steam_downloads,
+    }
+}
+
+/// One of a widget's settings, as its right-click menu shows it.
+#[derive(Clone, Copy, Debug)]
+pub enum Opt {
+    /// On or off.
+    Switch { key: &'static str, label: &'static str },
+    /// One of two answers for a setting that's on or off (°C or °F): ticked when it is `value`.
+    Choice { key: &'static str, label: &'static str, value: bool },
+    /// Typed in (a city, stock symbols): `hint` shows while it's empty.
+    Text { key: &'static str, hint: &'static str, glyph: char },
+}
+
+#[cfg(test)]
+impl Opt {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Opt::Switch { key, .. } | Opt::Choice { key, .. } | Opt::Text { key, .. } => key,
+        }
+    }
+}
+
+/// A widget's own settings, the same as on the Widgets page of Settings (its width aside:
+/// that's dragged on the dock).
+pub fn options(id: WidgetId) -> &'static [Opt] {
+    use Opt::*;
+    match id {
+        WidgetId::Music => &[
+            Switch { key: "now_playing_art", label: "Album art" },
+            Switch { key: "now_playing_app_icon", label: "App logo" },
+            Switch { key: "now_playing_controls", label: "Play buttons" },
+            Switch { key: "now_playing_bar", label: "Progress bar" },
+            Switch { key: "now_playing_paused", label: "Keep it when paused" },
+        ],
+        WidgetId::Weather => &[
+            Text { key: "weather_city", hint: "Type a city, like London", glyph: '\u{E707}' },
+            Choice { key: "weather_fahrenheit", label: "Celsius (\u{B0}C)", value: false },
+            Choice { key: "weather_fahrenheit", label: "Fahrenheit (\u{B0}F)", value: true },
+        ],
+        WidgetId::Resources => &[
+            Switch { key: "resources_cpu", label: "Processor" },
+            Switch { key: "resources_memory", label: "Memory" },
+            Switch { key: "resources_gpu", label: "Graphics" },
+            Switch { key: "resources_network", label: "Network" },
+        ],
+        WidgetId::Stocks => &[Text { key: "stocks_symbols", hint: "Symbols, like AAPL, MSFT", glyph: '\u{E8EC}' }],
+        WidgetId::Battery | WidgetId::Steam => &[],
+    }
+}
+
+/// An on/off setting a widget's menu shows, by its name in config.json.
+pub fn flag(cfg: &Config, key: &str) -> Option<bool> {
+    Some(match key {
+        "now_playing_art" => cfg.now_playing_art,
+        "now_playing_app_icon" => cfg.now_playing_app_icon,
+        "now_playing_controls" => cfg.now_playing_controls,
+        "now_playing_bar" => cfg.now_playing_bar,
+        "now_playing_paused" => cfg.now_playing_paused,
+        "weather_fahrenheit" => cfg.weather_fahrenheit,
+        "resources_cpu" => cfg.resources_cpu,
+        "resources_memory" => cfg.resources_memory,
+        "resources_gpu" => cfg.resources_gpu,
+        "resources_network" => cfg.resources_network,
+        _ => return None,
+    })
+}
+
+pub fn set_flag(cfg: &mut Config, key: &str, v: bool) {
+    match key {
+        "now_playing_art" => cfg.now_playing_art = v,
+        "now_playing_app_icon" => cfg.now_playing_app_icon = v,
+        "now_playing_controls" => cfg.now_playing_controls = v,
+        "now_playing_bar" => cfg.now_playing_bar = v,
+        "now_playing_paused" => cfg.now_playing_paused = v,
+        "weather_fahrenheit" => cfg.weather_fahrenheit = v,
+        "resources_cpu" => cfg.resources_cpu = v,
+        "resources_memory" => cfg.resources_memory = v,
+        "resources_gpu" => cfg.resources_gpu = v,
+        "resources_network" => cfg.resources_network = v,
+        _ => {}
+    }
+}
+
+/// A typed-in setting a widget's menu shows.
+pub fn text(cfg: &Config, key: &str) -> Option<String> {
+    match key {
+        "weather_city" => Some(cfg.weather_city.clone()),
+        "stocks_symbols" => Some(cfg.stocks_symbols.clone()),
+        _ => None,
+    }
+}
+
+pub fn set_text(cfg: &mut Config, key: &str, v: &str) {
+    match key {
+        "weather_city" => cfg.weather_city = v.trim().to_string(),
+        "stocks_symbols" => cfg.stocks_symbols = v.trim().to_string(),
+        _ => {}
     }
 }
 
@@ -439,6 +539,36 @@ mod tests {
             assert!(!id.title().is_empty());
             set_enabled(&mut c, id, false);
             assert!(!enabled(&c, id), "{} off", id.key());
+        }
+    }
+
+    #[test]
+    fn every_menu_option_reads_back_what_it_sets() {
+        let mut c = Config::default();
+        for id in WidgetId::ALL {
+            for o in options(id).iter().copied() {
+                match o {
+                    Opt::Switch { key, .. } => {
+                        for v in [true, false] {
+                            set_flag(&mut c, key, v);
+                            assert_eq!(flag(&c, key), Some(v), "{key}");
+                        }
+                    }
+                    Opt::Choice { key, value, .. } => {
+                        set_flag(&mut c, key, value);
+                        assert_eq!(flag(&c, key), Some(value), "{key}");
+                    }
+                    Opt::Text { key, .. } => {
+                        set_text(&mut c, key, "Tokyo");
+                        assert_eq!(text(&c, key).as_deref(), Some("Tokyo"), "{key}");
+                    }
+                }
+            }
+        }
+        // The weather's units and city, and what the resources widget shows, are there.
+        let keys: Vec<&str> = options(WidgetId::Weather).iter().chain(options(WidgetId::Resources).iter()).map(Opt::key).collect();
+        for k in ["weather_city", "weather_fahrenheit", "resources_cpu", "resources_memory", "resources_gpu", "resources_network"] {
+            assert!(keys.contains(&k), "{k}");
         }
     }
 }

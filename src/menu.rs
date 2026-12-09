@@ -100,6 +100,9 @@ pub enum Entry {
     /// A small title over a few items, such as "Recent".
     Label(String),
     Separator,
+    /// A one-line text box: click it and type; Enter offers the text to the caller (as a
+    /// toggle of `id`, the text from [`take_typed`]), which may keep the menu open.
+    Field { id: usize, text: String, hint: String, glyph: Option<char> },
 }
 
 impl Entry {
@@ -111,6 +114,9 @@ impl Entry {
     }
     pub fn tick(id: usize, text: &str, on: bool) -> Entry {
         Entry::Item { id, text: text.to_string(), glyph: None, mark: Mark::Tick(on), enabled: true, indent: false }
+    }
+    pub fn field(id: usize, text: &str, hint: &str, glyph: Option<char>) -> Entry {
+        Entry::Field { id, text: text.to_string(), hint: hint.to_string(), glyph }
     }
     pub fn group(text: &str, glyph: Option<char>, entries: Vec<Entry>) -> Entry {
         Entry::Group { text: text.to_string(), glyph, entries }
@@ -273,6 +279,8 @@ struct Menu {
     folding: Vec<(usize, std::time::Instant, f32)>,
     frames: crate::frames::FrameClock,
     last_frame: Option<std::time::Instant>,
+    /// The text box being typed in: its id and its text so far.
+    editing: Option<(usize, crate::textedit::TextEdit)>,
 }
 
 thread_local! {
@@ -288,6 +296,13 @@ thread_local! {
     static ORIGIN: Cell<Option<RECT>> = const { Cell::new(None) };
     /// The next menu asks something that matters: see [`careful`].
     static CAREFUL: Cell<bool> = const { Cell::new(false) };
+    /// What was typed in a text box when Enter was pressed, for its caller.
+    static TYPED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The text typed in the text box whose id was just offered as a toggle (once).
+pub fn take_typed() -> Option<String> {
+    TYPED.with(|t| t.borrow_mut().take())
 }
 
 /// The next menu grows out of `r` (screen pixels): the icon or button clicked. Without it, a
@@ -400,6 +415,7 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.ticks.clear();
         m.unfolding = None;
         m.folding.clear();
+        m.editing = None;
         m.shown_px = (-1, -1);
         m.region = (-1, -1, -1);
         if !m.layout() {
@@ -579,6 +595,7 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             folding: Vec::new(),
             frames: crate::frames::FrameClock::new(),
             last_frame: None,
+            editing: None,
         })
     }
 }
@@ -659,6 +676,8 @@ impl Menu {
                 }
                 Entry::Label(text) => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_SEMI_BOLD) - GLYPH_W + 12.0),
                 Entry::Separator => {}
+                // Room for a city or a few stock symbols.
+                Entry::Field { text, hint, .. } => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_NORMAL).max(self.text_width(hint, DWRITE_FONT_WEIGHT_NORMAL)).max(150.0)),
             }
         }
         self.rows = rows;
@@ -867,6 +886,7 @@ impl Menu {
         self.rows.get(row).and_then(|r| self.entry(r.at)).is_some_and(|e| match e {
             Entry::Item { enabled, .. } => *enabled,
             Entry::Group { .. } => true,
+            Entry::Field { .. } => true,
             _ => false,
         })
     }
@@ -1058,6 +1078,53 @@ impl Menu {
                             ctx.SetTransform(&(Matrix3x2::rotation(180.0 * turn, centre.x, centre.y) * Matrix3x2::translation(off.x as f32, off.y as f32 + offset * s)));
                             text("\u{E70D}", r, 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.7)?.cast()?, icons)?;
                         }
+                        Entry::Field { id, text: t, hint, glyph } => {
+                            let shift = if nested { INDENT } else { 0.0 };
+                            if let Some(g) = glyph {
+                                text(&g.to_string(), rect(INSET + shift, INSET + shift + GLYPH_W), 14.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.83)?.cast()?, icons)?;
+                            }
+                            // The box, like Settings' text boxes: a line under it in the accent
+                            // colour while typing.
+                            let typing = self.editing.as_ref().filter(|e| e.0 == *id).map(|e| &e.1);
+                            let (bl, br) = (INSET + shift + self.lead(), w - INSET - 8.0);
+                            let (bt, bb) = (row.top + 4.0, row.top + row.h - 4.0);
+                            let boxr = D2D_RECT_F { left: bl * s, top: bt * s, right: br * s, bottom: bb * s };
+                            let rr = D2D1_ROUNDED_RECT { rect: boxr, radiusX: 4.0 * s, radiusY: 4.0 * s };
+                            ctx.FillRoundedRectangle(&rr, &brush(if typing.is_some() { 0.10 } else { 0.06 })?);
+                            ctx.DrawRoundedRectangle(&rr, &brush(0.14)?, 1.0 * s, None);
+                            if typing.is_some() {
+                                let line = D2D_RECT_F { left: boxr.left + 2.0 * s, top: boxr.bottom - 2.0 * s, right: boxr.right - 2.0 * s, bottom: boxr.bottom };
+                                ctx.FillRectangle(&line, &tinted(accent, 1.0)?);
+                            }
+                            let pad = 8.0;
+                            let inner = D2D_RECT_F { left: (bl + pad) * s, top: bt * s, right: (br - pad) * s, bottom: bb * s };
+                            ctx.PushAxisAlignedClip(&inner, D2D1_ANTIALIAS_MODE_ALIASED);
+                            let shown = (|| -> Result<()> {
+                                match typing {
+                                    Some(te) => {
+                                        let all = te.text();
+                                        let at = |n: usize| self.text_width(&te.before(n), DWRITE_FONT_WEIGHT_NORMAL);
+                                        // Slid along so the caret stays in the box.
+                                        let room = br - bl - pad * 2.0 - 2.0;
+                                        let scroll = (at(te.caret()) - room).max(0.0);
+                                        let x0 = bl + pad - scroll;
+                                        let (a, b) = te.selection();
+                                        if a != b {
+                                            let sel = D2D_RECT_F { left: (x0 + at(a)) * s, top: (bt + 5.0) * s, right: (x0 + at(b)) * s, bottom: (bb - 5.0) * s };
+                                            ctx.FillRectangle(&sel, &tinted(accent, 0.45)?);
+                                        }
+                                        text(&all, D2D_RECT_F { left: x0 * s, right: (x0 + 10_000.0) * s, ..inner }, FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?, ui)?;
+                                        let cx = ((x0 + at(te.caret())) * s).round();
+                                        ctx.FillRectangle(&D2D_RECT_F { left: cx, top: (bt + 6.0) * s, right: cx + s.round().max(1.0), bottom: (bb - 6.0) * s }, &brush(0.95)?);
+                                    }
+                                    None if t.is_empty() => text(hint, inner, FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.45)?.cast()?, ui)?,
+                                    None => text(t, inner, FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.92)?.cast()?, ui)?,
+                                }
+                                Ok(())
+                            })();
+                            ctx.PopAxisAlignedClip();
+                            shown?;
+                        }
                     }
                     Ok(())
                     })();
@@ -1097,7 +1164,21 @@ impl Menu {
     /// unfolds / folds.
     fn press(&mut self, row: usize) -> Option<(usize, bool)> {
         let at = self.rows.get(row)?.at;
+        // Anything else clicked: the text box being typed in is left as it was.
+        if !matches!(self.entry(at), Some(Entry::Field { .. })) {
+            self.editing = None;
+        }
         match self.entry(at)? {
+            Entry::Field { id, text, .. } => {
+                // Clicked: type in it, all of it selected (so typing replaces it).
+                if self.editing.as_ref().is_none_or(|e| e.0 != *id) {
+                    let mut t = crate::textedit::TextEdit::new(text);
+                    t.select_all();
+                    self.editing = Some((*id, t));
+                    self.draw();
+                }
+                None
+            }
             Entry::Item { id, enabled: true, mark, .. } => Some((*id, *mark != Mark::None)),
             Entry::Group { .. } => {
                 // Each carries on from where it is, if clicked again while still moving.
@@ -1126,6 +1207,73 @@ impl Menu {
             }
             _ => None,
         }
+    }
+
+    /// A typed character (WM_CHAR) while a text box has the caret. False if none has it.
+    fn on_char(&mut self, c: u32) -> bool {
+        let hwnd = self.hwnd;
+        let Some((id, t)) = self.editing.as_mut() else { return false };
+        match c {
+            0x08 => t.backspace(),
+            0x0D => {
+                // Enter: offered to the caller, who saves it and shows the menu again.
+                let (id, text) = (*id, t.text().trim().to_string());
+                self.editing = None;
+                TYPED.with(|x| *x.borrow_mut() = Some(text));
+                TOGGLED.with(|x| x.set(Some(id)));
+            }
+            // Esc: left as it was (the menu stays; Esc again closes it).
+            0x1B => self.editing = None,
+            0x01 => t.select_all(),
+            0x03 => {
+                let s = t.selected();
+                if !s.is_empty() {
+                    crate::textedit::set_clipboard(hwnd, &s);
+                }
+            }
+            0x18 => {
+                let s = t.selected();
+                if !s.is_empty() && crate::textedit::set_clipboard(hwnd, &s) {
+                    t.cut();
+                }
+            }
+            0x16 => {
+                if let Some(s) = crate::textedit::clipboard_text() {
+                    t.insert(&s);
+                }
+            }
+            c if c >= 0x20 => {
+                if let Some(ch) = char::from_u32(c) {
+                    t.insert(&ch.to_string());
+                }
+            }
+            _ => {}
+        }
+        self.draw();
+        true
+    }
+
+    /// A key (WM_KEYDOWN) while a text box has the caret: arrows, Home, End, Delete. True if
+    /// the text box took it (the keys that type go on to WM_CHAR, so they're taken too).
+    fn on_key(&mut self, vk: VIRTUAL_KEY) -> bool {
+        let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let Some((_, t)) = self.editing.as_mut() else { return false };
+        match vk {
+            VK_LEFT => t.left(extend),
+            VK_RIGHT => t.right(extend),
+            VK_HOME => t.home(extend),
+            VK_END => t.end(extend),
+            VK_DELETE => t.delete(),
+            // Up and down leave the box.
+            VK_UP | VK_DOWN => {
+                self.editing = None;
+                self.draw();
+                return false;
+            }
+            _ => return true,
+        }
+        self.draw();
+        true
     }
 
     /// Every switch and tick, by item id.
@@ -1382,6 +1530,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            WM_CHAR if with(|m| m.on_char(wp.0 as u32)).unwrap_or(false) => LRESULT(0),
+            WM_KEYDOWN if with(|m| m.on_key(VIRTUAL_KEY(wp.0 as u16))).unwrap_or(false) => LRESULT(0),
             WM_KEYDOWN => {
                 match VIRTUAL_KEY(wp.0 as u16) {
                     VK_ESCAPE => finish(None),

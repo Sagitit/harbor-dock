@@ -333,7 +333,7 @@ impl Widget for ResourcesWidget {
         let (hover, pressed) = (ctx.hover == Some(0), ctx.pressed == Some(0));
         paint(ctx, surface, w, |p| {
             if hover {
-                p.hover(4.0 * s, w - 4.0 * s, pressed)?;
+                p.hover(0.0, w, pressed)?;
             }
             let mid = (p.h / 2.0).round();
             let mut x = x0;

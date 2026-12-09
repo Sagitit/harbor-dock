@@ -2717,6 +2717,11 @@ enum Held {
 }
 
 thread_local! {
+    /// The widget whose right-click menu is open.
+    static MENU_WIDGET: std::cell::Cell<Option<crate::widgets::WidgetId>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
     /// The mouse is on a widget's edge (or resizing one): the left-right arrows.
     static GRIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2729,7 +2734,7 @@ pub fn grip_cursor() -> bool {
 /// What a widget is drawn with: sized with the dock, like the clock.
 fn widget_ctx<'a>(gfx: &'a Gfx, cfg: &'a Config, m: &Metrics, c: &'a Compositor, hover: Option<usize>, pressed: Option<usize>, width: Option<f32>) -> crate::widgets::Ctx<'a> {
     let k = ((cfg.icon_size + 2.0 * cfg.padding) / (52.0 + 2.0 * 9.0)).clamp(0.6, 1.4);
-    crate::widgets::Ctx { gfx, c, cfg, h: m.plate_h, s: m.s * k, light: cfg.glass().light, hover, pressed, width }
+    crate::widgets::Ctx { gfx, c, cfg, h: m.plate_h, s: m.s * k, radius: (cfg.corner_radius * m.s).min(m.plate_h / 2.0), light: cfg.glass().light, hover, pressed, width }
 }
 
 impl Dock {
@@ -3226,7 +3231,6 @@ impl Dock {
     /// Right-click on a widget: its menu. True if there was one under the mouse.
     fn widget_menu(&mut self, x: f32, y: f32) -> bool {
         let Some((i, _)) = self.widget_at(x, y) else { return false };
-        use crate::menu::Entry;
         let id = self.widgets[i].widget.id();
         let left = self.layout.widget_left[i];
         let mut wr = RECT::default();
@@ -3234,19 +3238,13 @@ impl Dock {
             let _ = GetWindowRect(self.hwnd, &mut wr);
         }
         let centre = wr.left + (left + self.widgets[i].state.w / 2.0) as i32;
-        // Widgets that are off, to add right here (ids from 100).
-        let off: Vec<crate::widgets::WidgetId> = crate::widgets::WidgetId::ALL.into_iter().filter(|w| !crate::widgets::enabled(&self.cfg, *w)).collect();
-        let mut entries = vec![Entry::item(1, "Widget settings\u{2026}", Some('\u{E713}')), Entry::item(2, "Remove widget", Some('\u{E711}'))];
-        if !off.is_empty() {
-            entries.push(Entry::Separator);
-            entries.push(Entry::Group {
-                text: "Add widget".into(),
-                glyph: Some('\u{E710}'),
-                entries: off.iter().enumerate().map(|(k, w)| Entry::item(100 + k, w.title(), None)).collect(),
-            });
-        }
+        let off = self.widgets_off();
+        let entries = self.widget_menu_entries(id);
         let strip = self.widgets[i].strip;
-        match self.run_menu(entries, Some(centre), None) {
+        MENU_WIDGET.with(|m| m.set(Some(id)));
+        let picked = self.run_menu(entries, Some(centre), Some(Dock::widget_option_picked));
+        MENU_WIDGET.with(|m| m.set(None));
+        match picked {
             Some(1) => crate::settings::open_on(&self.gfx.engine(), crate::settings::WIDGETS_PAGE),
             Some(2) => {
                 if self.edit_config(|c| crate::widgets::set_enabled(c, id, false)) {
@@ -3275,6 +3273,66 @@ impl Dock {
             _ => {}
         }
         true
+    }
+
+    /// Widgets that are off (the menu's "Add widget" list, ids from 100).
+    fn widgets_off(&self) -> Vec<crate::widgets::WidgetId> {
+        crate::widgets::WidgetId::ALL.into_iter().filter(|w| !crate::widgets::enabled(&self.cfg, *w)).collect()
+    }
+
+    /// A widget's right-click menu: its name, its own settings (ids from 300, in the order of
+    /// `widgets::options`), then more settings, remove, and widgets to add.
+    fn widget_menu_entries(&self, id: crate::widgets::WidgetId) -> Vec<crate::menu::Entry> {
+        use crate::menu::Entry;
+        use crate::widgets::Opt;
+        let mut entries = vec![Entry::Header(id.title().to_string())];
+        let opts = crate::widgets::options(id);
+        for (k, o) in opts.iter().enumerate() {
+            let at = 300 + k;
+            entries.push(match *o {
+                Opt::Switch { key, label } => Entry::switch(at, label, crate::widgets::flag(&self.cfg, key).unwrap_or(false)),
+                Opt::Choice { key, label, value } => Entry::tick(at, label, crate::widgets::flag(&self.cfg, key) == Some(value)),
+                Opt::Text { key, hint, glyph } => Entry::field(at, &crate::widgets::text(&self.cfg, key).unwrap_or_default(), hint, Some(glyph)),
+            });
+        }
+        if !opts.is_empty() {
+            entries.push(Entry::Separator);
+        }
+        entries.push(Entry::item(1, "More settings\u{2026}", Some('\u{E713}')));
+        entries.push(Entry::item(2, "Remove widget", Some('\u{E711}')));
+        let off = self.widgets_off();
+        if !off.is_empty() {
+            entries.push(Entry::Separator);
+            entries.push(Entry::Group {
+                text: "Add widget".into(),
+                glyph: Some('\u{E710}'),
+                entries: off.iter().enumerate().map(|(k, w)| Entry::item(100 + k, w.title(), None)).collect(),
+            });
+        }
+        entries
+    }
+
+    /// One of the open widget menu's own settings was clicked (or a text box's Enter pressed):
+    /// saved at once, and the menu stays open showing it.
+    fn widget_option_picked(d: &mut Dock, at: usize) -> Option<Vec<crate::menu::Entry>> {
+        use crate::widgets::Opt;
+        let id = MENU_WIDGET.with(|m| m.get())?;
+        let opt = *crate::widgets::options(id).get(at.checked_sub(300)?)?;
+        let saved = match opt {
+            Opt::Switch { key, .. } => {
+                let now = crate::widgets::flag(&d.cfg, key).unwrap_or(false);
+                d.edit_config(|c| crate::widgets::set_flag(c, key, !now))
+            }
+            Opt::Choice { key, value, .. } => d.edit_config(|c| crate::widgets::set_flag(c, key, value)),
+            Opt::Text { key, .. } => {
+                let typed = crate::menu::take_typed()?;
+                d.edit_config(|c| crate::widgets::set_text(c, key, &typed))
+            }
+        };
+        if saved {
+            d.widgets_changed();
+        }
+        Some(d.widget_menu_entries(id))
     }
 
     /// The label over a widget's part: its identity, its text, and where it goes (centre x).

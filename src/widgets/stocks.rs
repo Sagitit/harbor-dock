@@ -250,7 +250,7 @@ impl Widget for StocksWidget {
             let (hover, pressed) = (ctx.hover == Some(0), ctx.pressed == Some(0));
             paint(ctx, surface, w, |p| {
                 if hover {
-                    p.hover(4.0 * s, w - 4.0 * s, pressed)?;
+                    p.hover(0.0, w, pressed)?;
                 }
                 p.text(m, pad, (p.h / 2.0).round(), w, Face::Text, size, p.ink(), 0.8)?;
                 Ok(())
@@ -325,7 +325,7 @@ impl Widget for StocksWidget {
         let shown = &self.shown;
         paint(ctx, surface, w, |p| {
             if let Some(h) = hover.filter(|&h| h < zones.len()) {
-                p.hover(zones[h][0] + 4.0 * s, zones[h][1] - 4.0 * s, pressed == Some(h))?;
+                p.hover(zones[h][0], zones[h][1], pressed == Some(h))?;
             }
             let mid = (p.h / 2.0).round();
             for (n, &k) in shown.iter().enumerate() {
