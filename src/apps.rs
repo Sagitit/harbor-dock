@@ -456,6 +456,10 @@ pub fn system_program(name: &str) -> String {
 /// some apps (Steam…) and handles messages meanwhile, which the dock, busy waiting, would miss
 /// (it then thought the mouse was still on it).
 pub fn launch(path: &str, args: &str) {
+    use crate::diagnostics::{self, Operation, Outcome};
+    let explorer = std::path::Path::new(path).file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"));
+    let activity = diagnostics::begin_activity(if explorer { Operation::ExplorerLaunch } else { Operation::AppLaunch });
     let (path, args) = (path.to_string(), args.to_string());
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -463,7 +467,8 @@ pub fn launch(path: &str, args: &str) {
         let file = HSTRING::from(path.as_str());
         let params = HSTRING::from(args.as_str());
         let params_ptr = if args.is_empty() { PCWSTR::null() } else { PCWSTR(params.as_ptr()) };
-        ShellExecuteW(HWND::default(), w!("open"), &file, params_ptr, PCWSTR::null(), SW_SHOWNORMAL);
+        let result = ShellExecuteW(HWND::default(), w!("open"), &file, params_ptr, PCWSTR::null(), SW_SHOWNORMAL).0 as usize;
+        diagnostics::finish_activity(activity, if result > 32 { Outcome::Succeeded } else { Outcome::WindowsError(result as u32) });
         if com {
             CoUninitialize();
         }

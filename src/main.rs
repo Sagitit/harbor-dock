@@ -508,7 +508,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     check_health();
                     SetTimer(hwnd, TIMER_HEALTH, HEALTH_EVERY_MS, None);
                 },
-                TIMER_UPDATE => unsafe {
+                TIMER_UPDATE if !cfg!(feature = "store") => unsafe {
                     update::tick();
                     SetTimer(hwnd, TIMER_UPDATE, update::tick_every_ms(), None);
                 },
@@ -633,6 +633,10 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if minanim::enabled() && unsafe { IsWindow(w).as_bool() && !IsIconic(w).as_bool() } {
                 snapshot::capture_soon(w, hwnd, WM_APP_SNAP_READY, snapshot::Purpose::PreMinimize);
             }
+            LRESULT(0)
+        }
+        diagnostics::WM_APP_DELIVERY => {
+            settings::diagnostics_changed();
             LRESULT(0)
         }
         update::WM_APP_UPDATE => {
@@ -953,13 +957,14 @@ fn fatal(msg: &str) -> ! {
 
 fn main() {
     unsafe {
-        // The service that starts the dock at sign-in, or setting it up (as administrator).
-        if let Some(code) = startup::handle_start() {
-            std::process::exit(code);
-        }
-        // Installing, updating or uninstalling, when that's what this start is for.
-        if !install::handle_start() {
-            return;
+        if !cfg!(feature = "store") {
+            // The standalone build manages its own installer and sign-in service.
+            if let Some(code) = startup::handle_start() {
+                std::process::exit(code);
+            }
+            if !install::handle_start() {
+                return;
+            }
         }
         // One copy of the app at a time.
         let _mutex = CreateMutexW(None, true, w!("HarborDock.SingleInstance"));
@@ -985,8 +990,9 @@ fn main() {
         startup::wait_for_shell();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // Findable in Windows search (and the Start menu).
-        dock::register_app();
+        if !cfg!(feature = "store") {
+            dock::register_app();
+        }
 
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
@@ -1070,9 +1076,11 @@ fn main() {
         // Remember which compositor is running now, then check every few seconds.
         let _ = health::dwm_restarted();
         SetTimer(ctl, TIMER_HEALTH, HEALTH_EVERY_MS, None);
-        update::init(ctl);
-        SetTimer(ctl, TIMER_UPDATE, update::tick_every_ms(), None);
-        if std::env::var("HARBOR_TEST_REPAIR").is_ok_and(|v| v == "1") {
+        if !cfg!(feature = "store") {
+            update::init(ctl);
+            SetTimer(ctl, TIMER_UPDATE, update::tick_every_ms(), None);
+        }
+        if !cfg!(feature = "store") && std::env::var("HARBOR_TEST_REPAIR").is_ok_and(|v| v == "1") {
             // For checking the self-restart: act as if the drawing broke.
             health::want_repair("test (HARBOR_TEST_REPAIR=1)");
         }

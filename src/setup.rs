@@ -545,7 +545,13 @@ impl Setup {
                         }
                     }
                     _ => {
-                        let cards: &[Card] = if self.page == 2 { &TASKBAR_CARDS } else { &FINAL_CARDS };
+                        let cards: &[Card] = if self.page == 2 {
+                            &TASKBAR_CARDS
+                        } else if cfg!(feature = "store") {
+                            &FINAL_CARDS[..2]
+                        } else {
+                            &FINAL_CARDS
+                        };
                         let mut y = top;
                         for (key, icon, title, desc) in cards {
                             let card = rect(left, y, right, y + 68.0 * s);
@@ -561,7 +567,7 @@ impl Setup {
                             add(card, Target::Toggle(key));
                             y += 72.0 * s;
                         }
-                        if self.page + 1 == PAGES {
+                        if self.page + 1 == PAGES && !cfg!(feature = "store") {
                             // How it starts with Windows: three buttons, the chosen one lit.
                             let on = self.startup;
                             let ca = a * if on { 1.0 } else { 0.45 };

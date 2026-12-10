@@ -93,6 +93,9 @@ fn set_dword(root: HKEY, key: PCWSTR, name: PCWSTR, v: u32) {
 
 /// Whether Harbor Dock starts with Windows (in any way).
 pub fn enabled() -> bool {
+    if cfg!(feature = "store") {
+        return false;
+    }
     if let Some((on, _)) = PENDING.lock().ok().and_then(|p| p.clone()) {
         return on;
     }
@@ -156,12 +159,15 @@ pub fn refresh() {
 
 /// Turns starting with Windows on or off, the chosen way.
 pub fn set(on: bool) {
+    if cfg!(feature = "store") {
+        return;
+    }
     change(on, mode());
 }
 
 /// Picks the way of starting (it applies at once if starting with Windows is on).
 pub fn set_mode(m: &str) {
-    if MODES.iter().any(|x| x.0 == m) {
+    if !cfg!(feature = "store") && MODES.iter().any(|x| x.0 == m) {
         change(enabled(), m.to_string());
     }
 }

@@ -140,12 +140,15 @@ fn start() {
 }
 
 fn fetch(city: &str, fahrenheit: bool, known: Option<(f64, f64, String)>) {
+    use crate::diagnostics::{self, Operation, Outcome};
+    let activity = diagnostics::begin_activity(Operation::Weather);
     let place = match known {
         Some(p) => Some(p),
         None => match crate::net::get(&place_url(city), 256 * 1024, "application/json") {
             Ok(body) => match parse_place(&body) {
                 Some(p) => Some(p),
                 None => {
+                    diagnostics::finish_activity(activity, Outcome::Unavailable);
                     with_state(|st| {
                         st.unknown = true;
                         st.now = None;
@@ -160,6 +163,7 @@ fn fetch(city: &str, fahrenheit: bool, known: Option<(f64, f64, String)>) {
         },
     };
     let now = place.as_ref().and_then(|p| crate::net::get(&forecast_url(p.0, p.1, fahrenheit), 256 * 1024, "application/json").ok()).and_then(|b| parse_now(&b));
+    diagnostics::finish_activity(activity, Outcome::result(now.is_some()));
     with_state(|st| {
         st.fetched = Some(Instant::now());
         st.unknown = false;

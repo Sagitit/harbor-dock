@@ -197,6 +197,12 @@ $env:CARGO_TARGET_DIR = "C:\hd-build"
 cargo build --release
 ```
 
+## Support diagnostics
+
+Use **Settings → About → Diagnostics** to start an opt-in recording, then reproduce the problem. The report keeps recent app events, relative timing, the Harbor Dock version, the Windows build, and numeric error codes. This helps diagnose problems with app launches, Quick Settings, audio, display controls, rendering, settings, widgets, and updates. It excludes usernames, window titles, paths, clipboard contents, network names, and widget inputs.
+
+Use **Copy support log** to inspect the report. **Discard recording** clears an active session, and you can leave recording off entirely. In a build that offers automatic delivery, **Stop** sends a nonempty report through Cloudflare to Harbor Dock’s private GitHub support inbox. The Store build saves reports in memory for manual copying. See the [privacy policy](PRIVACY.md) for the full list of fields and controls.
+
 ## Code signing policy
 
 Harbor Dock's current releases are unsigned. The project is applying for free code signing through the SignPath Foundation. [Sagitit](https://github.com/Sagitit) maintains the repository, reviews changes, and approves releases. The [Windows build](https://github.com/Sagitit/harbor-dock/actions/workflows/windows-build.yml) produces installer artifacts from this repository for signing.

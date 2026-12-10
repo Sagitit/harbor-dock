@@ -261,6 +261,10 @@ impl Default for Config {
 }
 
 pub fn config_dir() -> PathBuf {
+    if cfg!(feature = "store") {
+        return std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".")).join("HarborDock.Store");
+    }
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
     Path::new(&base).join("HarborDock")
 }
@@ -443,16 +447,24 @@ impl Config {
     }
 
     fn save_with(&self, path: &Path, durable: bool, committed: Option<&str>) -> io::Result<String> {
-        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
+        let result: io::Result<String> = (|| {
+            if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            let text = serde_json::to_string_pretty(self)?;
+            if durable {
+                write_safely(path, &text, committed)?;
+            } else {
+                write_atomic(path, &text, false)?;
+            }
+            Ok(text)
+        })();
+        if let Err(error) = &result {
+            use crate::diagnostics::{self, Operation, Outcome};
+            let outcome = error.raw_os_error().map_or(Outcome::Failed, |code| Outcome::WindowsError(code as u32));
+            diagnostics::record_operation(Operation::Settings, outcome);
         }
-        let text = serde_json::to_string_pretty(self)?;
-        if durable {
-            write_safely(path, &text, committed)?;
-        } else {
-            write_atomic(path, &text, false)?;
-        }
-        Ok(text)
+        result
     }
 
     fn sanitized(mut self) -> Config {

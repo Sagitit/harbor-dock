@@ -11,6 +11,7 @@ windows = { version = "=0.58.0", features = ["Foundation", "Foundation_Collectio
 windows-core = "=0.58.0"
 
 [features]
+store = []
 # Test builds only: the updater may be pointed at a pretend release on this PC
 # (HARBOR_UPDATE_FEED) and act at once (HARBOR_UPDATE_TEST=1). Never in a published build.
 update-test = []

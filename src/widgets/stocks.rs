@@ -171,6 +171,8 @@ fn start() {
 }
 
 fn fetch(want: &[String]) {
+    use crate::diagnostics::{self, Operation, Outcome};
+    let activity = diagnostics::begin_activity(Operation::Stocks);
     let mut got = Vec::new();
     let mut failed = false;
     for sym in want {
@@ -180,6 +182,7 @@ fn fetch(want: &[String]) {
             None => failed = true,
         }
     }
+    diagnostics::finish_activity(activity, Outcome::result(!failed));
     with_state(|st| {
         st.fetched = Some(Instant::now());
         st.asked = want.to_vec();

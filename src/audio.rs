@@ -94,12 +94,24 @@ const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2b
 
 /// Makes `id` the device in use, for everything (apps, calls and system sounds).
 pub fn choose(id: &str) {
+    use crate::diagnostics::{self, Operation, Outcome};
     unsafe {
-        let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY_CONFIG, None, CLSCTX_ALL) else { return };
+        let p = match CoCreateInstance::<_, IPolicyConfig>(&POLICY_CONFIG, None, CLSCTX_ALL) {
+            Ok(p) => p,
+            Err(error) => {
+                diagnostics::record_operation(Operation::AudioDevice, Outcome::WindowsError(error.code().0 as u32));
+                return;
+            }
+        };
         let id = HSTRING::from(id);
+        let mut result = Outcome::Succeeded;
         for role in [eConsole, eMultimedia, eCommunications] {
-            let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role);
+            let status = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role);
+            if status.is_err() {
+                result = Outcome::WindowsError(status.0 as u32);
+            }
         }
+        diagnostics::record_operation(Operation::AudioDevice, result);
     }
     crate::status::devices_changed();
 }
@@ -118,16 +130,17 @@ pub fn mic() -> Option<(f32, bool)> {
 /// Sets the microphone's level (0..1). It stays muted if it was: only its button unmutes it
 /// (a microphone turning on by itself would be a surprise).
 pub fn set_mic(level: f32) {
-    let Some(v) = mic_volume() else { return };
-    unsafe {
-        let _ = v.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
-    }
+    use crate::diagnostics::{self, Operation, Outcome};
+    let outcome = mic_volume().map_or(Outcome::Unavailable, |v| unsafe {
+        Outcome::windows_result(v.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null()))
+    });
+    diagnostics::record_operation(Operation::Microphone, outcome);
 }
 
 pub fn set_mic_mute(muted: bool) {
-    if let Some(v) = mic_volume() {
-        unsafe {
-            let _ = v.SetMute(muted, std::ptr::null());
-        }
-    }
+    use crate::diagnostics::{self, Operation, Outcome};
+    let outcome = mic_volume().map_or(Outcome::Unavailable, |v| unsafe {
+        Outcome::windows_result(v.SetMute(muted, std::ptr::null()))
+    });
+    diagnostics::record_operation(Operation::Microphone, outcome);
 }

@@ -293,9 +293,10 @@ pub fn set_hdr(on: bool) {
         set.header.adapterId = adapter;
         set.header.id = id;
         set.Anonymous.value = on as u32;
-        unsafe {
-            let _ = DisplayConfigSetDeviceInfo(&set.header);
-        }
+        let code = unsafe { DisplayConfigSetDeviceInfo(&set.header) };
+        use crate::diagnostics::{self, Operation, Outcome};
+        let outcome = if code == 0 { Outcome::Succeeded } else { Outcome::WindowsError(code as u32) };
+        diagnostics::record_operation(Operation::Hdr, outcome);
     }
 }
 

@@ -2547,7 +2547,11 @@ impl Dock {
             e.push(Entry::switch(PREVIEWS, "Window previews", d.cfg.window_previews));
             e.push(Entry::switch(LAMP, "Magic-lamp minimize", d.cfg.magic_lamp));
             e.push(Entry::switch(STATUS, "Clock and tray", d.cfg.status_area));
-            e.push(Entry::switch(STARTUP, "Start with Windows", startup_enabled()));
+            if cfg!(feature = "store") {
+                e.push(Entry::item(STARTUP, "Windows startup settings", Some('\u{E7E8}')));
+            } else {
+                e.push(Entry::switch(STARTUP, "Start with Windows", startup_enabled()));
+            }
             e.push(Entry::Separator);
             let style = d.cfg.effective_icon_style();
             e.push(Entry::group(
@@ -2595,6 +2599,7 @@ impl Dock {
         fn toggle(d: &mut Dock, k: usize) -> bool {
             d.reload_config();
             match k {
+                STARTUP if cfg!(feature = "store") => crate::apps::launch("ms-settings:startupapps", ""),
                 STARTUP => set_startup(!startup_enabled()),
                 AUTOHIDE => {
                     let on = !d.cfg.auto_hide;

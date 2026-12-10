@@ -57,6 +57,7 @@ pub fn device_lost(e: &Error) -> bool {
 /// Drawing onto a surface couldn't start. Notes it, and asks for a restart when the graphics
 /// device is gone.
 pub fn draw_failed(e: &Error) {
+    crate::diagnostics::record_operation(crate::diagnostics::Operation::Graphics, crate::diagnostics::Outcome::WindowsError(e.code().0 as u32));
     let n = DRAW_FAILS.fetch_add(1, Ordering::Relaxed);
     if n < 10 || n % 1000 == 0 {
         log(&format!("drawing failed ({}): {}", n + 1, e.message()));
@@ -70,6 +71,7 @@ pub fn draw_failed(e: &Error) {
 pub fn want_repair(reason: &str) {
     if let Ok(mut w) = WANTED.lock() {
         if w.is_none() {
+            crate::diagnostics::record_operation(crate::diagnostics::Operation::Graphics, crate::diagnostics::Outcome::RecoveryNeeded);
             log(&format!("trouble: {reason}"));
             *w = Some(reason.to_string());
         }

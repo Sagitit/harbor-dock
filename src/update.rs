@@ -203,8 +203,10 @@ fn start_check() {
     if !matches!(before, Status::Ready(_)) {
         set_status(Status::Checking);
     }
+    let activity = crate::diagnostics::begin_activity(crate::diagnostics::Operation::Updater);
     std::thread::spawn(move || {
         let result = check_and_download();
+        crate::diagnostics::finish_activity(activity, crate::diagnostics::Outcome::result(result.is_ok()));
         match result {
             Ok(s) => {
                 if s == Status::UpToDate {

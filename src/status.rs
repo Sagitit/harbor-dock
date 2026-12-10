@@ -247,12 +247,12 @@ pub fn set_volume(level: f32) {
 }
 
 pub fn set_mute(muted: bool) {
+    use crate::diagnostics::{self, Operation, Outcome};
     forget();
-    if let Some(v) = speakers() {
-        unsafe {
-            let _ = v.SetMute(muted, std::ptr::null());
-        }
-    }
+    let outcome = speakers().map_or(Outcome::Unavailable, |v| unsafe {
+        Outcome::windows_result(v.SetMute(muted, std::ptr::null()))
+    });
+    diagnostics::record_operation(Operation::AudioOutput, outcome);
 }
 
 /// Battery percent and plugged in; None on PCs without a battery.

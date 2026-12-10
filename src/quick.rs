@@ -6,7 +6,7 @@
 //! monitor itself (DDC/CI; the slider only shows when the monitor answers). Those can take a
 //! moment, so they run on a helper thread and the panel redraws when they're done.
 
-use crate::diagnostics::{self, BrightnessError, BrightnessEvent, BrightnessScope};
+use crate::diagnostics::{self, BrightnessError, BrightnessEvent, BrightnessScope, Operation, Outcome};
 use crate::gfx::{Engine, Gfx, v2};
 use crate::power::ConfiguredMode;
 use crate::tiles::Tile;
@@ -277,6 +277,7 @@ fn refresh_async(displays: Vec<isize>, scope: BrightnessScope) {
 
 /// Turns Wi-Fi (`wifi`) or Bluetooth on or off.
 fn switch_radio(wifi: bool, on: bool) {
+    let activity = diagnostics::begin_activity(if wifi { Operation::Wifi } else { Operation::Bluetooth });
     if let Ok(mut l) = LIVE.lock() {
         // Show it switched straight away; the real state follows.
         if wifi { l.wifi = Some(on) } else { l.bluetooth = Some(on) }
@@ -298,6 +299,8 @@ fn switch_radio(wifi: bool, on: bool) {
         std::thread::sleep(std::time::Duration::from_millis(300));
         // Read everything first: the panel paints from the same lock, so hold it only to store.
         let (w, b) = read_radios();
+        let confirmed = if wifi { w } else { b };
+        diagnostics::finish_activity(activity, confirmed.map_or(Outcome::Unavailable, |state| Outcome::result(state == on)));
         let (network, paired) = (read_network(), read_paired());
         if let Ok(mut l) = LIVE.lock() {
             l.wifi = w;
@@ -555,9 +558,18 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32)
         c.volume = crate::status::volume();
         c.power_mode = ConfiguredMode::read();
         c.hdr = crate::tiles::hdr();
+        diagnostics::record_operation(Operation::QuickSettings, Outcome::Succeeded);
+        diagnostics::record_operation(Operation::PowerMode, Outcome::availability(c.power_mode.is_some()));
+        diagnostics::record_operation(Operation::Hdr, match c.hdr {
+            Some(true) => Outcome::Enabled,
+            Some(false) => Outcome::Disabled,
+            None => Outcome::Unavailable,
+        });
+        diagnostics::record_operation(Operation::AudioOutput, Outcome::availability(c.volume.is_some()));
         OPENING.fetch_add(1, Ordering::Relaxed);
         c.opts = Opts::load();
         c.mic = crate::audio::mic();
+        diagnostics::record_operation(Operation::Microphone, Outcome::availability(c.mic.is_some()));
         // Only the displays it shows now (the setting, or the screens, may have changed).
         let shown = c.displays();
         if let Ok(mut l) = LIVE.lock() {
@@ -1747,10 +1759,13 @@ fn power_mode_menu() {
     entries.extend(Mode::ALL.iter().enumerate().map(|(i, &mode)| Entry::tick(i + 1, mode.label(), mode == current.mode)));
     let picked = crate::menu::drop_down(&engine, hwnd, entries, button, 220.0);
     if let Some(mode) = picked.and_then(|id| id.checked_sub(1)).and_then(|i| Mode::ALL.get(i).copied())
-        && mode != current.mode && !current.supply.set_mode(mode)
-    {
-        unsafe {
-            MessageBoxW(hwnd, w!("Windows didn't apply that power mode. Check System > Power & battery."), w!("Harbor Dock"), MB_OK | MB_ICONWARNING);
+        && mode != current.mode {
+        let applied = current.supply.set_mode(mode);
+        diagnostics::record_operation(Operation::PowerMode, Outcome::result(applied));
+        if !applied {
+            unsafe {
+                MessageBoxW(hwnd, w!("Windows didn't apply that power mode. Check System > Power & battery."), w!("Harbor Dock"), MB_OK | MB_ICONWARNING);
+            }
         }
     }
     with(|c| {

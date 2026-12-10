@@ -440,6 +440,10 @@ pub fn open(engine: &Rc<Engine>) {
     crate::refresh_soon();
 }
 
+pub fn diagnostics_changed() {
+    with(|s| s.draw());
+}
+
 /// The config file changed (from here, the dock's menu, or an editor): show the new values.
 pub fn config_changed() {
     with(|s| {
@@ -904,8 +908,10 @@ impl View<'_> {
                 let mut starting = card(
                     "\u{E7E8}",
                     "Starting",
-                    Some("startup"),
-                    one(vec![
+                    if cfg!(feature = "store") { None } else { Some("startup") },
+                    one(if cfg!(feature = "store") {
+                        vec![row("store_startup", "\u{E7E8}", "Start with Windows", "Manage Harbor Dock in Windows Startup apps", Button("Open"))]
+                    } else { vec![
                         row("startup", "\u{E7E8}", "Start with Windows", "Open Harbor Dock when you sign in", Toggle),
                         Row {
                             enabled: self.startup,
@@ -924,9 +930,15 @@ impl View<'_> {
                             "Normal starts with your other startup apps. Early starts first, without their wait. Service starts the dock the moment you sign in, before anything else. Early and Service may show a Windows prompt asking for your OK.",
                             Note,
                         ),
-                    ]),
+                    ] }),
                 );
-                starting.summary = if self.startup { format!("Starts with Windows · {}", self.shown(&starting.sections, "startup_mode")) } else { "Doesn't start with Windows".into() };
+                starting.summary = if cfg!(feature = "store") {
+                    "Managed by Windows".into()
+                } else if self.startup {
+                    format!("Starts with Windows · {}", self.shown(&starting.sections, "startup_mode"))
+                } else {
+                    "Doesn't start with Windows".into()
+                };
                 let mut options = vec![("main".to_string(), "Main display".to_string()), ("all".to_string(), "All displays".to_string())];
                 for (i, name) in self.displays.iter().enumerate() {
                     options.push(((i + 1).to_string(), name.clone()));
@@ -1175,7 +1187,9 @@ impl View<'_> {
                     },
                     Section {
                         header: Some("Updates"),
-                        rows: vec![
+                        rows: if cfg!(feature = "store") {
+                            vec![row("store_updates", "\u{E896}", "Microsoft Store updates", "Manage Harbor Dock updates in the Microsoft Store", Note)]
+                        } else { vec![
                             row(
                                 "auto_update",
                                 "\u{E896}",
@@ -1184,22 +1198,40 @@ impl View<'_> {
                                 Toggle,
                             ),
                             row("check_update", "\u{E895}", "Check for updates", &crate::update::status_text(), Button("Check now")),
-                        ],
+                        ] },
                     },
                     Section {
                         header: Some("Diagnostics"),
                         rows: {
-                            let (recording, has_report) = crate::diagnostics::status();
+                            use crate::diagnostics::Delivery;
+                            let (recording, has_report, delivery) = crate::diagnostics::status();
+                            let can_send = crate::diagnostics::delivery_available();
+                            let report_status = match delivery {
+                                Delivery::Sending => "Sending the support log…",
+                                Delivery::Sent => "Support log sent to the private GitHub inbox.",
+                                Delivery::Failed => "Delivery could not be confirmed. You can still copy the support log.",
+                                Delivery::Empty => "No events captured. Reproduce the issue during recording.",
+                                Delivery::Idle => "Review the report before sharing it.",
+                            };
                             vec![
-                                row(
-                                    "diagnostics_record", "\u{E9D9}", "Record diagnostics",
-                                    if recording { "Recording. Open Quick Settings to capture brightness details." }
-                                    else { "Opt in to a local support log. It is cleared when Harbor Dock quits." },
-                                    Button(if recording { "Stop" } else { "Start" }),
-                                ),
+                                Row {
+                                    enabled: delivery != Delivery::Sending,
+                                    ..row(
+                                        "diagnostics_record", "\u{E9D9}",
+                                        if can_send { "Record and send diagnostics" } else { "Record diagnostics" },
+                                        if recording { "Recording. Reproduce the issue in Harbor Dock." }
+                                        else if can_send { "When you stop, Harbor Dock sends app and Windows versions, app events and error codes to its private GitHub inbox." }
+                                        else { "Opt in to a local support log. It is cleared when Harbor Dock quits." },
+                                        Button(if recording { "Stop" } else if can_send { "Opt in" } else { "Start" }),
+                                    )
+                                },
                                 Row {
                                     enabled: has_report,
-                                    ..row("diagnostics_copy", "\u{E8C8}", "Copy support log", "Review the report before sharing it.", Button("Copy"))
+                                    ..row("diagnostics_copy", "\u{E8C8}", "Copy support log", report_status, Button("Copy"))
+                                },
+                                Row {
+                                    enabled: recording,
+                                    ..row("diagnostics_discard", "\u{E74D}", "Discard recording", "Clear the current recording without sending a report.", Button("Discard"))
                                 },
                             ]
                         },
@@ -2743,9 +2775,14 @@ fn run(hwnd: HWND, action: Action) {
         Action::Button("open_file") => crate::apps::launch(&crate::apps::system_program("notepad.exe"), &format!("\"{}\"", crate::config::config_path().display())),
         Action::Button("setup") => crate::open_setup(),
         Action::Button("check_update") => crate::update::check_now(),
+        Action::Button("store_startup") => crate::apps::launch("ms-settings:startupapps", ""),
         Action::Button("diagnostics_record") => {
-            crate::diagnostics::toggle();
-            with(|s| s.draw());
+            crate::diagnostics::toggle(crate::controller());
+            diagnostics_changed();
+        }
+        Action::Button("diagnostics_discard") => {
+            crate::diagnostics::discard();
+            diagnostics_changed();
         }
         Action::Button("diagnostics_copy") => {
             if let Some(report) = crate::diagnostics::report() {
@@ -2920,7 +2957,7 @@ mod tests {
         "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
         "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",
         "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "battery_hub_hidden", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "widgets_tips",
-        "widgets_tips2", "about", "auto_update", "check_update", "diagnostics_record", "diagnostics_copy", "setup", "open_file", "quit",
+        "widgets_tips2", "about", "auto_update", "check_update", "diagnostics_record", "diagnostics_copy", "diagnostics_discard", "setup", "open_file", "quit",
     ];
 
     fn liquid() -> Config {
@@ -2942,6 +2979,10 @@ mod tests {
         let mut sorted = seen.clone();
         sorted.sort();
         let mut want = ALL_KEYS.to_vec();
+        if cfg!(feature = "store") {
+            want.retain(|key| !matches!(*key, "startup" | "startup_mode" | "startup_tips" | "auto_update" | "check_update"));
+            want.extend(["store_startup", "store_updates"]);
+        }
         want.sort();
         assert_eq!(sorted, want);
     }
