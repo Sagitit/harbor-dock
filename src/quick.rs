@@ -6,7 +6,10 @@
 //! monitor itself (DDC/CI; the slider only shows when the monitor answers). Those can take a
 //! moment, so they run on a helper thread and the panel redraws when they're done.
 
+use crate::diagnostics::{self, BrightnessError, BrightnessEvent, BrightnessScope};
 use crate::gfx::{Engine, Gfx, v2};
+use crate::power::ConfiguredMode;
+use crate::tiles::Tile;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -42,6 +45,10 @@ const ADD_H: f32 = 28.0;
 const SLIDER_H: f32 = 48.0;
 const FOOT_H: f32 = 48.0;
 const RADIUS: f32 = 8.0;
+
+fn panel_scale(dpi: f32, width: i32, height: i32, content_height: f32) -> f32 {
+    dpi.min(width as f32 / W).min(height as f32 / content_height)
+}
 
 const TIMER_HIDE: usize = 1;
 const TIMER_POLL: usize = 2;
@@ -98,11 +105,9 @@ struct Live {
     paired: Vec<String>,
     /// The displays whose brightness can be set (left to right): which, and how bright 0..1.
     brightness: Vec<(isize, f32)>,
-    /// HDR on/off; None when no screen can do it.
-    hdr: Option<bool>,
 }
 
-static LIVE: Mutex<Live> = Mutex::new(Live { wifi: None, bluetooth: None, network: String::new(), paired: Vec::new(), brightness: Vec::new(), hdr: None });
+static LIVE: Mutex<Live> = Mutex::new(Live { wifi: None, bluetooth: None, network: String::new(), paired: Vec::new(), brightness: Vec::new() });
 static PANEL: AtomicIsize = AtomicIsize::new(0);
 /// Brightness waiting to be sent to the displays: which display, how bright.
 static BRIGHT_WANT: Mutex<Vec<(isize, f32)>> = Mutex::new(Vec::new());
@@ -183,32 +188,35 @@ fn short(name: &str) -> String {
 }
 
 /// Runs `f` with the monitor's DDC/CI handles.
-fn with_monitor<R>(hmon: isize, f: impl FnOnce(HANDLE) -> Option<R>) -> Option<R> {
+fn with_monitor<R>(hmon: isize, f: impl FnOnce(HANDLE) -> R) -> std::result::Result<R, BrightnessError> {
     use windows::Win32::Devices::Display::*;
     unsafe {
         let hmon = HMONITOR(hmon as *mut _);
         let mut n = 0u32;
-        GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut n).ok()?;
+        GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut n).map_err(|e| BrightnessError::MonitorCount(e.code().0 as u32))?;
         if n == 0 {
-            return None;
+            return Err(BrightnessError::NoPhysicalMonitor);
         }
         let mut mons = vec![PHYSICAL_MONITOR::default(); n as usize];
-        GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons).ok()?;
+        GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons).map_err(|e| BrightnessError::MonitorHandles(e.code().0 as u32))?;
         let r = f(mons[0].hPhysicalMonitor);
         let _ = DestroyPhysicalMonitors(&mons);
-        r
+        Ok(r)
     }
 }
 
-fn read_brightness(hmon: isize) -> Option<f32> {
+fn read_brightness(hmon: isize) -> std::result::Result<f32, BrightnessError> {
     use windows::Win32::Devices::Display::*;
     with_monitor(hmon, |h| unsafe {
         let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
-        if GetMonitorBrightness(h, &mut lo, &mut cur, &mut hi) == 0 || hi <= lo {
-            return None;
+        if GetMonitorBrightness(h, &mut lo, &mut cur, &mut hi) == 0 {
+            return Err(BrightnessError::Read(GetLastError().0));
         }
-        Some((cur - lo) as f32 / (hi - lo) as f32)
-    })
+        if hi <= lo || !(lo..=hi).contains(&cur) {
+            return Err(BrightnessError::InvalidRange);
+        }
+        Ok((cur - lo) as f32 / (hi - lo) as f32)
+    })?
 }
 
 /// The displays, left to right.
@@ -229,8 +237,9 @@ fn all_displays() -> Vec<isize> {
 
 /// Reads everything again on the helper thread, then redraws the panel. `displays`: the
 /// ones whose brightness to read.
-fn refresh_async(displays: Vec<isize>) {
+fn refresh_async(displays: Vec<isize>, scope: BrightnessScope) {
     let opening = OPENING.load(Ordering::Relaxed);
+    let probe = diagnostics::begin_brightness(scope, displays.len());
     std::thread::spawn(move || {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
@@ -238,23 +247,30 @@ fn refresh_async(displays: Vec<isize>) {
         let (wifi, bluetooth) = read_radios();
         let network = read_network();
         let paired = read_paired();
-        let hdr = crate::tiles::hdr();
         if let Ok(mut l) = LIVE.lock() {
             l.wifi = wifi;
             l.bluetooth = bluetooth;
             l.network = network;
             l.paired = paired;
-            l.hdr = hdr;
         }
         tell_panel();
         // The monitors are slowest to answer (and only some can).
-        let brightness: Vec<(isize, f32)> = displays.into_iter().filter_map(|h| Some((h, read_brightness(h)?))).collect();
-        if let Ok(mut l) = LIVE.lock() {
-            // Only for the opening that asked (the settings, or the screens, may differ now).
-            if OPENING.load(Ordering::Relaxed) == opening {
-                l.brightness = brightness;
-            }
-        }
+        let brightness: Vec<(isize, f32)> = displays.into_iter().enumerate().filter_map(|(i, h)| {
+            let display = i + 1;
+            diagnostics::record_brightness(probe, BrightnessEvent::Reading(display));
+            let result = read_brightness(h);
+            diagnostics::record_brightness(probe, BrightnessEvent::Result { display, error: result.as_ref().err().copied() });
+            result.ok().map(|level| (h, level))
+        }).collect();
+        let sliders = brightness.len();
+        // Only for the opening that asked (the settings, or the screens, may differ now).
+        let applied = if let Ok(mut l) = LIVE.lock() && OPENING.load(Ordering::Relaxed) == opening {
+            l.brightness = brightness;
+            true
+        } else {
+            false
+        };
+        diagnostics::record_brightness(probe, BrightnessEvent::Finished { sliders, applied });
         tell_panel();
     });
 }
@@ -312,13 +328,12 @@ fn set_brightness(hmon: isize, level: f32) {
         loop {
             let next = BRIGHT_WANT.lock().ok().and_then(|mut w| (!w.is_empty()).then(|| w.remove(0)));
             let Some((hmon, level)) = next else { break };
-            with_monitor(hmon, |h| unsafe {
+            let _ = with_monitor(hmon, |h| unsafe {
                 let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
                 if GetMonitorBrightness(h, &mut lo, &mut cur, &mut hi) != 0 && hi > lo {
                     let v = lo + ((hi - lo) as f32 * level).round() as u32;
                     SetMonitorBrightness(h, v);
                 }
-                Some(())
             });
             // Nothing left: stop, but look once more after saying so (a wish that came just
             // then saw this worker busy and left it to us).
@@ -357,6 +372,7 @@ struct Quick {
     dock_top: i32,
     monitor: isize,
     s: f32,
+    fitted: bool,
     /// Sliders laid out (brightness only when the monitor answers).
     sliders: Vec<Slider>,
     /// Last sound level drawn (to notice changes made elsewhere).
@@ -394,6 +410,9 @@ struct Quick {
     opts: Opts,
     /// The microphone's level and whether it's muted (None: no microphone).
     mic: Option<(f32, bool)>,
+    power_mode: Option<ConfiguredMode>,
+    /// None when no active screen supports HDR.
+    hdr: Option<bool>,
 }
 
 /// What Quick Settings shows (from Settings).
@@ -411,6 +430,14 @@ impl Opts {
     fn load() -> Opts {
         let c = crate::config::Config::load().0;
         Opts { brightness: c.qs_brightness, brightness_all: c.qs_brightness_all, volume: c.qs_volume, mic: c.qs_mic, devices: c.qs_devices, battery: c.qs_battery }
+    }
+
+    fn brightness_scope(self) -> BrightnessScope {
+        match (self.brightness, self.brightness_all) {
+            (false, _) => BrightnessScope::Disabled,
+            (true, true) => BrightnessScope::AllDisplays,
+            (true, false) => BrightnessScope::CurrentDisplay,
+        }
     }
 }
 
@@ -526,6 +553,8 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32)
         c.sliding = None;
         c.open = true;
         c.volume = crate::status::volume();
+        c.power_mode = ConfiguredMode::read();
+        c.hdr = crate::tiles::hdr();
         OPENING.fetch_add(1, Ordering::Relaxed);
         c.opts = Opts::load();
         c.mic = crate::audio::mic();
@@ -548,7 +577,7 @@ fn open(engine: &Rc<Engine>, zone: RECT, dock_top: i32, from: RECT, from_r: f32)
             SetTimer(c.hwnd, TIMER_POLL, 1000, None);
         }
         c.stage.grow(c.hwnd, &c.gfx.compositor, &c.glass(), true);
-        refresh_async(c.displays());
+        refresh_async(shown, c.opts.brightness_scope());
         c.hwnd
     });
     let Some(hwnd) = hwnd else { return };
@@ -658,6 +687,7 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
             dock_top: 0,
             monitor: 0,
             s: 1.0,
+            fitted: false,
             sliders: Vec::new(),
             volume: None,
             tiles: Vec::new(),
@@ -675,14 +705,25 @@ fn create(engine: &Rc<Engine>) -> Option<Quick> {
             drag: None,
             opts: Opts { brightness: true, brightness_all: true, volume: true, mic: true, devices: true, battery: true },
             mic: None,
+            power_mode: None,
+            hdr: None,
         })
     }
 }
 
 impl Quick {
+    fn tile_available(&self, tile: Tile) -> bool {
+        tile != Tile::Hdr || self.hdr.is_some()
+    }
+
+    /// Keep the saved index when a capability hides a tile, so an edit targets the right one.
+    fn visible_tiles(&self) -> impl Iterator<Item = (usize, Tile)> + '_ {
+        self.tiles.iter().copied().enumerate().filter(|&(_, tile)| self.tile_available(tile))
+    }
+
     /// The tiles you could add (while editing).
-    fn spares(&self) -> Vec<crate::tiles::Tile> {
-        crate::tiles::ALL.iter().copied().filter(|t| !self.tiles.contains(t)).collect()
+    fn spares(&self) -> Vec<Tile> {
+        crate::tiles::ALL.iter().copied().filter(|&tile| self.tile_available(tile) && !self.tiles.contains(&tile)).collect()
     }
 
     fn rows(n: usize) -> f32 {
@@ -691,7 +732,7 @@ impl Quick {
 
     /// Where the "Add" section starts (while editing).
     fn spares_y(&self) -> f32 {
-        TILE_Y + Self::rows(self.tiles.len()) * PITCH
+        TILE_Y + Self::rows(self.visible_tiles().count()) * PITCH
     }
 
     /// How tall the "Add" section is, fully open.
@@ -719,10 +760,10 @@ impl Quick {
     /// The displays whose brightness it shows: every one, or the one it opens on (none if
     /// brightness is turned off in Settings).
     fn displays(&self) -> Vec<isize> {
-        match (self.opts.brightness, self.opts.brightness_all) {
-            (false, _) => Vec::new(),
-            (true, true) => all_displays(),
-            (true, false) => vec![self.monitor],
+        match self.opts.brightness_scope() {
+            BrightnessScope::Disabled => Vec::new(),
+            BrightnessScope::AllDisplays => all_displays(),
+            BrightnessScope::CurrentDisplay => vec![self.monitor],
         }
     }
 
@@ -748,16 +789,23 @@ impl Quick {
         let may_come = self.displays().len().saturating_sub(have);
         unsafe {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromRect(&self.zone, MONITOR_DEFAULTTONEAREST), &mut mi);
+            if !GetMonitorInfoW(MonitorFromRect(&self.zone, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                return false;
+            }
             let screen = mi.rcMonitor;
             let probe = WindowFromPoint(POINT { x: (self.zone.left + self.zone.right) / 2, y: (self.zone.top + self.zone.bottom) / 2 });
-            self.s = GetDpiForWindow(probe).max(96) as f32 / 96.0;
+            let dpi = GetDpiForWindow(probe).max(96) as f32 / 96.0;
+            let margin = (8.0 * dpi).round() as i32;
+            let bottom = (self.dock_top.min(screen.bottom) - (10.0 * dpi).round() as i32).max(screen.top + 1);
+            let width = (screen.right - screen.left - 2 * margin).max(1);
+            let height = (bottom - screen.top - margin).max(1);
+            self.s = panel_scale(dpi, width, height, self.height());
+            self.fitted = self.s < dpi;
             let s = self.s;
-            let (w, h) = ((W * s).round() as i32, (self.height() * s).round() as i32);
+            let (w, h) = ((W * s).round().max(1.0) as i32, (self.height() * s).round().max(1.0) as i32);
             let centre = (self.zone.left + self.zone.right) / 2;
-            let x = crate::gfx::fit(centre - w / 2, screen.left + (8.0 * s) as i32, screen.right - w - (8.0 * s) as i32);
-            let y = self.dock_top - (10.0 * s) as i32 - h;
-            let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            let x = crate::gfx::fit(centre - w / 2, screen.left + margin, screen.right - w - margin);
+            let panel = RECT { left: x, top: bottom - h, right: x + w, bottom };
             let spare = (SLIDER_H * may_come as f32 * s).round() as i32;
             // And room for the "Add" section to open in without moving the window.
             let adding = (self.add_h() * (1.0 - self.add_open) * s).round() as i32;
@@ -808,6 +856,11 @@ impl Quick {
         // Laid out with the whole "Add" section while it changes: the panel at its tallest.
         self.add_open = 1.0;
         self.layout();
+        // The slide assumes both sizes use the same scale. On short screens, fit the finished panel directly.
+        if self.fitted {
+            self.relayout();
+            return;
+        }
         let tall = self.stage.panel();
         let s = self.s;
         let short = ((self.height() - self.add_h()) * s).round() as i32;
@@ -860,7 +913,7 @@ impl Quick {
 
     fn tile_rects(&self) -> Vec<(crate::tiles::Tile, D2D_RECT_F, bool)> {
         let eased = self.moved();
-        let mut all: Vec<(crate::tiles::Tile, D2D_RECT_F, bool)> = self.tiles.iter().enumerate().map(|(i, &tile)| (tile, self.rect(Hit::Tile(i)), false)).collect();
+        let mut all: Vec<(Tile, D2D_RECT_F, bool)> = self.visible_tiles().map(|(i, tile)| (tile, self.rect(Hit::Tile(i)), false)).collect();
         if self.editing {
             all.extend(self.spares().into_iter().enumerate().map(|(i, tile)| (tile, self.rect(Hit::Spare(i)), true)));
         }
@@ -878,11 +931,16 @@ impl Quick {
     fn move_tiles(&mut self, change: impl FnOnce(&mut Quick)) {
         let before = self.tile_rects();
         let add_before = self.add_y();
-        let (old_h, old_panel) = (self.height(), self.stage.panel());
+        let (old_h, old_panel, old_scale) = (self.height(), self.stage.panel(), self.s);
         self.finish_moves();
         change(self);
         self.layout();
         let s = self.s;
+        if s != old_scale {
+            self.stage.rest(&self.glass());
+            self.draw();
+            return;
+        }
         // The new picture is held by its bottom: the old places, moved by the change in height.
         let dy = ((self.height() - old_h) * s).round();
         let now = self.tile_rects();
@@ -918,7 +976,7 @@ impl Quick {
     /// Where among your tiles a tile dragged to `r` would go: the nearest place.
     fn drop_index(&self, r: D2D_RECT_F) -> usize {
         let c = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-        (0..self.tiles.len())
+        self.visible_tiles().map(|(i, _)| i)
             .min_by(|&a, &b| {
                 let d = |i: usize| {
                     let q = self.rect(Hit::Tile(i));
@@ -1021,7 +1079,7 @@ impl Quick {
         let row = |sl: Slider| sy + SLIDER_H * self.sliders.iter().position(|&x| x == sl).unwrap_or(0) as f32;
         let cell = |i: usize, top: f32| r(SIDE + (i % 3) as f32 * (self.tile_w() + TILE_GAP), top + (i / 3) as f32 * PITCH, self.tile_w(), TILE_H);
         match hit {
-            Hit::Tile(i) => cell(i, TILE_Y),
+            Hit::Tile(i) => cell(self.visible_tiles().take_while(|&(index, _)| index < i).count(), TILE_Y),
             Hit::Spare(i) => cell(i, self.spares_y() + ADD_H),
             Hit::Edit => r(W - SIDE - 116.0, self.foot_y() + 6.0, 36.0, 36.0),
             Hit::Icon(sl) => r(SIDE - 4.0, row(sl) + 6.0, 36.0, 36.0),
@@ -1051,7 +1109,7 @@ impl Quick {
             return None;
         }
         let inside = |r: D2D_RECT_F| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        let mut all: Vec<Hit> = (0..self.tiles.len()).map(Hit::Tile).collect();
+        let mut all: Vec<Hit> = self.visible_tiles().map(|(i, _)| Hit::Tile(i)).collect();
         if self.editing {
             all.extend((0..self.spares().len()).map(Hit::Spare));
         }
@@ -1181,7 +1239,7 @@ impl Quick {
                 };
 
                 // Your tiles, then (while choosing) the ones you could add, fading in.
-                let mut cells: Vec<(Hit, crate::tiles::Tile)> = self.tiles.iter().enumerate().map(|(i, &t)| (Hit::Tile(i), t)).collect();
+                let mut cells: Vec<(Hit, Tile)> = self.visible_tiles().map(|(i, tile)| (Hit::Tile(i), tile)).collect();
                 if et > 0.0 {
                     let spares = self.spares();
                     cells.extend(spares.iter().enumerate().map(|(i, &t)| (Hit::Spare(i), t)));
@@ -1217,7 +1275,7 @@ impl Quick {
                     }
                     let shown = |draw: &mut dyn FnMut() -> Result<()>| -> Result<()> { if spare { in_add(draw) } else { draw() } };
                     shown(&mut || {
-                    use crate::tiles::Tile;
+                    let power_mode = if tile == Tile::PowerMode { self.power_mode.map(|p| p.mode) } else { None };
                     let (glyph, label, state): (Option<&str>, String, Option<bool>) = match tile {
                         Tile::Wifi => {
                             let name = if l.network == "Ethernet" || (l.wifi == Some(true) && !l.network.is_empty()) { short(&l.network) } else { "Wi-Fi".into() };
@@ -1232,7 +1290,8 @@ impl Quick {
                             (tile.glyph(), name, l.bluetooth)
                         }
                         Tile::Mute => (Some(if muted { "\u{E74F}" } else { "\u{E767}" }), if muted { "Muted".into() } else { "Mute".into() }, self.volume.map(|(_, m)| m)),
-                        Tile::Hdr => (None, tile.label().into(), l.hdr),
+                        Tile::Hdr => (None, tile.label().into(), self.hdr),
+                        Tile::PowerMode => (tile.glyph(), tile.label().into(), power_mode.map(|_| true)),
                         Tile::DarkMode => (tile.glyph(), tile.label().into(), Some(crate::tiles::dark_mode())),
                         _ => (tile.glyph(), tile.label().into(), Some(false)),
                     };
@@ -1248,18 +1307,34 @@ impl Quick {
                         ctx.DrawRoundedRectangle(&edge, &brush(0.08)?, 1.0, None);
                     }
                     if lit > 0.0 {
-                        accent_b.SetOpacity(lit);
-                        ctx.FillRoundedRectangle(&rr, &accent_b);
-                        accent_b.SetOpacity(1.0);
+                        let fill = if let Some(mode) = power_mode {
+                            let (r, g, b) = mode.color();
+                            ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 }, None)?
+                        } else {
+                            accent_b.clone()
+                        };
+                        fill.SetOpacity(lit);
+                        ctx.FillRoundedRectangle(&rr, &fill);
+                        fill.SetOpacity(1.0);
                         if hovered {
                             ctx.FillRoundedRectangle(&rr, &brush(0.12)?);
                         }
                     }
-                    let gb: ID2D1Brush = if on { on_accent.cast()? } else { brush(if state.is_none() || spare { 0.45 } else { 0.9 })?.cast()? };
-                    match glyph {
-                        Some(g) => text(g, r, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &gb, icons)?,
+                    let gb: ID2D1Brush = if on && power_mode.is_some() {
+                        ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?.cast()?
+                    } else if on {
+                        on_accent.cast()?
+                    } else {
+                        brush(if state.is_none() || spare { 0.45 } else { 0.9 })?.cast()?
+                    };
+                    match (glyph, power_mode.filter(|_| !self.editing && !spare)) {
+                        (Some(g), Some(mode)) => {
+                            text(g, D2D_RECT_F { bottom: r.top + 27.0 * s, ..r }, 15.0, DWRITE_TEXT_ALIGNMENT_CENTER, &gb, icons)?;
+                            text(mode.short_label(), D2D_RECT_F { top: r.top + 24.0 * s, ..r }, 11.0, DWRITE_TEXT_ALIGNMENT_CENTER, &gb, ui)?;
+                        }
+                        (Some(g), None) => text(g, r, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER, &gb, icons)?,
                         // HDR has no icon: the word itself, small and bold.
-                        None => {
+                        (None, _) => {
                             let fmt = self.dwrite.CreateTextFormat(ui, None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0 * s, w!("en-us"))?;
                             fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -1346,7 +1421,7 @@ impl Quick {
                     }
                 }
 
-                // Footer: battery, editing the tiles, all settings, and power.
+                // Footer: battery, editing the tiles, settings and power actions.
                 let fy = self.foot_y() * s;
                 let footer = D2D_RECT_F { left: 0.0, top: fy, right: W * s, bottom: self.height() * s };
                 ctx.FillRectangle(&footer, &brush(if dark { 0.04 } else { 0.03 })?);
@@ -1449,7 +1524,6 @@ impl Quick {
 
     /// A click; returns a Windows page to open, if any.
     fn on_click(&mut self, x: f32, y: f32, right: bool) -> Option<&'static str> {
-        use crate::tiles::Tile;
         let l = live();
         match self.hit(x, y)? {
             Hit::Edit => {
@@ -1492,18 +1566,17 @@ impl Quick {
                     crate::status::set_mute(!muted);
                     self.volume = crate::status::volume();
                 }
-                Tile::Hdr => match l.hdr {
+                Tile::Hdr => match self.hdr {
                     Some(on) => {
-                        if let Ok(mut lv) = LIVE.lock() {
-                            lv.hdr = Some(!on);
-                        }
+                        self.hdr = Some(!on);
                         crate::tiles::set_hdr(!on);
                         // The screen blinks while it switches; read back what really happened.
-                        refresh_async(self.displays());
+                        refresh_async(self.displays(), self.opts.brightness_scope());
                     }
                     None => return Some(Tile::Hdr.page()),
                 },
                 Tile::DarkMode => crate::tiles::set_dark_mode(!crate::tiles::dark_mode()),
+                Tile::PowerMode => return Some(POWER_MODE),
                 other => return Some(other.page()),
             },
             Hit::Icon(Slider::Volume) => {
@@ -1546,6 +1619,153 @@ impl Quick {
 
 /// What a click on the power button hands back (not a Windows page).
 const POWER: &str = "harbor:power";
+const POWER_MODE: &str = "harbor:power-mode";
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+    use crate::power::{Mode, Supply};
+    use crate::tiles::Tile;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+    #[test]
+    fn panel_fits_the_high_dpi_edit_layout_above_the_dock() {
+        let scale = panel_scale(1.5, 1200, 923, 648.0);
+        assert!((648.0 * scale).round() <= 923.0);
+        assert!(scale < 1.5);
+        assert_eq!(panel_scale(1.5, 1200, 923, 568.0), 1.5);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop compositor"]
+    fn compact_edit_mode_keeps_the_last_spare_tile_reachable() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let engine = Engine::new().unwrap();
+        let mut panel = create(&engine).unwrap();
+        let screen = place_test_panel(&mut panel, 365);
+        panel.tiles = vec![Tile::Wifi, Tile::Bluetooth, Tile::Mute, Tile::Hdr, Tile::DarkMode, Tile::Snip, Tile::PowerMode];
+        panel.hdr = Some(false);
+        panel.layout();
+        let normal_scale = panel.s;
+
+        panel.toggle_editing();
+        assert!(panel.fitted && panel.edit_anim.is_none());
+        assert!(panel.stage.panel().top >= screen.top);
+        let r = panel.rect(Hit::Spare(panel.spares().len() - 1));
+        assert_eq!(panel.hit((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), Some(Hit::Spare(panel.spares().len() - 1)));
+        assert!(r.bottom <= (panel.stage.panel().bottom - panel.stage.panel().top) as f32);
+        panel.paint().unwrap();
+
+        panel.toggle_editing();
+        assert_eq!(panel.s, normal_scale);
+        let _ = unsafe { DestroyWindow(panel.hwnd) };
+    }
+
+    fn place_test_panel(panel: &mut Quick, height: i32) -> RECT {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let monitor = unsafe { MonitorFromRect(&RECT::default(), MONITOR_DEFAULTTONEAREST) };
+        assert!(unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool());
+        let screen = mi.rcMonitor;
+        let x = (screen.left + screen.right) / 2;
+        panel.dock_top = (screen.top + height).min(screen.bottom);
+        panel.zone = RECT { left: x - 10, top: panel.dock_top, right: x + 10, bottom: panel.dock_top + 20 };
+        panel.from = panel.zone;
+        panel.open = true;
+        screen
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop compositor"]
+    fn the_power_mode_tile_draws_and_opens_its_picker() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let engine = Engine::new().unwrap();
+        let mut panel = create(&engine).unwrap();
+        place_test_panel(&mut panel, 800);
+        panel.tiles = vec![Tile::Wifi, Tile::PowerMode, Tile::Mute];
+        panel.layout();
+        for mode in Mode::ALL {
+            panel.power_mode = Some(ConfiguredMode { supply: Supply::PluggedIn, mode });
+            panel.paint().unwrap();
+        }
+        let r = panel.rect(Hit::Tile(1));
+        let (x, y) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        assert_eq!(panel.on_click(x, y, false), Some(POWER_MODE));
+        assert_eq!(panel.on_click(x, y, true), Some(Tile::PowerMode.page()));
+        assert!(!panel.spares().contains(&Tile::PowerMode));
+        panel.tiles.remove(1);
+        assert!(panel.spares().contains(&Tile::PowerMode));
+        let _ = unsafe { DestroyWindow(panel.hwnd) };
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop compositor"]
+    fn hdr_support_controls_the_grid_without_forgetting_the_saved_tile() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let engine = Engine::new().unwrap();
+        let mut panel = create(&engine).unwrap();
+        panel.open = true;
+        panel.tiles = vec![Tile::Wifi, Tile::Hdr, Tile::PowerMode];
+        panel.hdr = None;
+        assert_eq!(panel.visible_tiles().collect::<Vec<_>>(), [(0, Tile::Wifi), (2, Tile::PowerMode)]);
+        let r = panel.rect(Hit::Tile(2));
+        assert_eq!(panel.hit((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), Some(Hit::Tile(2)));
+        panel.hdr = Some(false);
+        assert!(panel.visible_tiles().any(|(_, tile)| tile == Tile::Hdr));
+        panel.tiles.remove(1);
+        assert!(panel.spares().contains(&Tile::Hdr));
+        panel.hdr = None;
+        assert!(!panel.spares().contains(&Tile::Hdr));
+        let _ = unsafe { DestroyWindow(panel.hwnd) };
+    }
+}
+
+fn power_mode_menu() {
+    use crate::menu::Entry;
+    use crate::power::Mode;
+    let Some(current) = ConfiguredMode::read() else {
+        close();
+        crate::tiles::open_page(Tile::PowerMode.page());
+        return;
+    };
+    let Some((engine, hwnd, button, panel)) = with(|c| {
+        let i = c.tiles.iter().position(|&tile| tile == Tile::PowerMode)?;
+        let r = c.rect(Hit::Tile(i));
+        let p = c.stage.panel();
+        let button = RECT { left: p.left + r.left as i32, top: p.top + r.top as i32, right: p.left + r.right as i32, bottom: p.top + r.bottom as i32 };
+        Some((c.gfx.engine(), c.hwnd, button, p))
+    }).flatten() else { return };
+    if crate::menu::just_closed_by_press_in(button) {
+        return;
+    }
+    with(|c| {
+        c.menu_up = true;
+        c.hover = None;
+        c.power_mode = Some(current);
+        c.draw();
+    });
+    let mut entries = vec![Entry::Label(format!("Power mode · {}", current.supply.label()))];
+    entries.extend(Mode::ALL.iter().enumerate().map(|(i, &mode)| Entry::tick(i + 1, mode.label(), mode == current.mode)));
+    let picked = crate::menu::drop_down(&engine, hwnd, entries, button, 220.0);
+    if let Some(mode) = picked.and_then(|id| id.checked_sub(1)).and_then(|i| Mode::ALL.get(i).copied())
+        && mode != current.mode && !current.supply.set_mode(mode)
+    {
+        unsafe {
+            MessageBoxW(hwnd, w!("Windows didn't apply that power mode. Check System > Power & battery."), w!("Harbor Dock"), MB_OK | MB_ICONWARNING);
+        }
+    }
+    with(|c| {
+        c.menu_up = false;
+        c.power_mode = ConfiguredMode::read();
+        c.draw();
+    });
+    let outside = crate::menu::last_press_outside().is_some_and(|p| p.x < panel.left || p.x >= panel.right || p.y < panel.top || p.y >= panel.bottom);
+    if picked.is_none() && outside {
+        close();
+    } else {
+        unsafe { let _ = SetForegroundWindow(hwnd); }
+        crate::menu::raise_all();
+    }
+}
 
 /// The power button was clicked: its menu grows out of it, and Sign out, Restart and Shut down
 /// ask once more. Quick Settings stays open behind the menu, and goes once something is chosen
@@ -1712,6 +1932,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 match with(|c| c.on_click(x, y, msg == WM_RBUTTONUP)) {
                     Some(Some(POWER)) => power_menu(),
+                    Some(Some(POWER_MODE)) => power_mode_menu(),
                     Some(Some(SPEAKERS)) => device_menu(false),
                     Some(Some(MICS)) => device_menu(true),
                     Some(Some(uri)) => {
@@ -1753,6 +1974,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_TIMER if wp.0 == TIMER_POLL => {
                 // The sound may have been changed elsewhere (keyboard keys, the dock's wheel).
                 with(|c| {
+                    if c.drag.is_none() && c.sliding.is_none() && !c.menu_up {
+                        let hdr = crate::tiles::hdr();
+                        if hdr != c.hdr {
+                            let visibility_changed = hdr.is_some() != c.hdr.is_some();
+                            c.hdr = hdr;
+                            if visibility_changed {
+                                c.hover = None;
+                                c.reshape();
+                            }
+                            c.draw();
+                        }
+                    }
+                    let mode = ConfiguredMode::read();
+                    if mode != c.power_mode {
+                        c.power_mode = mode;
+                        c.draw();
+                    }
                     let v = crate::status::volume();
                     if v != c.volume && c.sliding.is_none() {
                         c.volume = v;

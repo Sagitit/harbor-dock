@@ -180,31 +180,51 @@ fn read_clipboard() -> Option<String> {
 /// Puts `s` on the clipboard.
 /// True if it worked (another program may be holding the clipboard).
 pub fn set_clipboard(owner: windows::Win32::Foundation::HWND, s: &str) -> bool {
-    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    write_clipboard(owner, s, None)
+}
+
+/// Puts a support report on the current clipboard, excluding it from Windows history and sync.
+pub fn set_local_clipboard(owner: windows::Win32::Foundation::HWND, s: &str) -> bool {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use windows::core::w;
+    let exclude = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    exclude != 0 && write_clipboard(owner, s, Some(exclude))
+}
+
+fn write_clipboard(owner: windows::Win32::Foundation::HWND, s: &str, exclude: Option<u32>) -> bool {
     use windows::Win32::System::DataExchange::*;
-    use windows::Win32::System::Memory::*;
     let wide: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     unsafe {
         if OpenClipboard(owner).is_err() {
             return false;
         }
-        let mut done = false;
-        let _ = EmptyClipboard();
-        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            let p = GlobalLock(g) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                let _ = GlobalUnlock(g);
-                // The clipboard owns it now.
-                if SetClipboardData(13, HANDLE(g.0)).is_err() {
-                    let _ = GlobalFree(g);
-                } else {
-                    done = true;
-                }
-            }
-        }
+        // Set the exclusion marker first so failure cannot expose the report to sync.
+        let done = EmptyClipboard().is_ok()
+            && exclude.is_none_or(|format| put_clipboard_data(format, &[0u8]))
+            && put_clipboard_data(13 /* CF_UNICODETEXT */, &wide);
         let _ = CloseClipboard();
         done
+    }
+}
+
+/// The caller has opened the clipboard. Windows takes ownership of a successful allocation.
+fn put_clipboard_data<T: Copy>(format: u32, data: &[T]) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::*;
+    let bytes = std::mem::size_of_val(data);
+    unsafe {
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else { return false };
+        let p = GlobalLock(mem).cast::<u8>();
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), p, bytes);
+            let _ = GlobalUnlock(mem);
+            if SetClipboardData(format, HANDLE(mem.0)).is_ok() {
+                return true;
+            }
+        }
+        let _ = GlobalFree(mem);
+        false
     }
 }
 

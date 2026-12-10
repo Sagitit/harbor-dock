@@ -13,6 +13,7 @@
 mod apps;
 mod audio;
 mod config;
+mod diagnostics;
 mod dock;
 mod gfx;
 mod health;

@@ -211,6 +211,51 @@ fn class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+fn is_explorer(exe: &str) -> bool {
+    exe.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+}
+
+const FILE_OPERATION_CLASS: &str = "OperationStatusWindow";
+
+fn app_window_class(exe: &str, class: &str) -> bool {
+    if is_explorer(exe) {
+        // Keep regular folder windows and real transfers in Explorer's previews.
+        return matches!(class, "CabinetWClass" | "ExploreWClass" | FILE_OPERATION_CLASS);
+    }
+    !matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow")
+}
+
+pub fn is_explorer_transfer(hwnd: HWND) -> bool {
+    class_name(hwnd) == FILE_OPERATION_CLASS && is_explorer(&window_exe(hwnd))
+}
+
+pub fn can_restore_from_tray(path: &str) -> bool {
+    // The shell runs even with no folder windows open. In that case, launch Explorer normally.
+    path.to_ascii_lowercase().ends_with(".exe") && !is_explorer(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_groups_folders_and_transfers_but_ignores_shell_helpers() {
+        let explorer = r"C:\WINDOWS\Explorer.EXE";
+        assert!(app_window_class(explorer, "CabinetWClass"));
+        assert!(app_window_class(explorer, "ExploreWClass"));
+        assert!(!app_window_class(explorer, "MS_WebcheckMonitor"));
+        assert!(app_window_class(explorer, "OperationStatusWindow"));
+        assert!(app_window_class(r"C:\Apps\Chat.exe", "ChatWindow"));
+    }
+
+    #[test]
+    fn explorer_does_not_restore_hidden_shell_windows() {
+        assert!(!can_restore_from_tray(r"C:\Windows\Explorer.EXE"));
+        assert!(can_restore_from_tray(r"C:\Apps\Chat.EXE"));
+        assert!(!can_restore_from_tray(r"C:\Apps\Chat.lnk"));
+    }
+}
+
 fn window_aumid(hwnd: HWND) -> Option<String> {
     unsafe {
         let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
@@ -282,10 +327,7 @@ fn is_app_window(hwnd: HWND, own_pid: u32) -> bool {
         if pid == own_pid && class_name(hwnd) != "HarborDockSettings" {
             return false;
         }
-        !matches!(
-            class_name(hwnd).as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
-        )
+        true
     }
 }
 
@@ -376,6 +418,9 @@ impl WindowScanner {
                     info = self.proc_cached(app_pid);
                     seen_pids.push(app_pid);
                 }
+            }
+            if !app_window_class(&info.exe, &class_name(hwnd)) {
+                continue;
             }
             let prop_aumid = window_aumid(hwnd);
             let packaged = info.packaged_aumid.is_some();

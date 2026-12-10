@@ -7,6 +7,7 @@ use crate::gfx::{Gfx, IconShape, IconStyle, color, ms, v2, v3};
 use crate::preview::{Preview, PreviewClick};
 use std::collections::HashMap;
 use std::rc::Rc;
+use windows::Foundation::Numerics::Vector3;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -151,6 +152,7 @@ pub struct Item {
     windows: Vec<HWND>,
     slot: ContainerVisual,
     sprite: SpriteVisual,
+    sprite_rest: Vector3,
     /// The running-app mark: a group of up to three dots or bars (`marks`), one per window.
     dot: ContainerVisual,
     marks: Vec<SpriteVisual>,
@@ -668,6 +670,7 @@ impl Dock {
         slot.SetCenterPoint(v3(m.base / 2.0, m.base, 0.0))?;
         let sprite = c.CreateSpriteVisual()?;
         sprite.SetSize(v2(m.base, m.base))?;
+        let mut sprite_rest = v3(0.0, 0.0, 0.0);
         if let Some(surface) = self.icon_surface(&spec.icon_paths) {
             sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
             // A picture with a margin for its shadows (soft 3D) overhangs the icon's spot by it.
@@ -677,9 +680,10 @@ impl Dock {
                 let k = size / px;
                 let over = m.base * (k - 1.0) / 2.0;
                 sprite.SetSize(v2(m.base * k, m.base * k))?;
-                sprite.SetOffset(v3(-over, -over, 0.0))?;
+                sprite_rest = v3(-over, -over, 0.0);
             }
         }
+        sprite.SetOffset(sprite_rest)?;
         slot.Children()?.InsertAtTop(&sprite)?;
         // The running-app mark: up to three dots (or bars), one per open window, centred under
         // the icon (see `layout_marks`). The group sits at the icon's centre line.
@@ -733,6 +737,7 @@ impl Dock {
             windows: Vec::new(),
             slot,
             sprite,
+            sprite_rest,
             dot,
             marks,
             mark_count: 0,
@@ -2327,12 +2332,13 @@ impl Dock {
     /// Click behaviour, like the macOS dock / Windows taskbar:
     /// not running: launch; in front: minimize (or cycle its windows); otherwise bring to front.
     fn activate_or_launch(&mut self, i: usize) {
-        let windows = self.items[i].windows.clone();
+        // Transfers can be opened from a preview. The main click switches to or opens a folder.
+        let windows: Vec<_> = self.items[i].windows.iter().copied().filter(|&hwnd| !apps::is_explorer_transfer(hwnd)).collect();
         if windows.is_empty() {
             // Running with only a tray icon (its window closed to the tray): open it from
             // there, instead of starting a second copy.
             let exe = self.items[i].launch.clone();
-            if exe.to_ascii_lowercase().ends_with(".exe") && apps::is_running(&exe) {
+            if apps::can_restore_from_tray(&exe) && apps::is_running(&exe) {
                 let mut at = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut at);
@@ -2412,30 +2418,8 @@ impl Dock {
         if !self.cfg.bounces() {
             return;
         }
-        let m = self.metrics();
-        let c = &self.gfx.compositor;
-        let run = || -> Result<()> {
-            let sprite = &self.items[i].sprite;
-            let (frames, total) = crate::motion::bounce_path(m.base);
-            let linear = c.CreateLinearEasingFunction()?;
-            // From where the picture rests (it may overhang its spot: see make_item); it
-            // squashes towards its bottom middle, where it lands.
-            let o = sprite.Offset()?;
-            let size = sprite.Size()?;
-            sprite.SetCenterPoint(v3(size.X / 2.0, size.Y, 0.0))?;
-            let up = c.CreateVector3KeyFrameAnimation()?;
-            let squash = c.CreateVector3KeyFrameAnimation()?;
-            for &(t, y, sx, sy) in &frames {
-                up.InsertKeyFrameWithEasingFunction(t, v3(o.X, o.Y + y, o.Z), &linear)?;
-                squash.InsertKeyFrameWithEasingFunction(t, v3(sx, sy, 1.0), &linear)?;
-            }
-            for (prop, a) in [("Offset", &up), ("Scale", &squash)] {
-                a.SetDuration(ms(total.round() as u32))?;
-                sprite.StartAnimation(&HSTRING::from(prop), a)?;
-            }
-            Ok(())
-        };
-        let _ = run();
+        let it = &self.items[i];
+        let _ = start_bounce(&self.gfx.compositor, &it.sprite, self.metrics().base, it.sprite_rest);
     }
 
     // ---------------------------------------------------------------- menu & settings
@@ -2853,6 +2837,72 @@ impl Dock {
         unsafe {
             let _ = PostMessageW(ctl, WM_APP_SYNC_DOCKS, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+fn start_bounce(c: &Compositor, sprite: &SpriteVisual, base: f32, rest: Vector3) -> Result<()> {
+    let offset = HSTRING::from("Offset");
+    // Repeated launches can reuse the bounce already playing on this icon.
+    if sprite.TryGetAnimationController(&offset).and_then(|a| a.Progress()).is_ok_and(|p| p < 1.0) {
+        return Ok(());
+    }
+    let (frames, total) = crate::motion::bounce_path(base);
+    let linear = c.CreateLinearEasingFunction()?;
+    // Keep the original resting position even if a previous animation moved the sprite.
+    let size = sprite.Size()?;
+    sprite.SetCenterPoint(v3(size.X / 2.0, size.Y, 0.0))?;
+    let up = c.CreateVector3KeyFrameAnimation()?;
+    let squash = c.CreateVector3KeyFrameAnimation()?;
+    for &(t, y, sx, sy) in &frames {
+        up.InsertKeyFrameWithEasingFunction(t, v3(rest.X, rest.Y + y, rest.Z), &linear)?;
+        squash.InsertKeyFrameWithEasingFunction(t, v3(sx, sy, 1.0), &linear)?;
+    }
+    for (prop, a) in [(offset, &up), (HSTRING::from("Scale"), &squash)] {
+        a.SetDuration(ms(total.round() as u32))?;
+        a.SetStopBehavior(AnimationStopBehavior::SetToFinalValue)?;
+        sprite.StartAnimation(&prop, a)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod bounce_tests {
+    use super::*;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows::Win32::System::WinRT::*;
+
+    #[test]
+    #[ignore = "requires a Windows desktop compositor"]
+    fn rapid_launches_keep_the_current_bounce() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let _queue = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+        }.unwrap();
+        let c = Compositor::new().unwrap();
+        let sprite = c.CreateSpriteVisual().unwrap();
+        sprite.SetSize(v2(54.0, 54.0)).unwrap();
+        let rest = v3(-4.0, -4.0, 0.0);
+        sprite.SetOffset(rest).unwrap();
+        let prop = HSTRING::from("Offset");
+
+        start_bounce(&c, &sprite, 46.0, rest).unwrap();
+        let first = sprite.TryGetAnimationController(&prop).unwrap();
+        first.Pause().unwrap();
+        first.SetProgress(0.25).unwrap();
+        for _ in 0..12 {
+            start_bounce(&c, &sprite, 46.0, rest).unwrap();
+            assert_eq!(sprite.TryGetAnimationController(&prop).unwrap(), first);
+        }
+
+        first.SetProgress(1.0).unwrap();
+        start_bounce(&c, &sprite, 46.0, rest).unwrap();
+        assert_ne!(sprite.TryGetAnimationController(&prop).unwrap(), first);
+        sprite.StopAnimation(&prop).unwrap();
+        assert_eq!(sprite.Offset().unwrap(), rest);
     }
 }
 

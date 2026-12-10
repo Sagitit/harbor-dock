@@ -4,11 +4,142 @@
 //! These are Windows' ordinary, polite requests: an app with unsaved work can still stop a
 //! restart or shutdown, and Windows shows its usual screen for that. Nothing is forced.
 
+use std::sync::LazyLock;
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::*;
-use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState};
 use windows::Win32::System::Shutdown::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{GUID, s, w};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    Efficiency,
+    Balanced,
+    Performance,
+}
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::Efficiency, Self::Balanced, Self::Performance];
+
+    fn guid(self) -> GUID {
+        match self {
+            Self::Efficiency => GUID::from_u128(0x961CC777_2547_4F9D_8174_7D86181B8A7A),
+            Self::Balanced => GUID::zeroed(),
+            Self::Performance => GUID::from_u128(0xDED574B5_45A0_4F42_8737_46345C09C238),
+        }
+    }
+
+    fn from_guid(guid: GUID) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.guid() == guid)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Efficiency => "Best power efficiency",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Best performance",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Efficiency => "Efficiency",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+        }
+    }
+
+    pub fn color(self) -> (u8, u8, u8) {
+        match self {
+            Self::Efficiency => (23, 105, 66),
+            Self::Balanced => (34, 87, 159),
+            Self::Performance => (150, 67, 20),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Supply {
+    PluggedIn,
+    Battery,
+}
+
+impl Supply {
+    fn from_line_status(status: u8) -> Option<Self> {
+        match status {
+            0 => Some(Self::Battery),
+            1 => Some(Self::PluggedIn),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PluggedIn => "Plugged in",
+            Self::Battery => "On battery",
+        }
+    }
+
+    fn read_mode(self) -> Option<Mode> {
+        let api = MODE_API.as_ref()?;
+        let read = match self {
+            Self::PluggedIn => api.read_ac,
+            Self::Battery => api.read_dc,
+        };
+        let mut guid = GUID::zeroed();
+        if unsafe { read(&mut guid) } != ERROR_SUCCESS.0 {
+            return None;
+        }
+        Mode::from_guid(guid)
+    }
+
+    pub fn set_mode(self, mode: Mode) -> bool {
+        let Some(api) = MODE_API.as_ref() else { return false };
+        let set = match self {
+            Self::PluggedIn => api.set_ac,
+            Self::Battery => api.set_dc,
+        };
+        (unsafe { set(&mode.guid()) }) == ERROR_SUCCESS.0 && self.read_mode() == Some(mode)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfiguredMode {
+    pub supply: Supply,
+    pub mode: Mode,
+}
+
+impl ConfiguredMode {
+    pub fn read() -> Option<Self> {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
+        let supply = Supply::from_line_status(status.ACLineStatus)?;
+        Some(Self { supply, mode: supply.read_mode()? })
+    }
+}
+
+type ReadMode = unsafe extern "system" fn(*mut GUID) -> u32;
+type SetMode = unsafe extern "system" fn(*const GUID) -> u32;
+
+struct PowerModeApi {
+    read_ac: ReadMode,
+    read_dc: ReadMode,
+    set_ac: SetMode,
+    set_dc: SetMode,
+}
+
+// Keep powrprof loaded for the life of these pointers. Older builds can still run the dock.
+static MODE_API: LazyLock<Option<PowerModeApi>> = LazyLock::new(|| unsafe {
+    let module = LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+    Some(PowerModeApi {
+        read_ac: std::mem::transmute::<_, ReadMode>(GetProcAddress(module, s!("PowerGetUserConfiguredACPowerMode"))?),
+        read_dc: std::mem::transmute::<_, ReadMode>(GetProcAddress(module, s!("PowerGetUserConfiguredDCPowerMode"))?),
+        set_ac: std::mem::transmute::<_, SetMode>(GetProcAddress(module, s!("PowerSetUserConfiguredACPowerMode"))?),
+        set_dc: std::mem::transmute::<_, SetMode>(GetProcAddress(module, s!("PowerSetUserConfiguredDCPowerMode"))?),
+    })
+});
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -120,6 +251,22 @@ unsafe fn allow_shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_modes_use_distinct_labels_and_colors() {
+        let [efficiency, balanced, performance] = Mode::ALL;
+        assert_eq!(balanced.guid(), GUID::zeroed());
+        assert_ne!(efficiency.color(), balanced.color());
+        assert_ne!(efficiency.color(), performance.color());
+        assert_ne!(balanced.color(), performance.color());
+        for mode in Mode::ALL {
+            assert_eq!(Mode::from_guid(mode.guid()), Some(mode));
+        }
+        assert_eq!(Mode::from_guid(GUID::from_u128(1)), None);
+        assert_eq!(Supply::from_line_status(0), Some(Supply::Battery));
+        assert_eq!(Supply::from_line_status(1), Some(Supply::PluggedIn));
+        assert_eq!(Supply::from_line_status(255), None);
+    }
 
     #[test]
     fn only_the_ones_that_close_your_apps_ask_first() {

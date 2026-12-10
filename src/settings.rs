@@ -1187,6 +1187,24 @@ impl View<'_> {
                         ],
                     },
                     Section {
+                        header: Some("Diagnostics"),
+                        rows: {
+                            let (recording, has_report) = crate::diagnostics::status();
+                            vec![
+                                row(
+                                    "diagnostics_record", "\u{E9D9}", "Record diagnostics",
+                                    if recording { "Recording. Open Quick Settings to capture brightness details." }
+                                    else { "Opt in to a local support log. It is cleared when Harbor Dock quits." },
+                                    Button(if recording { "Stop" } else { "Start" }),
+                                ),
+                                Row {
+                                    enabled: has_report,
+                                    ..row("diagnostics_copy", "\u{E8C8}", "Copy support log", "Review the report before sharing it.", Button("Copy"))
+                                },
+                            ]
+                        },
+                    },
+                    Section {
                         header: Some("More"),
                         rows: vec![
                             row("setup", "\u{E8FC}", "Run setup again", "The short guide from the first start: look, taskbar and extras", Button("Open")),
@@ -2725,6 +2743,21 @@ fn run(hwnd: HWND, action: Action) {
         Action::Button("open_file") => crate::apps::launch(&crate::apps::system_program("notepad.exe"), &format!("\"{}\"", crate::config::config_path().display())),
         Action::Button("setup") => crate::open_setup(),
         Action::Button("check_update") => crate::update::check_now(),
+        Action::Button("diagnostics_record") => {
+            crate::diagnostics::toggle();
+            with(|s| s.draw());
+        }
+        Action::Button("diagnostics_copy") => {
+            if let Some(report) = crate::diagnostics::report() {
+                let copied = crate::textedit::set_local_clipboard(hwnd, &report);
+                let (message, flags) = if copied {
+                    (w!("Support log copied. Review it before sharing."), MB_OK | MB_ICONINFORMATION)
+                } else {
+                    (w!("Couldn't copy the support log. Try again when the clipboard is free."), MB_OK | MB_ICONWARNING)
+                };
+                unsafe { MessageBoxW(hwnd, message, w!("Harbor Dock Diagnostics"), flags) };
+            }
+        }
         Action::Button("quit") => unsafe { PostQuitMessage(0) },
         Action::Button("reset") => {
             with(|s| {
@@ -2887,7 +2920,7 @@ mod tests {
         "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
         "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",
         "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "battery_hub_hidden", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "widgets_tips",
-        "widgets_tips2", "about", "auto_update", "check_update", "setup", "open_file", "quit",
+        "widgets_tips2", "about", "auto_update", "check_update", "diagnostics_record", "diagnostics_copy", "setup", "open_file", "quit",
     ];
 
     fn liquid() -> Config {
