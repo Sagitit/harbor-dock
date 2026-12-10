@@ -197,6 +197,12 @@ $env:CARGO_TARGET_DIR = "C:\hd-build"
 cargo build --release
 ```
 
+## Code signing policy
+
+Harbor Dock's current releases are unsigned. The project is applying for free code signing through the SignPath Foundation. [Sagitit](https://github.com/Sagitit) maintains the repository, reviews changes, and approves releases. The [Windows build](https://github.com/Sagitit/harbor-dock/actions/workflows/windows-build.yml) produces installer artifacts from this repository for signing.
+
+See the [privacy policy](PRIVACY.md) for the app's network requests and optional support diagnostics.
+
 ## Known limits
 
 - The dock sits on the bottom edge only.
