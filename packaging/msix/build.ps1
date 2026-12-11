@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)] [string] $Publisher,
     [Parameter(Mandatory)] [string] $PublisherDisplayName,
     [Parameter(Mandatory)] [string] $MakeAppx,
-    [ValidateNotNullOrEmpty()] [string] $AppDisplayName = 'Harbor Dock'
+    [ValidateNotNullOrEmpty()] [string] $AppDisplayName = 'Not Another Dock'
 )
 
 $ErrorActionPreference = 'Stop'

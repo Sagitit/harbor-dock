@@ -253,9 +253,9 @@ impl Recording {
     fn report(&self) -> Option<String> {
         self.started?;
         let build = self.windows_build.map_or_else(|| "unavailable".to_string(), |n| n.to_string());
-        let mut text = format!("Harbor Dock {} support log\r\nWindows build {build}\r\n\r\n", env!("CARGO_PKG_VERSION"));
+        let mut text = format!("Not Another Dock {} support log\r\nWindows build {build}\r\n\r\n", env!("CARGO_PKG_VERSION"));
         if self.events.is_empty() {
-            text.push_str("Reproduce the issue in Harbor Dock while recording to collect app diagnostics.\r\n");
+            text.push_str("Reproduce the issue in Not Another Dock while recording to collect app diagnostics.\r\n");
         } else {
             for line in &self.events {
                 text.push_str(line);

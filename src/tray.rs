@@ -1,7 +1,7 @@
 //! The notification area ("system tray"): the little icons apps keep next to the clock.
 //!
 //! Apps add, change and remove their icons by sending messages to the taskbar's window
-//! ("Shell_TrayWnd"). Harbor Dock opens a hidden window of its own with that name, placed in
+//! ("Shell_TrayWnd"). Not Another Dock opens a hidden window of its own with that name, placed in
 //! front of Windows' one so apps find it first. It keeps a copy of every icon for the dock
 //! to draw, and passes each message on to Windows' taskbar, so nothing changes for it.
 //! Clicking an icon in the dock sends the app the same messages the taskbar would.
@@ -135,7 +135,7 @@ pub fn start(notify: HWND, msg: u32) {
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("Shell_TrayWnd"),
-            w!("Harbor Dock notification area"),
+            w!("Not Another Dock notification area"),
             WS_POPUP,
             0,
             0,
@@ -1071,7 +1071,7 @@ pub(crate) unsafe fn icon_raw(icon: HICON) -> Option<(Vec<u8>, u32, u32)> {
     }
 }
 
-/// Shows Harbor Dock's own icon (number `uid`) next to the clock rather than among the hidden
+/// Shows Not Another Dock's own icon (number `uid`) next to the clock rather than among the hidden
 /// icons, in Windows' list (as if you had dragged it there). False if Windows hasn't listed the
 /// icon yet (it does a moment after the icon first appears).
 pub fn promote_own(uid: u32) -> bool {

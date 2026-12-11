@@ -1,4 +1,4 @@
-//! Harbor Dock: a lightweight macOS/GNOME-style dock for Windows.
+//! Not Another Dock: a lightweight macOS/GNOME-style dock for Windows.
 //!
 //! Design for efficiency: the dock does nothing until something happens. Window changes arrive
 //! as system events, config changes as file-system notifications, and all animation runs on
@@ -78,7 +78,7 @@ const WM_APP_OPEN_SETUP: u32 = WM_APP + 21;
 const WM_APP_SNAP_READY: u32 = WM_APP + 22;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// "Restart Harbor Dock" was picked: on the way out, start a fresh copy.
+/// "Restart Not Another Dock" was picked: on the way out, start a fresh copy.
 pub static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A smart-hide check is already scheduled (so window moves don't keep postponing it).
 static SMART_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -118,7 +118,7 @@ fn controller() -> HWND {
     HWND(CONTROLLER_HWND.load(Ordering::Relaxed) as *mut _)
 }
 
-/// Has the docks look again at which apps are open soon (Harbor Dock's own windows, like
+/// Has the docks look again at which apps are open soon (Not Another Dock's own windows, like
 /// Settings, don't raise the window events that usually do it).
 pub fn refresh_soon() {
     let c = controller();
@@ -132,11 +132,11 @@ pub fn refresh_soon() {
 /// Posted to the controller by the minimize-button watcher (from its own thread): the minimize
 /// button of the window in WPARAM is held down, and no cover is waiting over it.
 pub const WM_APP_PREMIN_PRESSED: u32 = WM_APP + 23;
-/// Sent to the controller window: a click on Harbor Dock's own tray icon.
+/// Sent to the controller window: a click on Not Another Dock's own tray icon.
 const WM_APP_OWN_TRAY: u32 = WM_APP + 24;
 /// Posted to the controller window: open the dock's menu for a click on that icon.
 const WM_APP_TRAY_MENU: u32 = WM_APP + 25;
-/// Controller timer: put Harbor Dock's own tray icon next to the clock, the first time.
+/// Controller timer: put Not Another Dock's own tray icon next to the clock, the first time.
 const TIMER_OWN_TRAY: usize = 40;
 /// Controller timer: look over the dock's drawing every few seconds (see `health`).
 const TIMER_HEALTH: usize = 41;
@@ -645,7 +645,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         install::WM_APP_QUIT => unsafe {
-            // A newer copy is being installed, or Harbor Dock uninstalled: end the usual way
+            // A newer copy is being installed, or Not Another Dock uninstalled: end the usual way
             // (the taskbar comes back).
             PostQuitMessage(0);
             LRESULT(0)
@@ -677,7 +677,7 @@ extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => unsafe {
             // Explorer restarted and brought a fresh taskbar: hide it again once it's settled.
             SetTimer(hwnd, TIMER_TASKBAR, 500, None);
-            // And put Harbor Dock's own icon back in its tray.
+            // And put Not Another Dock's own icon back in its tray.
             trayicon::add(hwnd, WM_APP_OWN_TRAY);
             LRESULT(0)
         },
@@ -831,7 +831,7 @@ fn create_dock(engine: &Rc<gfx::Engine>, mon: HMONITOR) -> Option<Dock> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
             w!("HarborDockWindow"),
-            w!("Harbor Dock"),
+            w!("Not Another Dock"),
             WS_POPUP,
             0,
             0,
@@ -950,7 +950,7 @@ fn watch_config(hwnd_raw: isize) {
 
 fn fatal(msg: &str) -> ! {
     unsafe {
-        MessageBoxW(HWND::default(), &HSTRING::from(msg), w!("Harbor Dock"), MB_ICONERROR);
+        MessageBoxW(HWND::default(), &HSTRING::from(msg), w!("Not Another Dock"), MB_ICONERROR);
     }
     std::process::exit(1);
 }
@@ -1026,7 +1026,7 @@ fn main() {
         let ctl = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             w!("HarborDockController"),
-            w!("Harbor Dock Controller"),
+            w!("Not Another Dock Controller"),
             WS_POPUP,
             0,
             0,
@@ -1037,7 +1037,7 @@ fn main() {
             HINSTANCE(instance.0),
             None,
         )
-        .unwrap_or_else(|e| fatal(&format!("Could not start Harbor Dock.\n\n{e}")));
+        .unwrap_or_else(|e| fatal(&format!("Could not start Not Another Dock.\n\n{e}")));
         CONTROLLER_HWND.store(ctl.0 as isize, Ordering::Relaxed);
         media::start(ctl);
 
@@ -1061,7 +1061,7 @@ fn main() {
         }
         // The apps' jump lists, read ahead in the background for the dock's menus.
         jumplist::warm();
-        // Harbor Dock's own tray icon: click it for Settings.
+        // Not Another Dock's own tray icon: click it for Settings.
         trayicon::add(ctl, WM_APP_OWN_TRAY);
         if !config::config_dir().join("tray-icon-placed").exists() {
             SetTimer(ctl, TIMER_OWN_TRAY, 1500, None);
@@ -1072,7 +1072,7 @@ fn main() {
         sync_docks();
         // No dock could be made: not without a taskbar too (and try again).
         keep_a_dock();
-        health::log(&format!("Harbor Dock {} started", env!("CARGO_PKG_VERSION")));
+        health::log(&format!("Not Another Dock {} started", env!("CARGO_PKG_VERSION")));
         // Remember which compositor is running now, then check every few seconds.
         let _ = health::dwm_restarted();
         SetTimer(ctl, TIMER_HEALTH, HEALTH_EVERY_MS, None);
@@ -1087,7 +1087,7 @@ fn main() {
         if want_settings {
             let _ = PostMessageW(ctl, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
         }
-        // The first time Harbor Dock starts: a short guide to set it up.
+        // The first time Not Another Dock starts: a short guide to set it up.
         if want_setup || !setup::done() {
             let _ = PostMessageW(ctl, WM_APP_OPEN_SETUP, WPARAM(0), LPARAM(0));
         }

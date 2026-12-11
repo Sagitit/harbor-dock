@@ -17,7 +17,7 @@ pub const WM_APP_QUIT: u32 = WM_APP + 26;
 
 const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\HarborDock");
 
-/// Where it's installed: %LOCALAPPDATA%\Programs\Harbor Dock.
+/// Where it's installed: %LOCALAPPDATA%\Programs\Not Another Dock.
 fn install_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("Harbor Dock"))
 }
@@ -70,7 +70,7 @@ fn remember_declined(exe: &Path) {
 }
 
 fn ask(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    unsafe { MessageBoxW(HWND::default(), &HSTRING::from(text), w!("Harbor Dock"), flags | MB_SETFOREGROUND) }
+    unsafe { MessageBoxW(HWND::default(), &HSTRING::from(text), w!("Not Another Dock"), flags | MB_SETFOREGROUND) }
 }
 
 /// Runs first, before anything else starts. Installs, updates or uninstalls when that's what's
@@ -111,7 +111,7 @@ pub fn handle_start() -> bool {
         Choice::Done => {
             let args: Vec<String> = std::env::args().skip(1).collect();
             if std::process::Command::new(&target).args(args).spawn().is_err() {
-                ask("Harbor Dock was installed, but couldn't be started. Start it from the Start menu.", MB_OK | MB_ICONWARNING);
+                ask("Not Another Dock was installed, but couldn't be started. Start it from the Start menu.", MB_OK | MB_ICONWARNING);
             }
             false
         }
@@ -128,12 +128,12 @@ fn offer_plainly(me: &Path, target: &Path, kind: Kind) -> Choice {
     let version = env!("CARGO_PKG_VERSION");
     let text = if kind == Kind::Update {
         format!(
-            "Update the installed Harbor Dock to version {version}?\n\n\
+            "Update the installed Not Another Dock to version {version}?\n\n\
              Yes: update it and start it\nNo: just run this copy, without installing\nCancel: do nothing"
         )
     } else {
         format!(
-            "Install Harbor Dock {version}?\n\n\
+            "Install Not Another Dock {version}?\n\n\
              It goes in your own apps folder (no admin needed), shows up in Start, and can be \
              uninstalled from Settings > Apps.\n\n\
              Yes: install it and start it\nNo: just run this copy, without installing\nCancel: do nothing"
@@ -146,7 +146,7 @@ fn offer_plainly(me: &Path, target: &Path, kind: Kind) -> Choice {
         } {
             Ok(()) => Choice::Done,
             Err(e) => {
-                ask(&format!("Harbor Dock couldn't be installed:\n{e}"), MB_OK | MB_ICONWARNING);
+                ask(&format!("Not Another Dock couldn't be installed:\n{e}"), MB_OK | MB_ICONWARNING);
                 Choice::Failed
             }
         },
@@ -213,9 +213,9 @@ fn install(me: &Path, target: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-const STILL_RUNNING: &str = "Harbor Dock is still running and couldn't be closed. Quit it (right-click the dock > Quit), then try again.";
+const STILL_RUNNING: &str = "Not Another Dock is still running and couldn't be closed. Quit it (right-click the dock > Quit), then try again.";
 
-/// Asks a running Harbor Dock to quit, and waits for it (ending it if it doesn't). Ok once no
+/// Asks a running Not Another Dock to quit, and waits for it (ending it if it doesn't). Ok once no
 /// other copy is running, with the program of the one it stopped, if any.
 fn stop_running() -> std::result::Result<Option<PathBuf>, ()> {
     unsafe {
@@ -238,8 +238,8 @@ fn stop_running() -> std::result::Result<Option<PathBuf>, ()> {
         let mut stopped = WaitForSingleObject(process, 6000) == WAIT_OBJECT_0;
         if stopped {
             crate::health::log("installer: the running copy quit");
-        } else if program.as_deref().is_some_and(is_harbor) {
-            // An older copy, from before the message: end it. Only ever Harbor Dock's own
+        } else if program.as_deref().is_some_and(is_dock_executable) {
+            // An older copy, from before the message: end it. Only ever Not Another Dock's own
             // program, never some other one with a window of that name.
             crate::health::log("installer: the running copy didn't quit: ending it");
             let _ = TerminateProcess(process, 0);
@@ -248,7 +248,7 @@ fn stop_running() -> std::result::Result<Option<PathBuf>, ()> {
             // doesn't start.
             crate::taskbar::ensure_visible();
         } else {
-            crate::health::log("installer: the running program didn't quit and isn't named Harbor Dock: leaving it");
+            crate::health::log("installer: the running program didn't quit and isn't named Not Another Dock: leaving it");
         }
         let _ = CloseHandle(process);
         if stopped { Ok(program) } else { Err(()) }
@@ -263,9 +263,12 @@ fn process_path(process: HANDLE) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
 }
 
-/// Is this Harbor Dock's program (by its file name, which has "harbor" in it)?
-fn is_harbor(program: &Path) -> bool {
-    program.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("harbor"))
+/// Recognizes the new portable download and the older executable names.
+fn is_dock_executable(program: &Path) -> bool {
+    program.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.eq_ignore_ascii_case("NotAnotherDock.exe") || name.to_lowercase().contains("harbor")
+    })
 }
 
 fn set_sz(key: HKEY, name: &str, value: &str) {
@@ -291,13 +294,13 @@ fn write_uninstall_entry(exe: &Path) {
         if RegCreateKeyExW(HKEY_CURRENT_USER, UNINSTALL_KEY, 0, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None) != ERROR_SUCCESS {
             return;
         }
-        set_sz(key, "DisplayName", "Harbor Dock");
+        set_sz(key, "DisplayName", "Not Another Dock");
         set_sz(key, "DisplayVersion", env!("CARGO_PKG_VERSION"));
         set_sz(key, "Publisher", "Sagitit");
         set_sz(key, "DisplayIcon", &format!("{exe_s},0"));
         set_sz(key, "InstallLocation", &dir);
         set_sz(key, "UninstallString", &format!("\"{exe_s}\" --uninstall"));
-        set_sz(key, "URLInfoAbout", "https://github.com/Sagitit/harbor-dock");
+        set_sz(key, "URLInfoAbout", "https://github.com/Sagitit/not-another-dock");
         set_dword(key, "NoModify", 1);
         set_dword(key, "NoRepair", 1);
         set_dword(key, "EstimatedSize", size_kb);
@@ -325,33 +328,33 @@ fn uninstall() {
 
 /// The uninstall with plain message boxes, for when the installer's window can't be shown.
 fn uninstall_plainly(later: &Arc<Mutex<Option<PathBuf>>>) -> Choice {
-    if ask("Uninstall Harbor Dock?", MB_YESNO | MB_ICONQUESTION) != IDYES {
+    if ask("Uninstall Not Another Dock?", MB_YESNO | MB_ICONQUESTION) != IDYES {
         return Choice::Cancel;
     }
-    let delete_settings = ask("Also delete your Harbor Dock settings?", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+    let delete_settings = ask("Also delete your Not Another Dock settings?", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
     match uninstall_work(delete_settings) {
         Ok(exe) => {
             if let Ok(mut l) = later.lock() {
                 *l = exe;
             }
-            ask("Harbor Dock was uninstalled.", MB_OK | MB_ICONINFORMATION);
+            ask("Not Another Dock was uninstalled.", MB_OK | MB_ICONINFORMATION);
             Choice::Done
         }
         Err(e) => {
-            ask(&format!("Harbor Dock couldn't be uninstalled:\n{e}"), MB_OK | MB_ICONWARNING);
+            ask(&format!("Not Another Dock couldn't be uninstalled:\n{e}"), MB_OK | MB_ICONWARNING);
             Choice::Failed
         }
     }
 }
 
-/// Takes Harbor Dock away. Some(the program) if it's this very copy, still to be deleted.
+/// Takes Not Another Dock away. Some(the program) if it's this very copy, still to be deleted.
 fn uninstall_work(delete_settings: bool) -> std::result::Result<Option<PathBuf>, String> {
     one_at_a_time();
     // Starting with Windows first, while the dock still runs: the service (if it was chosen)
     // needs the Windows prompt, and if that's turned down, everything stays as it is (the dock
     // too), to try again.
     if !crate::startup::remove_all() {
-        return Err("Harbor Dock starts with Windows as a service, and that couldn't be taken away (the Windows prompt was turned down?). Nothing was uninstalled: try again and choose Yes in the prompt.".into());
+        return Err("Not Another Dock starts with Windows as a service, and that couldn't be taken away (the Windows prompt was turned down?). Nothing was uninstalled: try again and choose Yes in the prompt.".into());
     }
     if stop_running().is_err() {
         return Err(STILL_RUNNING.into());
@@ -361,8 +364,10 @@ fn uninstall_work(delete_settings: bool) -> std::result::Result<Option<PathBuf>,
     // Whatever the running copy didn't put back on its way out.
     crate::taskbar::ensure_visible();
     crate::update::forget();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let _ = std::fs::remove_file(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Harbor Dock.lnk"));
+    if let Some(programs) = crate::dock::start_menu_directory() {
+        for name in [crate::dock::START_MENU_SHORTCUT, crate::dock::LEGACY_START_MENU_SHORTCUT] {
+            let _ = std::fs::remove_file(programs.join(name));
+        }
     }
     // The Settings > Apps entry goes once the program has (see `delete_after_exit`, if it's
     // this copy).
@@ -397,11 +402,11 @@ fn delete_after_exit(exe: &Path) {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
     if started.is_err() {
-        ask("Harbor Dock's program couldn't be removed. Uninstall it again from Settings > Apps.", MB_OK | MB_ICONWARNING);
+        ask("Not Another Dock's program couldn't be removed. Uninstall it again from Settings > Apps.", MB_OK | MB_ICONWARNING);
     }
 }
 
-/// Deletes the installed files: only Harbor Dock's own, and the folder only if that leaves it
+/// Deletes the installed files: only Not Another Dock's own, and the folder only if that leaves it
 /// empty. Some(the program) if it's this very copy, which has to go once it has ended.
 fn remove_files() -> std::io::Result<Option<PathBuf>> {
     let Some(exe) = installed_exe() else { return Ok(None) };

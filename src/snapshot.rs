@@ -541,7 +541,7 @@ impl CaptureQueue {
 }
 
 /// PrintWindow can wait for the target's UI thread. Keep at most one worker per target
-/// and bound the total so a stalled window can't block Harbor Dock's own UI or spawn workers indefinitely.
+/// and bound the total so a stalled window can't block Not Another Dock's own UI or spawn workers indefinitely.
 pub fn capture_soon(hwnd: HWND, notify: HWND, msg: u32, purpose: Purpose) {
     let pid = owner_pid(hwnd);
     // A window that has stopped responding would only tie up a worker.

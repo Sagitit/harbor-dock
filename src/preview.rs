@@ -106,7 +106,7 @@ impl Preview {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 w!("HarborDockPreview"),
-                w!("Harbor Dock preview"),
+                w!("Not Another Dock preview"),
                 WS_POPUP,
                 0,
                 0,

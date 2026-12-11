@@ -1,4 +1,4 @@
-//! How Harbor Dock starts with Windows. Three ways:
+//! How Not Another Dock starts with Windows. Three ways:
 //!
 //! - "normal": the usual list of startup apps. Windows starts it along with the others, often
 //!   a few seconds after you sign in.
@@ -11,7 +11,7 @@
 //! That's done by a second copy of the program, started with `--startup-admin`.
 //!
 //! However it was started, a dock started at sign-in (`--autostart`) waits, already loaded,
-//! for Explorer's taskbar to be there before it shows: Harbor Dock has a tray window of its
+//! for Explorer's taskbar to be there before it shows: Not Another Dock has a tray window of its
 //! own, and Explorer mustn't mistake it for its own taskbar.
 
 use std::os::windows::process::CommandExt;
@@ -43,7 +43,7 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("HarborDock");
 /// Ours (per user): `StartMode` (the chosen way) and `StartOn` (1: the early or service way is set up).
 const OWN_KEY: PCWSTR = w!("Software\\HarborDock");
-/// The service's list (for all users): value name = the user's SID, data = their Harbor Dock.
+/// The service's list (for all users): value name = the user's SID, data = their Not Another Dock.
 const SERVICE_USERS_KEY: PCWSTR = w!("SOFTWARE\\HarborDock\\StartFor");
 const SERVICE_NAME: PCWSTR = w!("HarborDock");
 
@@ -91,7 +91,7 @@ fn set_dword(root: HKEY, key: PCWSTR, name: PCWSTR, v: u32) {
 
 // ---------------------------------------------------------------------- what's chosen
 
-/// Whether Harbor Dock starts with Windows (in any way).
+/// Whether Not Another Dock starts with Windows (in any way).
 pub fn enabled() -> bool {
     if cfg!(feature = "store") {
         return false;
@@ -194,8 +194,8 @@ fn change(on: bool, want: String) {
         std::thread::spawn(|| unsafe {
             MessageBoxW(
                 None,
-                w!("To start as a service, install Harbor Dock first (run HarborDock.exe and choose Install), then choose Service in Settings."),
-                w!("Harbor Dock"),
+                w!("To start as a service, install Not Another Dock first, then choose Service in Settings."),
+                w!("Not Another Dock"),
                 MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
             );
         });
@@ -254,12 +254,12 @@ fn change(on: bool, want: String) {
         notify();
         if !ok {
             let text = if fell_back {
-                w!("Harbor Dock couldn't be set to start that way, so it will start the normal way for now.\n\nStarting as a service needs your OK in the Windows prompt (an administrator's, on some PCs).")
+                w!("Not Another Dock couldn't be set to start that way, so it will start the normal way for now.\n\nStarting as a service needs your OK in the Windows prompt (an administrator's, on some PCs).")
             } else {
-                w!("Harbor Dock's way of starting wasn't changed.\n\nStarting as a service, or stopping it, needs your OK in the Windows prompt (an administrator's, on some PCs).")
+                w!("Not Another Dock's way of starting wasn't changed.\n\nStarting as a service, or stopping it, needs your OK in the Windows prompt (an administrator's, on some PCs).")
             };
             unsafe {
-                MessageBoxW(None, text, w!("Harbor Dock"), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+                MessageBoxW(None, text, w!("Not Another Dock"), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
             }
         }
     });
@@ -378,12 +378,12 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// A task that starts Harbor Dock (`exe`) when the user `sid` signs in.
+/// A task that starts Not Another Dock (`exe`) when the user `sid` signs in.
 fn task_install(sid: &str, exe: &str) -> bool {
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Author>Harbor Dock</Author><Description>Starts Harbor Dock as soon as you sign in, before your other startup apps.</Description></RegistrationInfo>
+  <RegistrationInfo><Author>Not Another Dock</Author><Description>Starts Not Another Dock as soon as you sign in, before your other startup apps.</Description></RegistrationInfo>
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
@@ -542,7 +542,7 @@ pub fn handle_start() -> Option<i32> {
 // ---------------------------------------------------------------------- at sign-in
 
 /// Started at sign-in: waits (up to a minute) for Explorer's taskbar, so the dock comes up with
-/// it and Explorer isn't confused by Harbor Dock's own tray window.
+/// it and Explorer isn't confused by Not Another Dock's own tray window.
 pub fn wait_for_shell() {
     if !std::env::args().any(|a| a.eq_ignore_ascii_case(AUTOSTART_ARG)) {
         return;
@@ -574,7 +574,7 @@ mod service {
         Some(service_dir()?.join("HarborDockService.exe"))
     }
 
-    /// Program Files\Harbor Dock.
+    /// Program Files\Not Another Dock.
     pub fn service_dir() -> Option<PathBuf> {
         Some(known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles, HANDLE::default())?.join("Harbor Dock"))
     }
@@ -688,7 +688,7 @@ mod service {
         }
     }
 
-    /// Starts Harbor Dock for whoever signed in to `session`, as them, if they chose this way.
+    /// Starts Not Another Dock for whoever signed in to `session`, as them, if they chose this way.
     /// Tries for a little while: right at sign-in, Windows may not be ready to start things yet.
     fn launch(session: u32) {
         for _ in 0..10 {
@@ -701,7 +701,7 @@ mod service {
         }
     }
 
-    /// Where `token`'s user has Harbor Dock, if they chose this way: installed (in their Local
+    /// Where `token`'s user has Not Another Dock, if they chose this way: installed (in their Local
     /// AppData, as the installer puts it), else where it was when they chose it (run without
     /// installing). Err to try again (not ready yet), Ok(None) if they didn't choose it.
     fn user_exe(token: HANDLE, sid: &str) -> Result<Option<String>> {
@@ -796,7 +796,7 @@ mod service {
         }
     }
 
-    /// Starts Harbor Dock (`exe`) when the user `sid` signs in, setting up the service if needed.
+    /// Starts Not Another Dock (`exe`) when the user `sid` signs in, setting up the service if needed.
     /// If that doesn't work out, it's as it was: this user not on it (unless they were), and the
     /// service running again for anyone else on it.
     pub fn add_user(sid: &str, exe: &str) -> bool {
@@ -877,14 +877,14 @@ mod service {
                         PCWSTR::null(),
                         PCWSTR::null(),
                         PCWSTR::null(),
-                        w!("Harbor Dock Starter"),
+                        w!("Not Another Dock Starter"),
                     );
                     s
                 }
                 None => match CreateServiceW(
                     scm,
                     SERVICE_NAME,
-                    w!("Harbor Dock Starter"),
+                    w!("Not Another Dock Starter"),
                     SERVICE_ALL_ACCESS,
                     SERVICE_WIN32_OWN_PROCESS,
                     SERVICE_AUTO_START,
@@ -903,7 +903,7 @@ mod service {
                     }
                 },
             };
-            let mut text = wide("Starts Harbor Dock the moment you sign in, before your other apps. Turn it off in Harbor Dock's Settings.");
+            let mut text = wide("Starts Not Another Dock the moment you sign in, before your other apps. Turn it off in Not Another Dock's Settings.");
             let desc = SERVICE_DESCRIPTIONW { lpDescription: PWSTR(text.as_mut_ptr()) };
             let _ = ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, Some(&desc as *const _ as *const _));
             let started = match StartServiceW(svc, None) {
@@ -918,7 +918,7 @@ mod service {
         }
     }
 
-    /// Stops starting Harbor Dock for `sid`; the service goes once nobody uses it. The user
+    /// Stops starting Not Another Dock for `sid`; the service goes once nobody uses it. The user
     /// comes off the list last, so if the service can't be taken away, they're still on it and
     /// a second try (uninstalling again, say) still sees it.
     pub fn remove_user(sid: &str) -> bool {

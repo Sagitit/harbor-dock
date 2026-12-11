@@ -1,7 +1,7 @@
 //! Online updates. The installed copy asks GitHub for the latest release when it starts and every
 //! few hours, downloads a newer HarborDock.exe in the background, checks it against the SHA-256
 //! GitHub lists for it, and switches to it when nobody is using the PC (a few minutes without
-//! mouse or keyboard, and nothing full-screen), or else the next time Harbor Dock starts.
+//! mouse or keyboard, and nothing full-screen), or else the next time Not Another Dock starts.
 //!
 //! The switch is the installer's own update: the downloaded program is started with `--update`,
 //! asks the running dock to quit, puts itself in its place and starts it (see `install`).
@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Posted to the controller when what's known about updates changed (Settings shows it).
 pub const WM_APP_UPDATE: u32 = WM_APP + 27;
 
-const FEED: &str = "https://api.github.com/repos/Sagitit/harbor-dock/releases/latest";
-const ASSET: &str = "HarborDock.exe";
+const FEED: &str = "https://api.github.com/repos/Sagitit/not-another-dock/releases/latest";
+const ASSETS: [&str; 2] = ["NotAnotherDock.exe", "HarborDock.exe"];
 /// How often to ask, and how long nobody must have used the PC before switching.
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60);
@@ -107,13 +107,13 @@ pub fn status_text() -> String {
     let status = with(|s| s.status.clone()).unwrap_or(Status::NotChecked);
     let me = show(version());
     match status {
-        Status::NotChecked if !crate::install::is_installed_copy() => format!("Version {me}. Updates come by themselves once Harbor Dock is installed"),
+        Status::NotChecked if !crate::install::is_installed_copy() => format!("Version {me}. Updates come by themselves once Not Another Dock is installed"),
         Status::NotChecked => format!("Version {me}"),
         Status::Checking => "Checking\u{2026}".into(),
         Status::UpToDate => format!("Version {me} is the latest"),
         Status::Available(v) => format!("Version {v} is out. Download it from GitHub and install it to get it"),
         Status::Downloading(v) => format!("Downloading version {v}\u{2026}"),
-        Status::Ready(v) => format!("Version {v} is ready. It goes in when you're away from the PC, or the next time Harbor Dock starts"),
+        Status::Ready(v) => format!("Version {v} is ready. It goes in when you're away from the PC, or the next time Not Another Dock starts"),
         Status::Failed(why) => format!("Couldn't update: {why}. It tries again later"),
     }
 }
@@ -271,8 +271,10 @@ fn check_and_download() -> std::result::Result<Status, String> {
     }
     let asset = release["assets"]
         .as_array()
-        .and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(ASSET))))
-        .ok_or("the release has no HarborDock.exe")?;
+        .and_then(|assets| ASSETS.iter().find_map(|name| {
+            assets.iter().find(|asset| asset["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        }))
+        .ok_or("the release has no Not Another Dock installer")?;
     let url = asset["browser_download_url"].as_str().ok_or("the release has no download link")?;
     // GitHub lists each file's SHA-256: the download must match it exactly.
     let want = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).ok_or("the release lists no checksum")?.to_ascii_lowercase();

@@ -489,7 +489,7 @@ fn create(engine: &Rc<Engine>) -> Option<Settings> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             w!("HarborDockSettings"),
-            w!("Harbor Dock Settings"),
+            w!("Not Another Dock Settings"),
             WS_OVERLAPPEDWINDOW,
             wa.left + (wa.right - wa.left - w) / 2,
             wa.top + (wa.bottom - wa.top - h) / 2,
@@ -825,7 +825,7 @@ impl View<'_> {
                         row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock. Acrylic is frosted like Windows' menus, Mica shows your wallpaper softly. Liquid glass bends what's behind it", Choice(backgrounds)),
                         Row {
                             enabled: c.background_blur && self.get_choice("background") != "liquid",
-                            ..row("steady_blur", "\u{E7B3}", "Steady blur", "Harbor Dock draws the blur itself, so it never flickers to see-through. The dock won't show in screenshots", Toggle)
+                            ..row("steady_blur", "\u{E7B3}", "Steady blur", "Not Another Dock draws the blur itself, so it never flickers to see-through. The dock won't show in screenshots", Toggle)
                         },
                         Row {
                             enabled: c.background_color.trim().starts_with('#'),
@@ -910,9 +910,9 @@ impl View<'_> {
                     "Starting",
                     if cfg!(feature = "store") { None } else { Some("startup") },
                     one(if cfg!(feature = "store") {
-                        vec![row("store_startup", "\u{E7E8}", "Start with Windows", "Manage Harbor Dock in Windows Startup apps", Button("Open"))]
+                        vec![row("store_startup", "\u{E7E8}", "Start with Windows", "Manage Not Another Dock in Windows Startup apps", Button("Open"))]
                     } else { vec![
-                        row("startup", "\u{E7E8}", "Start with Windows", "Open Harbor Dock when you sign in", Toggle),
+                        row("startup", "\u{E7E8}", "Start with Windows", "Open Not Another Dock when you sign in", Toggle),
                         Row {
                             enabled: self.startup,
                             ..row(
@@ -1024,7 +1024,7 @@ impl View<'_> {
                             row("status_area", "\u{E823}", "Show clock and tray icons", "Time, date, tray icons, network, sound and battery at the right end of the dock", Toggle),
                             row("clock_seconds", "\u{E916}", "Show seconds", "The clock shows seconds too", Toggle),
                             row("tip_delay_ms", "\u{E823}", "Label delay", "How long to rest the mouse on the clock or a tray icon before its label shows", Slider { min: 0.0, max: 2000.0, step: 50.0, unit: " ms", decimals: 0 }),
-                            row("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "It comes back when you quit Harbor Dock", Toggle),
+                            row("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "It comes back when you quit Not Another Dock", Toggle),
                         ],
                     },
                     Section {
@@ -1183,12 +1183,12 @@ impl View<'_> {
                 sections: vec![
                     Section {
                         header: None,
-                        rows: vec![row("about", "\u{E946}", &format!("Harbor Dock {}", env!("CARGO_PKG_VERSION")), "A lightweight macOS-style dock for Windows", Note)],
+                        rows: vec![row("about", "\u{E946}", &format!("Not Another Dock {}", env!("CARGO_PKG_VERSION")), "A lightweight macOS-style dock for Windows", Note)],
                     },
                     Section {
                         header: Some("Updates"),
                         rows: if cfg!(feature = "store") {
-                            vec![row("store_updates", "\u{E896}", "Microsoft Store updates", "Manage Harbor Dock updates in the Microsoft Store", Note)]
+                            vec![row("store_updates", "\u{E896}", "Microsoft Store updates", "Manage Not Another Dock updates in the Microsoft Store", Note)]
                         } else { vec![
                             row(
                                 "auto_update",
@@ -1219,9 +1219,9 @@ impl View<'_> {
                                     ..row(
                                         "diagnostics_record", "\u{E9D9}",
                                         if can_send { "Record and send diagnostics" } else { "Record diagnostics" },
-                                        if recording { "Recording. Reproduce the issue in Harbor Dock." }
-                                        else if can_send { "When you stop, Harbor Dock sends app and Windows versions, app events and error codes to its private GitHub inbox." }
-                                        else { "Opt in to a local support log. It is cleared when Harbor Dock quits." },
+                                        if recording { "Recording. Reproduce the issue in Not Another Dock." }
+                                        else if can_send { "When you stop, Not Another Dock sends app and Windows versions, app events and error codes to its private GitHub inbox." }
+                                        else { "Opt in to a local support log. It is cleared when Not Another Dock quits." },
                                         Button(if recording { "Stop" } else if can_send { "Opt in" } else { "Start" }),
                                     )
                                 },
@@ -1241,7 +1241,7 @@ impl View<'_> {
                         rows: vec![
                             row("setup", "\u{E8FC}", "Run setup again", "The short guide from the first start: look, taskbar and extras", Button("Open")),
                             row("open_file", "\u{E8E5}", "Settings file", "Every option, including your pinned apps, is in config.json", Button("Open")),
-                            row("quit", "\u{E7E8}", "Quit Harbor Dock", "The Windows taskbar comes back", Button("Quit")),
+                            row("quit", "\u{E7E8}", "Quit Not Another Dock", "The Windows taskbar comes back", Button("Quit")),
                         ],
                     },
                 ],
@@ -1575,7 +1575,7 @@ impl Settings {
     fn reset_page(&mut self) {
         let name = PAGES[self.page].1;
         let ask = HSTRING::from(format!("Put the {name} settings back to how they started?"));
-        if unsafe { MessageBoxW(self.hwnd, &ask, w!("Harbor Dock"), MB_YESNO | MB_ICONQUESTION) } != IDYES {
+        if unsafe { MessageBoxW(self.hwnd, &ask, w!("Not Another Dock"), MB_YESNO | MB_ICONQUESTION) } != IDYES {
             return;
         }
         let d = Config::default();
@@ -2792,7 +2792,7 @@ fn run(hwnd: HWND, action: Action) {
                 } else {
                     (w!("Couldn't copy the support log. Try again when the clipboard is free."), MB_OK | MB_ICONWARNING)
                 };
-                unsafe { MessageBoxW(hwnd, message, w!("Harbor Dock Diagnostics"), flags) };
+                unsafe { MessageBoxW(hwnd, message, w!("Not Another Dock Diagnostics"), flags) };
             }
         }
         Action::Button("quit") => unsafe { PostQuitMessage(0) },

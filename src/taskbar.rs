@@ -73,7 +73,7 @@ fn set_autohide(on: bool) -> bool {
     took && unsafe { IsWindow(main).as_bool() } && taskbars().first() == Some(&main)
 }
 
-/// A note that Harbor Dock switched Windows' taskbar auto-hide on, kept on disk: a copy that was
+/// A note that Not Another Dock switched Windows' taskbar auto-hide on, kept on disk: a copy that was
 /// ended before it could switch it back off (force-closed, or replaced by an update) leaves
 /// the job to the next one, or to the uninstaller.
 fn note_path() -> Option<std::path::PathBuf> {

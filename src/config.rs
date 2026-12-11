@@ -24,7 +24,7 @@ pub struct Config {
     pub bottom_margin: f32,
     /// Blur whatever is behind the dock (frosted glass look).
     pub background_blur: bool,
-    /// Draw the blur with Harbor Dock's own copy of the screen instead of Windows' blur, which
+    /// Draw the blur with Not Another Dock's own copy of the screen instead of Windows' blur, which
     /// can flicker to see-through on some graphics cards. Hides the dock from screenshots.
     pub steady_blur: bool,
     /// Dock background colour as #RRGGBBAA (AA = opacity, 00 to FF).
@@ -74,7 +74,7 @@ pub struct Config {
     pub icon_tint: String,
     /// Tile colour behind icons when icon_shape isn't "original": "auto" (from each icon) or #RRGGBBAA.
     pub icon_background: String,
-    /// Hide the Windows taskbar completely while Harbor Dock runs (it comes back when you quit).
+    /// Hide the Windows taskbar completely while Not Another Dock runs (it comes back when you quit).
     pub hide_taskbar: bool,
     /// Rest the mouse on an open app to see a live preview of each of its windows.
     pub window_previews: bool,
@@ -570,9 +570,9 @@ pub fn write_atomic(path: &Path, text: &str, durable: bool) -> io::Result<()> {
 pub fn report_save_error(owner: windows::Win32::Foundation::HWND, error: &io::Error) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
     use windows::core::{HSTRING, w};
-    let message = HSTRING::from(format!("Harbor Dock couldn't save the settings.\n\n{}\n{error}", config_path().display()));
+    let message = HSTRING::from(format!("Not Another Dock couldn't save the settings.\n\n{}\n{error}", config_path().display()));
     unsafe {
-        MessageBoxW(owner, &message, w!("Harbor Dock"), MB_ICONERROR);
+        MessageBoxW(owner, &message, w!("Not Another Dock"), MB_ICONERROR);
     }
 }
 
@@ -663,7 +663,7 @@ fn default_pins() -> Vec<PinnedApp> {
 }
 
 pub fn write_help_file() {
-    let help = r##"HARBOR DOCK - HOW TO CUSTOMIZE
+    let help = r##"NOT ANOTHER DOCK - HOW TO CUSTOMIZE
 ================================
 
 Right-click the dock and choose "Settings..." for the settings window, or edit this file (config.json).
@@ -679,7 +679,7 @@ SETTINGS
   corner_radius      Roundness of the dock corners. 0 = square.
   bottom_margin      Gap between the dock and the bottom of the screen.
   background_blur    true = frosted glass, false = plain colour.
-  steady_blur        true = Harbor Dock draws the blur itself (no flicker, hidden from screenshots).
+  steady_blur        true = Not Another Dock draws the blur itself (no flicker, hidden from screenshots).
   background_color   Colour as #RRGGBBAA. The last two digits are opacity (00 clear, FF solid).
                      Dark glass: #1C1C1E66   Light glass: #F2F2F799   Solid black: #000000FF
                      Or a word: "system" (dark or light glass, following Windows) or "liquid".
@@ -759,7 +759,7 @@ SETTINGS
   oled_care          true/false (default false): for OLED screens. The dock (with the clock and
                      tray) drifts by a few pixels every couple of minutes, and dims after two
                      minutes without the mouse or keyboard, so nothing stays lit in one place.
-  auto_update        true/false (default true): the installed Harbor Dock downloads new versions
+  auto_update        true/false (default true): the installed Not Another Dock downloads new versions
                      from GitHub in the background and switches to them when you're away from
                      the PC for a few minutes, or the next time it starts.
   status_area       true/false (default true): the clock and date, tray icons, and network,

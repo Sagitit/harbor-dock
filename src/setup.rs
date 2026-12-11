@@ -1,7 +1,7 @@
 //! The setup screen: a short first-run guide in the style of Windows 11's own setup pages
 //! (WinUI 3): a Mica window with one step per page, a picture of the dock, choice tiles, setting
 //! cards with toggle switches, page dots and an accent "Next" button. It shows the first time
-//! Harbor Dock starts, and again from Settings. Every choice applies to the dock at once.
+//! Not Another Dock starts, and again from Settings. Every choice applies to the dock at once.
 
 use crate::config::Config;
 use crate::gfx::{Engine, Gfx, v2};
@@ -56,7 +56,7 @@ enum Target {
 type Card = (&'static str, &'static str, &'static str, &'static str);
 
 const TASKBAR_CARDS: [Card; 4] = [
-    ("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "Harbor Dock takes its place. The taskbar comes back when you quit."),
+    ("hide_taskbar", "\u{E7C4}", "Hide the Windows taskbar", "Not Another Dock takes its place. The taskbar comes back when you quit."),
     ("status_area", "\u{E823}", "Clock and tray in the dock", "Time, notifications, tray icons, network, sound and battery at the dock's right end"),
     ("auto_hide", "\u{E8A0}", "Hide the dock until you need it", "It slides away and comes back when you move the mouse to the bottom of the screen"),
     ("window_previews", "\u{E8A9}", "Window previews", "Pictures of an app's windows when you point at its icon"),
@@ -65,7 +65,7 @@ const TASKBAR_CARDS: [Card; 4] = [
 const FINAL_CARDS: [Card; 3] = [
     ("magic_lamp", "\u{E945}", "Magic-lamp minimize", "Windows pour into their dock icon when minimized, and back out when restored"),
     ("bounce_on_launch", "\u{E768}", "Bounce when opening an app", "The app's icon hops while the app starts"),
-    ("startup", "\u{E7E8}", "Start with Windows", "Harbor Dock is there every time you sign in"),
+    ("startup", "\u{E7E8}", "Start with Windows", "Not Another Dock is there every time you sign in"),
 ];
 
 pub(crate) struct Fonts {
@@ -201,7 +201,7 @@ fn create(engine: &Rc<Engine>) -> Option<Setup> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             w!("HarborDockSetup"),
-            w!("Set up Harbor Dock"),
+            w!("Set up Not Another Dock"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             wa.left + (wa.right - wa.left - w) / 2,
             wa.top + (wa.bottom - wa.top - h) / 2,
@@ -501,9 +501,9 @@ impl Setup {
                 let step = if self.page == 0 { "WELCOME".to_string() } else { format!("STEP {} OF {}", self.page, PAGES - 1) };
                 p.text(&step, &f.step, rect(left, 36.0 * s, right, 54.0 * s), pal.accent, a, false)?;
                 let (title, sub) = match self.page {
-                    0 => ("Welcome to Harbor Dock", "Your apps, the clock and your tray icons in one dock at the bottom of the screen. Let's set it up: it takes less than a minute."),
+                    0 => ("Welcome to Not Another Dock", "Your apps, the clock and your tray icons in one dock at the bottom of the screen. Let's set it up: it takes less than a minute."),
                     1 => ("Pick a look", "How the dock's glass looks. You can change it any time in Settings."),
-                    2 => ("Make it your taskbar", "Harbor Dock can stand in for the Windows taskbar."),
+                    2 => ("Make it your taskbar", "Not Another Dock can stand in for the Windows taskbar."),
                     _ => ("Final touches", "A few extras. These are all in Settings too."),
                 };
                 p.text(title, &f.title, rect(left, 56.0 * s, right, 100.0 * s), pal.text, a, false)?;

@@ -1049,7 +1049,7 @@ impl Lamp {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 w!("HarborDockLamp"),
-                w!("Harbor Dock minimize effect"),
+                w!("Not Another Dock minimize effect"),
                 WS_POPUP,
                 0,
                 0,
@@ -1154,7 +1154,7 @@ impl Lamp {
                 let hwnd = CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                     w!("HarborDockLamp"),
-                    w!("Harbor Dock restore cover"),
+                    w!("Not Another Dock restore cover"),
                     WS_POPUP,
                     0,
                     0,

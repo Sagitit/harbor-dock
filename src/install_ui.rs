@@ -168,9 +168,9 @@ fn create(engine: &std::rc::Rc<Engine>, kind: Kind, job: Job) -> Option<Win> {
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         let (w, h) = (((600.0 * dpi) as i32).min(wa.right - wa.left), ((560.0 * dpi) as i32).min(wa.bottom - wa.top));
         let title = match kind {
-            Kind::Install => w!("Install Harbor Dock"),
-            Kind::Update => w!("Update Harbor Dock"),
-            Kind::Uninstall => w!("Uninstall Harbor Dock"),
+            Kind::Install => w!("Install Not Another Dock"),
+            Kind::Update => w!("Update Not Another Dock"),
+            Kind::Uninstall => w!("Uninstall Not Another Dock"),
         };
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
@@ -402,23 +402,23 @@ impl Win {
         let v = &self.version;
         let (title, sub) = match (&self.view, self.kind) {
             (View::Ask, Kind::Install) => (
-                "Install Harbor Dock".to_string(),
+                "Install Not Another Dock".to_string(),
                 "A macOS-style dock for Windows 11. It installs just for you, with no admin needed, and you can uninstall it any time from Settings > Apps.".to_string(),
             ),
             (View::Ask, Kind::Update) => (
                 format!("Update to version {v}"),
-                "Harbor Dock is already installed. This puts the new version in its place and starts it again. Your settings stay as they are.".to_string(),
+                "Not Another Dock is already installed. This puts the new version in its place and starts it again. Your settings stay as they are.".to_string(),
             ),
             (View::Ask, Kind::Uninstall) => (
-                "Uninstall Harbor Dock".to_string(),
-                "This removes Harbor Dock from this PC and brings back the Windows taskbar.".to_string(),
+                "Uninstall Not Another Dock".to_string(),
+                "This removes Not Another Dock from this PC and brings back the Windows taskbar.".to_string(),
             ),
             (View::Working, Kind::Install) => ("Installing\u{2026}".to_string(), "This only takes a moment.".to_string()),
-            (View::Working, Kind::Update) => ("Updating\u{2026}".to_string(), "Harbor Dock closes for a moment and starts again.".to_string()),
+            (View::Working, Kind::Update) => ("Updating\u{2026}".to_string(), "Not Another Dock closes for a moment and starts again.".to_string()),
             (View::Working, Kind::Uninstall) => ("Uninstalling\u{2026}".to_string(), "This only takes a moment.".to_string()),
-            (View::Finished, _) => ("Harbor Dock is uninstalled".to_string(), "Thanks for trying it. The Windows taskbar is back.".to_string()),
-            (View::Failed(e), Kind::Uninstall) => ("Couldn't uninstall Harbor Dock".to_string(), e.clone()),
-            (View::Failed(e), _) => ("Couldn't install Harbor Dock".to_string(), e.clone()),
+            (View::Finished, _) => ("Not Another Dock is uninstalled".to_string(), "Thanks for trying it. The Windows taskbar is back.".to_string()),
+            (View::Failed(e), Kind::Uninstall) => ("Couldn't uninstall Not Another Dock".to_string(), e.clone()),
+            (View::Failed(e), _) => ("Couldn't install Not Another Dock".to_string(), e.clone()),
         };
         (title, sub)
     }
@@ -443,7 +443,7 @@ impl Win {
                 let (left, right) = (40.0 * s, w - 40.0 * s);
 
                 // Caption, title and what it's about.
-                let caption = format!("HARBOR DOCK {}", self.version);
+                let caption = format!("NOT ANOTHER DOCK {}", self.version);
                 p.text(&caption, &f.step, rect(left, 28.0 * s, right, 46.0 * s), pal.accent, 1.0, false)?;
                 let (title, sub) = self.texts();
                 p.text(&title, &f.title, rect(left, 48.0 * s, right, 92.0 * s), pal.text, 1.0, false)?;

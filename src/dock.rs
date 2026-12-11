@@ -2486,7 +2486,7 @@ impl Dock {
         })
     }
 
-    /// Harbor Dock's tray icon was clicked: the dock comes up (if hidden) with its own menu
+    /// Not Another Dock's tray icon was clicked: the dock comes up (if hidden) with its own menu
     /// over the mouse, then hides again once the menu closes.
     pub fn tray_menu(&mut self) {
         self.untuck();
@@ -2589,8 +2589,8 @@ impl Dock {
             }
             e.push(Entry::group("Show dock on", Some('\u{E7F4}'), sub));
             e.push(Entry::Separator);
-            e.push(Entry::item(RESTART, "Restart Harbor Dock", Some('\u{E72C}')));
-            e.push(Entry::item(QUIT, "Quit Harbor Dock", Some('\u{E7E8}')));
+            e.push(Entry::item(RESTART, "Restart Not Another Dock", Some('\u{E72C}')));
+            e.push(Entry::item(QUIT, "Quit Not Another Dock", Some('\u{E7E8}')));
             e
         }
 
@@ -3073,7 +3073,16 @@ pub fn set_startup(on: bool) {
     crate::startup::set(on);
 }
 
-/// Puts Harbor Dock in the Start menu (that's where Windows search finds apps), and keeps the
+pub const START_MENU_SHORTCUT: &str = "Not Another Dock.lnk";
+pub const LEGACY_START_MENU_SHORTCUT: &str = "Harbor Dock.lnk";
+
+pub fn start_menu_directory() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|appdata| {
+        std::path::PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs")
+    })
+}
+
+/// Puts Not Another Dock in the Start menu (that's where Windows search finds apps), and keeps the
 /// shortcut, and the start-with-Windows entry if it's on, pointing at this copy of the program.
 /// COM must be set up on this thread.
 pub fn register_app() {
@@ -3082,8 +3091,9 @@ pub fn register_app() {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe_s = exe.display().to_string();
     crate::startup::refresh();
-    let Some(appdata) = std::env::var_os("APPDATA") else { return };
-    let link_path = std::path::PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Harbor Dock.lnk");
+    let Some(programs) = start_menu_directory() else { return };
+    let link_path = programs.join(START_MENU_SHORTCUT);
+    let legacy_link = programs.join(LEGACY_START_MENU_SHORTCUT);
     let link_h = HSTRING::from(link_path.display().to_string());
     unsafe {
         let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return };
@@ -3094,6 +3104,7 @@ pub fn register_app() {
             if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_ok() {
                 let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
                 if String::from_utf16_lossy(&buf[..len]).eq_ignore_ascii_case(&exe_s) {
+                    let _ = std::fs::remove_file(&legacy_link);
                     return;
                 }
             }
@@ -3106,7 +3117,9 @@ pub fn register_app() {
         let _ = link.SetDescription(w!("A macOS-style dock for Windows"));
         let _ = link.SetIconLocation(&HSTRING::from(exe_s.as_str()), 0);
         if let Ok(file) = link.cast::<IPersistFile>() {
-            let _ = file.Save(&link_h, true);
+            if file.Save(&link_h, true).is_ok() {
+                let _ = std::fs::remove_file(&legacy_link);
+            }
         }
     }
 }

@@ -1,8 +1,8 @@
-# Harbor Dock privacy policy
+# Not Another Dock privacy policy
 
 ## Information on your PC
 
-Harbor Dock stores its settings and pinned apps in your Windows user profile. The dock uses Windows APIs to display apps, window previews, and system controls. Harbor Dock does not transmit your pinned apps or window previews.
+Not Another Dock stores its settings and pinned apps in your Windows user profile. The dock uses Windows APIs to display apps, window previews, and system controls. Not Another Dock does not transmit your pinned apps or window previews.
 
 ## Network requests
 
@@ -12,15 +12,15 @@ Harbor Dock stores its settings and pinned apps in your Windows user profile. Th
 
 ## Support diagnostics
 
-Support recording starts only when you select **Start** or **Opt in** in **Settings → About → Diagnostics**. It captures the Harbor Dock version, the Windows build when available, and up to 128 recent app events. Each event contains a feature name, relative timing, and an outcome or numeric Windows error code. Covered areas include app and File Explorer launches, Quick Settings, brightness and HDR, power modes, Wi-Fi and Bluetooth, sound and microphones, graphics recovery, settings writes, weather and stocks, and the standalone updater. These details help the maintainer reproduce bugs and tell a missing Windows capability apart from a failed action.
+Support recording starts only when you select **Start** or **Opt in** in **Settings → About → Diagnostics**. It captures the Not Another Dock version, the Windows build when available, and up to 128 recent app events. Each event contains a feature name, relative timing, and an outcome or numeric Windows error code. Covered areas include app and File Explorer launches, Quick Settings, brightness and HDR, power modes, Wi-Fi and Bluetooth, sound and microphones, graphics recovery, settings writes, weather and stocks, and the standalone updater. These details help the maintainer reproduce bugs and tell a missing Windows capability apart from a failed action.
 
-Support reports exclude usernames, window titles, file paths, command arguments, clipboard contents, screenshots, network names, device IDs, widget inputs, and brightness and volume values. Harbor Dock keeps the report in memory until you start another recording or quit. **Copy support log** lets you inspect it locally or share it yourself. A hard crash or restart can end the session and lose the in-memory report.
+Support reports exclude usernames, window titles, file paths, command arguments, clipboard contents, screenshots, network names, device IDs, widget inputs, and brightness and volume values. Not Another Dock keeps the report in memory until you start another recording or quit. **Copy support log** lets you inspect it locally or share it yourself. A hard crash or restart can end the session and lose the in-memory report.
 
 The Store build keeps support reports local. In standalone builds with automatic delivery enabled, **Stop** sends a nonempty report through Cloudflare to a private GitHub repository accessible to the maintainer and authorized collaborators. Cloudflare uses the connecting IP address for rate limits, and the relay sends the report without that address to GitHub. Repository access controls apply to stored reports. See the [Cloudflare privacy policy](https://www.cloudflare.com/privacypolicy/) and [GitHub privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
 
 Leave recording off or click **Discard recording** before stopping to prevent delivery. Discard clears the ongoing recording and invalidates late results from it. For questions about a report that has already been sent, contact the maintainer below.
 
-Harbor Dock separately keeps a capped local maintenance log in its temporary folder for startup, graphics recovery, and updater troubleshooting. The app does not attach that file to support reports.
+Not Another Dock separately keeps a capped local maintenance log in its temporary folder for startup, graphics recovery, and updater troubleshooting. The app does not attach that file to support reports.
 
 ## Contact
 

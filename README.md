@@ -1,8 +1,10 @@
 <div align="center">
 
-<img src="assets/icon-256.png" width="112" alt="Harbor Dock icon">
+<img src="assets/icon-256.png" width="112" alt="Not Another Dock icon">
 
-# Harbor Dock
+# Not Another Dock
+
+Previously published as Harbor Dock.
 
 **A fast, glassy dock for Windows 11, with widgets, live previews and a magic-lamp minimize.**
 
@@ -10,12 +12,12 @@ A single 2.5 MB program written in Rust, drawn on the same GPU animation engine 
 
 [![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](#getting-started)
 [![Rust](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#building-from-source)
-[![Version](https://img.shields.io/github/v/release/Sagitit/harbor-dock?style=for-the-badge&label=version&color=8A63D2)](https://github.com/Sagitit/harbor-dock/releases/latest)
-[![Download](https://img.shields.io/badge/Download-HarborDock.exe-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Sagitit/harbor-dock/releases/latest/download/HarborDock.exe)
+[![Version](https://img.shields.io/github/v/release/Sagitit/not-another-dock?style=for-the-badge&label=version&color=8A63D2)](https://github.com/Sagitit/not-another-dock/releases/latest)
+[![Download](https://img.shields.io/badge/Download-NotAnotherDock.exe-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Sagitit/not-another-dock/releases/latest)
 
 <br>
 
-<img src="docs/dock.png" alt="Harbor Dock at the bottom of the screen: battery, stocks, resources and weather widgets, the apps and a Recycle Bin, then the clock and tray on a glass island" width="960">
+<img src="docs/dock.png" alt="Not Another Dock at the bottom of the screen: battery, stocks, resources and weather widgets, the apps and a Recycle Bin, then the clock and tray on a glass island" width="960">
 
 <sub><b>Widgets</b> · <b>apps</b> · <b>Recycle Bin</b> · <b>clock and tray</b>, each on its own piece of glass</sub>
 
@@ -24,7 +26,7 @@ A single 2.5 MB program written in Rust, drawn on the same GPU animation engine 
 <br>
 
 > [!TIP]
-> **New in 1.2:** drag anything onto the dock to pin it, an optional Recycle Bin, widgets that scroll when you make them small, and smooth, springy widget resizing. [See what changed](https://github.com/Sagitit/harbor-dock/releases/tag/v1.2.0).
+> **New in 1.2:** drag anything onto the dock to pin it, an optional Recycle Bin, widgets that scroll when you make them small, and smooth, springy widget resizing. [See what changed](https://github.com/Sagitit/not-another-dock/releases/tag/v1.2.0).
 
 ## Highlights
 
@@ -104,11 +106,11 @@ A settings window like Windows 11's own: the speed of every animation, Reduce mo
 
 ## Getting started
 
-1. Download **HarborDock.exe** from the [latest release](https://github.com/Sagitit/harbor-dock/releases/latest).
+1. Download **NotAnotherDock.exe** from the [latest release](https://github.com/Sagitit/not-another-dock/releases/latest).
 2. Double-click it and choose **Install**. It goes in your own apps folder (no admin needed) and starts. Choose **Just run it** to run it without installing.
 3. Right-click the dock and choose **Start with Windows** to keep it. In **Settings > Behaviour > How it starts** pick **Normal** (with your other startup apps), **Early** (before them, without their wait) or **Service** (a small Windows service starts the dock the moment you sign in, before anything else). Service asks for your OK in a Windows prompt.
 
-Once installed, Harbor Dock keeps itself up to date: new versions download in the background and go in when you're away from the PC (or the next time it starts). You can turn this off, or check right away, in **Settings > About**. To update by hand, download the new HarborDock.exe and choose **Update**. To uninstall, open **Settings > Apps > Installed apps**, find Harbor Dock and choose **Uninstall**.
+Once installed, Not Another Dock keeps itself up to date: new versions download in the background and go in when you're away from the PC (or the next time it starts). You can turn this off, or check right away, in **Settings > About**. To update by hand, download the new `NotAnotherDock.exe` and choose **Update**. To uninstall, open **Settings > Apps > Installed apps**, find Not Another Dock and choose **Uninstall**.
 
 > [!NOTE]
 > The first time, Windows SmartScreen may say it "protected your PC", because the program isn't signed. Click **More info**, then **Run anyway**.
@@ -170,7 +172,7 @@ Once installed, Harbor Dock keeps itself up to date: new versions download in th
 
 ## Customizing
 
-Right-click the dock and choose **Settings…** (or run `HarborDock.exe --settings`). The settings window follows Windows 11's own Settings app: Mica, light and dark themes, your accent colour. It has pages for appearance, behaviour, the clock and tray, animations, displays and Quick Settings, and every change applies instantly.
+Right-click the dock and choose **Settings…**. The settings window follows Windows 11's own Settings app: Mica, light and dark themes, your accent colour. It has pages for appearance, behaviour, the clock and tray, animations, displays and Quick Settings, and every change applies instantly.
 
 Everything is also in a plain settings file, `%APPDATA%\HarborDock\config.json` (About › Settings file). See `HOW-TO-CUSTOMIZE.txt` in the same folder for an explanation of each setting.
 
@@ -199,13 +201,13 @@ cargo build --release
 
 ## Support diagnostics
 
-Use **Settings → About → Diagnostics** to start an opt-in recording, then reproduce the problem. The report keeps recent app events, relative timing, the Harbor Dock version, the Windows build, and numeric error codes. This helps diagnose problems with app launches, Quick Settings, audio, display controls, rendering, settings, widgets, and updates. It excludes usernames, window titles, paths, clipboard contents, network names, and widget inputs.
+Use **Settings → About → Diagnostics** to start an opt-in recording, then reproduce the problem. The report keeps recent app events, relative timing, the Not Another Dock version, the Windows build, and numeric error codes. This helps diagnose problems with app launches, Quick Settings, audio, display controls, rendering, settings, widgets, and updates. It excludes usernames, window titles, paths, clipboard contents, network names, and widget inputs.
 
-Use **Copy support log** to inspect the report. **Discard recording** clears an active session, and you can leave recording off entirely. In a build that offers automatic delivery, **Stop** sends a nonempty report through Cloudflare to Harbor Dock’s private GitHub support inbox. The Store build saves reports in memory for manual copying. See the [privacy policy](PRIVACY.md) for the full list of fields and controls.
+Use **Copy support log** to inspect the report. **Discard recording** clears an active session, and you can leave recording off entirely. In a build that offers automatic delivery, **Stop** sends a nonempty report through Cloudflare to Not Another Dock’s private GitHub support inbox. The Store build saves reports in memory for manual copying. See the [privacy policy](PRIVACY.md) for the full list of fields and controls.
 
 ## Code signing policy
 
-Harbor Dock's current releases are unsigned. The project is applying for free code signing through the SignPath Foundation. [Sagitit](https://github.com/Sagitit) maintains the repository, reviews changes, and approves releases. The [Windows build](https://github.com/Sagitit/harbor-dock/actions/workflows/windows-build.yml) produces installer artifacts from this repository for signing.
+Not Another Dock's current releases are unsigned. The project is applying for free code signing through the SignPath Foundation. [Sagitit](https://github.com/Sagitit) maintains the repository, reviews changes, and approves releases. The [Windows build](https://github.com/Sagitit/not-another-dock/actions/workflows/windows-build.yml) produces installer artifacts from this repository for signing.
 
 See the [privacy policy](PRIVACY.md) for the app's network requests and optional support diagnostics.
 
@@ -217,7 +219,7 @@ See the [privacy policy](PRIVACY.md) for the app's network requests and optional
 
 ## Credits
 
-Built with the help of AI ([Claude Code](https://claude.com/claude-code), reviewed by [Codex](https://github.com/openai/codex)). Found a bug? [Open an issue](https://github.com/Sagitit/harbor-dock/issues).
+Built with the help of AI ([Claude Code](https://claude.com/claude-code), reviewed by [Codex](https://github.com/openai/codex)). Found a bug? [Open an issue](https://github.com/Sagitit/not-another-dock/issues).
 
 <div align="center">
 <br>

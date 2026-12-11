@@ -92,7 +92,7 @@ fn log_with(line: impl FnOnce() -> String) {
 pub fn right_click(engine: &Rc<Engine>, owner: HWND, key: &str, at: POINT, centre_x: i32, dock_top: i32) {
     let pid = crate::tray::owner_pid(key);
     if pid == std::process::id() {
-        // Harbor Dock's own icon: its menu is already the glass one, so there's nothing to
+        // Not Another Dock's own icon: its menu is already the glass one, so there's nothing to
         // read (waiting to read it held the menu out of sight for most of a second).
         PENDING.with(|p| p.borrow_mut().take());
         crate::tray::click(key, crate::tray::Click::Right, at);

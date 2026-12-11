@@ -1,4 +1,4 @@
-//! Harbor Dock's own icon in the notification area ("system tray"): click or right-click it
+//! Not Another Dock's own icon in the notification area ("system tray"): click or right-click it
 //! for the dock's own menu, the one a right-click on the dock shows.
 
 use windows::Win32::Foundation::*;
@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-/// The icon's number among Harbor Dock's tray icons (it has only this one).
+/// The icon's number among Not Another Dock's tray icons (it has only this one).
 pub const UID: u32 = 1;
 
 fn data(owner: HWND, msg: u32) -> NOTIFYICONDATAW {
@@ -27,7 +27,7 @@ fn data(owner: HWND, msg: u32) -> NOTIFYICONDATAW {
             nid.hIcon = HICON(h.0);
         }
     }
-    let tip: Vec<u16> = "Harbor Dock".encode_utf16().collect();
+    let tip: Vec<u16> = "Not Another Dock".encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     nid

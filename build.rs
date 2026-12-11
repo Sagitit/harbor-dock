@@ -78,9 +78,9 @@ fn version_resource() -> Vec<u8> {
 
     let version = env!("CARGO_PKG_VERSION");
     let strings: Vec<_> = [
-        ("FileDescription", "Harbor Dock"),
+        ("FileDescription", "Not Another Dock"),
         ("FileVersion", version),
-        ("ProductName", "Harbor Dock"),
+        ("ProductName", "Not Another Dock"),
         ("ProductVersion", version),
     ].into_iter().map(|(key, value)| version_block(key, true, &utf16z(value), &[])).collect();
     let strings = version_block("040904B0", true, &[], &strings); // US English, Unicode (1200)
