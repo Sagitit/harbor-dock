@@ -26,7 +26,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 /// Posted to the controller when what's known about updates changed (Settings shows it).
 pub const WM_APP_UPDATE: u32 = WM_APP + 27;
 
-const FEED: &str = "https://api.github.com/repos/Sagitit/not-another-dock/releases/latest";
+const FEED: &str = "https://api.github.com/repos/Sagitit/notanotherdock/releases/latest";
 const ASSETS: [&str; 2] = ["NotAnotherDock.exe", "HarborDock.exe"];
 /// How often to ask, and how long nobody must have used the PC before switching.
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);

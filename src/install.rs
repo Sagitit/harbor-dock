@@ -300,7 +300,7 @@ fn write_uninstall_entry(exe: &Path) {
         set_sz(key, "DisplayIcon", &format!("{exe_s},0"));
         set_sz(key, "InstallLocation", &dir);
         set_sz(key, "UninstallString", &format!("\"{exe_s}\" --uninstall"));
-        set_sz(key, "URLInfoAbout", "https://github.com/Sagitit/not-another-dock");
+        set_sz(key, "URLInfoAbout", "https://github.com/Sagitit/notanotherdock");
         set_dword(key, "NoModify", 1);
         set_dword(key, "NoRepair", 1);
         set_dword(key, "EstimatedSize", size_kb);

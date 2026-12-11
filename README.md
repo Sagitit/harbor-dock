@@ -10,8 +10,8 @@ A single 2.5 MB program written in Rust, drawn on the same GPU animation engine 
 
 [![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](#getting-started)
 [![Rust](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](#building-from-source)
-[![Version](https://img.shields.io/github/v/release/Sagitit/not-another-dock?style=for-the-badge&label=version&color=8A63D2)](https://github.com/Sagitit/not-another-dock/releases/latest)
-[![Download](https://img.shields.io/badge/Download-NotAnotherDock.exe-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Sagitit/not-another-dock/releases/latest)
+[![Version](https://img.shields.io/github/v/release/Sagitit/notanotherdock?style=for-the-badge&label=version&color=8A63D2)](https://github.com/Sagitit/notanotherdock/releases/latest)
+[![Download](https://img.shields.io/badge/Download-NotAnotherDock.exe-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Sagitit/notanotherdock/releases/latest)
 
 <br>
 
@@ -24,7 +24,7 @@ A single 2.5 MB program written in Rust, drawn on the same GPU animation engine 
 <br>
 
 > [!TIP]
-> **New in 1.2.3:** group pins into dock folders, adjust the spacing between glass pills, and add optional Codex and Claude Code usage widgets. [Read the full patch notes](https://github.com/Sagitit/not-another-dock/releases/tag/v1.2.3).
+> **New in 1.2.3:** group pins into dock folders, adjust the spacing between glass pills, and add optional Codex and Claude Code usage widgets. [Read the full patch notes](https://github.com/Sagitit/notanotherdock/releases/tag/v1.2.3).
 
 ## Highlights
 
@@ -104,7 +104,7 @@ A settings window like Windows 11's own: the speed of every animation, Reduce mo
 
 ## Getting started
 
-1. Download **NotAnotherDock.exe** from the [latest release](https://github.com/Sagitit/not-another-dock/releases/latest).
+1. Download **NotAnotherDock.exe** from the [latest release](https://github.com/Sagitit/notanotherdock/releases/latest).
 2. Double-click it and choose **Install**. It goes in your own apps folder (no admin needed) and starts. Choose **Just run it** to run it without installing.
 3. Right-click the dock and choose **Start with Windows** to keep it. In **Settings > Behaviour > How it starts** pick **Normal** (with your other startup apps), **Early** (before them, without their wait) or **Service** (a small Windows service starts the dock the moment you sign in, before anything else). Service asks for your OK in a Windows prompt.
 
@@ -230,7 +230,7 @@ Use **Copy support log** to inspect the report. **Discard recording** clears an 
 
 ## Code signing policy
 
-The standalone releases are currently unsigned. [Sagitit](https://github.com/Sagitit) maintains the repository, reviews changes, and approves releases. The [Windows build](https://github.com/Sagitit/not-another-dock/actions/workflows/windows-build.yml) produces installer artifacts from this repository for signing.
+The standalone releases are currently unsigned. [Sagitit](https://github.com/Sagitit) maintains the repository, reviews changes, and approves releases. The [Windows build](https://github.com/Sagitit/notanotherdock/actions/workflows/windows-build.yml) produces installer artifacts from this repository for signing.
 
 To enable automatic installation in a signed standalone build, set `DOCK_UPDATE_SIGNER_SHA256` at compile time to the 64-character SHA-256 fingerprint of the expected signing certificate. In GitHub Actions, set it as a repository variable of the same name. The updater checks the file digest, embedded version, Windows Authenticode trust, and exact signer before it stages the installer and again before it runs it. If the signing certificate changes, distribute a new build with the replacement fingerprint through a trusted channel.
 
@@ -244,7 +244,7 @@ See the [privacy policy](PRIVACY.md) for the app's network requests and optional
 
 ## Credits
 
-Built with the help of AI ([Claude Code](https://claude.com/claude-code), reviewed by [Codex](https://github.com/openai/codex)). Found a bug? [Open an issue](https://github.com/Sagitit/not-another-dock/issues).
+Built with the help of AI ([Claude Code](https://claude.com/claude-code), reviewed by [Codex](https://github.com/openai/codex)). Found a bug? [Open an issue](https://github.com/Sagitit/notanotherdock/issues).
 
 <div align="center">
 <br>
