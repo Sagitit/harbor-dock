@@ -1,9 +1,9 @@
 # Microsoft Store package
 
-Build on Windows x64 with the Rust Windows GNU toolchain and Microsoft's [MakeAppx tool](https://learn.microsoft.com/en-us/windows/msix/package/create-app-package-with-makeappx-tool). Use the identity name, publisher distinguished name, and publisher display name from **Product identity** in [Partner Center](https://partner.microsoft.com/dashboard).
+Build on Windows x64 with the Rust Windows GNU toolchain and Microsoft's [MakeAppx tool](https://learn.microsoft.com/en-us/windows/msix/package/create-app-package-with-makeappx-tool). Use the identity name, publisher distinguished name, and publisher display name from **Product identity** in [Partner Center](https://partner.microsoft.com/dashboard). The app display name must match a name reserved for the product.
 
 ```powershell
-./packaging/msix/build.ps1 -IdentityName '<Package identity name>' -Publisher '<Publisher>' -PublisherDisplayName '<Publisher display name>' -MakeAppx '<Path to x64 MakeAppx.exe>'
+./packaging/msix/build.ps1 -IdentityName '<Package identity name>' -Publisher '<Publisher>' -PublisherDisplayName '<Publisher display name>' -AppDisplayName '<Reserved app name>' -MakeAppx '<Path to x64 MakeAppx.exe>'
 ```
 
 The script validates and writes an unsigned x64 MSIX under `target/msix`. Microsoft handles signing when it certifies the Store submission. A package built with a development identity is for local validation.

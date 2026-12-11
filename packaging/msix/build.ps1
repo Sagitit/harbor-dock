@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)] [ValidatePattern('^[A-Za-z0-9.-]{3,50}$')] [string] $IdentityName,
     [Parameter(Mandatory)] [string] $Publisher,
     [Parameter(Mandatory)] [string] $PublisherDisplayName,
-    [Parameter(Mandatory)] [string] $MakeAppx
+    [Parameter(Mandatory)] [string] $MakeAppx,
+    [ValidateNotNullOrEmpty()] [string] $AppDisplayName = 'Harbor Dock'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,7 +72,8 @@ try {
 
     $safeName = [System.Security.SecurityElement]::Escape($IdentityName)
     $safePublisher = [System.Security.SecurityElement]::Escape($Publisher)
-    $safeDisplayName = [System.Security.SecurityElement]::Escape($PublisherDisplayName)
+    $safePublisherDisplayName = [System.Security.SecurityElement]::Escape($PublisherDisplayName)
+    $safeAppDisplayName = [System.Security.SecurityElement]::Escape($AppDisplayName)
     $manifest = @"
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
@@ -82,8 +84,8 @@ try {
          IgnorableNamespaces="uap uap10 desktop rescap">
   <Identity Name="$safeName" Publisher="$safePublisher" Version="$version" ProcessorArchitecture="x64" />
   <Properties>
-    <DisplayName>Harbor Dock</DisplayName>
-    <PublisherDisplayName>$safeDisplayName</PublisherDisplayName>
+    <DisplayName>$safeAppDisplayName</DisplayName>
+    <PublisherDisplayName>$safePublisherDisplayName</PublisherDisplayName>
     <Description>A customizable desktop dock for Windows 11.</Description>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -95,12 +97,12 @@ try {
   </Resources>
   <Applications>
     <Application Id="HarborDock" Executable="HarborDock.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
-      <uap:VisualElements DisplayName="Harbor Dock" Description="A customizable desktop dock for Windows 11."
+      <uap:VisualElements DisplayName="$safeAppDisplayName" Description="A customizable desktop dock for Windows 11."
                           Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"
                           BackgroundColor="transparent" />
       <Extensions>
         <desktop:Extension Category="windows.startupTask" Executable="HarborDock.exe" EntryPoint="Windows.FullTrustApplication">
-          <desktop:StartupTask TaskId="HarborDockStartup" Enabled="false" DisplayName="Harbor Dock" />
+          <desktop:StartupTask TaskId="HarborDockStartup" Enabled="false" DisplayName="$safeAppDisplayName" />
         </desktop:Extension>
       </Extensions>
     </Application>
