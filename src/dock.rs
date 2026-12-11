@@ -58,8 +58,8 @@ pub const WM_APP_DROP_LEAVE: u32 = WM_APP + 81;
 pub const TIMER_FRAME_RETRY: usize = 20;
 /// Dock timer: try again to close the gap of a drag that left while the dock was busy.
 pub const TIMER_DROP_LEAVE: usize = 21;
-/// Dock timer: fit the window to the resting dock after the last launch bounce.
-pub const TIMER_BOUNCE_REGION: usize = 22;
+/// Dock timer: return bounced icons to the dock after their animation settles.
+pub const TIMER_BOUNCE: usize = 22;
 /// The Recycle Bin's picture, as an icon "path": BIN_ICON + "full" or "empty".
 const BIN_ICON: &str = "::bin-";
 
@@ -156,6 +156,7 @@ pub struct Item {
     sprite: SpriteVisual,
     sprite_rest: Vector3,
     bounce_until: Option<std::time::Instant>,
+    bounce_window: Option<BounceWindow>,
     /// The running-app mark: a group of up to three dots or bars (`marks`), one per window.
     dot: ContainerVisual,
     marks: Vec<SpriteVisual>,
@@ -794,6 +795,7 @@ impl Dock {
             sprite,
             sprite_rest,
             bounce_until: None,
+            bounce_window: None,
             dot,
             marks,
             mark_count: 0,
@@ -1054,6 +1056,9 @@ impl Dock {
             self.sync_liquid();
             if hide {
                 self.reveal_show = false;
+                for item in &mut self.items {
+                    item.end_bounce();
+                }
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
@@ -1516,7 +1521,7 @@ impl Dock {
     /// The region is a plain rectangle: Windows cuts a window's region with hard, stepped edges,
     /// so a rounded one would chop the glass's smooth corners. (Only the few clear pixels in each
     /// corner take clicks they otherwise wouldn't.)
-    fn rest_region_bounds(&self) -> RECT {
+    fn set_rest_region(&self) {
         let m = self.metrics();
         let l = &self.rest;
         let bottom = (m.win_h + self.margin_px()) as i32;
@@ -1527,36 +1532,16 @@ impl Dock {
         let drift = self.rest_offset();
         let top = (m.win_h - m.plate_h - pad + drift.Y).max(0.0) as i32;
         let (left, right) = if self.widget_wide() { (0, self.win_w as i32) } else { ((l.outer_left - pad + drift.X).floor() as i32, (l.outer_right + pad + drift.X).ceil() as i32) };
-        if self.tucked {
+        let area = if self.tucked {
             let strip = (3.0 * m.s).round().max(2.0) as i32 + self.margin_px() as i32;
             RECT { left: l.outer_left.round() as i32, top: bottom - strip, right: l.outer_right.round() as i32, bottom }
         } else {
             RECT { left, top, right, bottom: if self.cfg.auto_hide { bottom } else { m.win_h as i32 } }
-        }
-    }
-
-    fn set_rest_region(&self) {
-        if !self.tucked {
-            if let Some(delay) = self.bounce_region_delay() {
-                self.set_hover_region();
-                unsafe { SetTimer(self.hwnd, TIMER_BOUNCE_REGION, delay, None); }
-                return;
-            }
-        }
-        let area = self.rest_region_bounds();
+        };
         unsafe {
             let rgn = CreateRectRgn(area.left, area.top, area.right, area.bottom);
             SetWindowRgn(self.hwnd, rgn, true);
         }
-    }
-
-    /// The extra drawing room for the bounce does not enlarge the dock's resting hit target.
-    pub fn bounce_region_pass_through(&self, point: POINT) -> bool {
-        if self.hovering || self.tucked || self.dragging() || self.file_drop.is_some() || self.bounce_region_delay().is_none() {
-            return false;
-        }
-        let area = self.rest_region_bounds();
-        !(area.left..area.right).contains(&point.x) || !(area.top..area.bottom).contains(&point.y)
     }
 
     // ---------------------------------------------------------------- auto-hide
@@ -1573,7 +1558,8 @@ impl Dock {
             // Smart hide: nothing covers the dock, so it stays.
             return;
         }
-        if let Some(delay) = self.bounce_region_delay() {
+        if let Some(delay) = self.items.iter().filter_map(|item| item.bounce_until).max()
+            .and_then(|end| bounce_settle_delay(end, std::time::Instant::now())) {
             unsafe { SetTimer(self.hwnd, TIMER_AUTOHIDE, delay, None); }
             return;
         }
@@ -1846,7 +1832,6 @@ impl Dock {
             self.hovering = true;
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_REGION);
-                let _ = KillTimer(self.hwnd, TIMER_BOUNCE_REGION);
                 let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2548,25 +2533,45 @@ impl Dock {
     }
 
     fn bounce(&mut self, i: usize) {
-        if !self.cfg.bounces() {
+        if !self.cfg.bounces() || self.hidden || self.tucked {
             return;
         }
         let base = self.metrics().base;
         let it = &mut self.items[i];
-        if start_bounce(&self.gfx.compositor, &it.sprite, base, it.sprite_rest, &mut it.bounce_until, std::time::Instant::now()).is_ok()
-            && !self.hovering && !self.tucked {
-            self.set_rest_region();
+        let now = std::time::Instant::now();
+        if it.bounce_until.is_some_and(|end| now < end) {
+            return;
         }
+        let started = (|| -> Result<()> {
+            let overlay = BounceWindow::new(&self.gfx, &it.slot, &it.sprite)?;
+            overlay.sprite.SetOffset(it.sprite_rest)?;
+            start_bounce(&self.gfx.compositor, &overlay.sprite, base, it.sprite_rest, &mut it.bounce_until, std::time::Instant::now())?;
+            it.sprite.SetIsVisible(false)?;
+            unsafe { let _ = ShowWindow(overlay.hwnd, SW_SHOWNOACTIVATE); }
+            it.bounce_window = Some(overlay);
+            Ok(())
+        })();
+        if started.is_err() {
+            // A compositor/window setup failure still allows the normal dock animation.
+            it.end_bounce();
+            let _ = start_bounce(&self.gfx.compositor, &it.sprite, base, it.sprite_rest, &mut it.bounce_until, std::time::Instant::now());
+        }
+        self.on_bounce_timer();
     }
 
-    fn bounce_region_delay(&self) -> Option<u32> {
-        let end = self.items.iter().filter_map(|item| item.bounce_until).max()?;
-        bounce_clip_delay(end, std::time::Instant::now())
-    }
-
-    pub fn on_bounce_region_timer(&self) {
-        if !self.hovering && !self.dragging() && self.file_drop.is_none() {
-            self.set_rest_region();
+    pub fn on_bounce_timer(&mut self) {
+        let now = std::time::Instant::now();
+        let mut next = None;
+        for item in &mut self.items {
+            let Some(end) = item.bounce_until else { continue };
+            if let Some(delay) = bounce_settle_delay(end, now) {
+                next = Some(next.map_or(delay, |next: u32| next.min(delay)));
+            } else {
+                item.end_bounce();
+            }
+        }
+        if let Some(delay) = next {
+            unsafe { SetTimer(self.hwnd, TIMER_BOUNCE, delay, None); }
         }
     }
 
@@ -2726,9 +2731,9 @@ impl Dock {
                 self.on_status_timer();
                 Reply::Handled
             }
-            Event::Timer(id) if id == TIMER_BOUNCE_REGION => {
+            Event::Timer(id) if id == TIMER_BOUNCE => {
                 unsafe { let _ = KillTimer(hwnd, id); }
-                self.on_bounce_region_timer();
+                self.on_bounce_timer();
                 Reply::Handled
             }
             // So does the glass (and a return waiting for its first new picture finishes).
@@ -3133,7 +3138,80 @@ impl Dock {
     }
 }
 
-fn bounce_clip_delay(end: std::time::Instant, now: std::time::Instant) -> Option<u32> {
+struct BounceWindow {
+    hwnd: HWND,
+    _gfx: Gfx,
+    sprite: SpriteVisual,
+}
+
+impl BounceWindow {
+    fn new(dock: &Gfx, slot: &ContainerVisual, sprite: &SpriteVisual) -> Result<Self> {
+        let mut rect = RECT::default();
+        let hwnd = unsafe {
+            GetWindowRect(dock.hwnd, &mut rect)?;
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("STATIC"), PCWSTR::null(), WS_POPUP,
+                rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                dock.hwnd, None, None, None,
+            )?
+        };
+        let result = (|| {
+            // A layered, transparent window lets input reach windows in other processes.
+            // The compositor supplies the artwork and the ordinary dock keeps its input region.
+            unsafe {
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+                let mut affinity = 0;
+                if GetWindowDisplayAffinity(dock.hwnd, &mut affinity).is_ok() && affinity == WDA_EXCLUDEFROMCAPTURE.0 {
+                    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                }
+            }
+            let gfx = Gfx::new(&dock.engine(), hwnd)?;
+            let c = &gfx.compositor;
+            let proxy = c.CreateContainerVisual()?;
+            proxy.SetSize(slot.Size()?)?;
+            proxy.SetCenterPoint(slot.CenterPoint()?)?;
+            for (dst, src, properties) in [
+                (&gfx.root, &dock.root, &["Offset", "Opacity"][..]),
+                (&proxy, slot, &["Offset", "Scale", "Opacity"][..]),
+            ] {
+                for property in properties {
+                    let animation = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("source.{property}")))?;
+                    animation.SetReferenceParameter(&HSTRING::from("source"), src)?;
+                    dst.StartAnimation(&HSTRING::from(*property), &animation)?;
+                }
+            }
+            let icon = c.CreateSpriteVisual()?;
+            icon.SetSize(sprite.Size()?)?;
+            icon.SetBrush(&sprite.Brush()?)?;
+            proxy.Children()?.InsertAtTop(&icon)?;
+            gfx.root.Children()?.InsertAtTop(&proxy)?;
+            Ok(Self { hwnd, _gfx: gfx, sprite: icon })
+        })();
+        if result.is_err() {
+            unsafe { let _ = DestroyWindow(hwnd); }
+        }
+        result
+    }
+}
+
+impl Drop for BounceWindow {
+    fn drop(&mut self) {
+        unsafe { let _ = DestroyWindow(self.hwnd); }
+    }
+}
+
+impl Item {
+    fn end_bounce(&mut self) {
+        self.bounce_until = None;
+        if let Some(overlay) = self.bounce_window.take() {
+            let _ = self.sprite.SetIsVisible(true);
+            drop(overlay);
+        }
+    }
+}
+
+fn bounce_settle_delay(end: std::time::Instant, now: std::time::Instant) -> Option<u32> {
     // Give the compositor two frames at 60 Hz to present the final resting position.
     let end = end + std::time::Duration::from_millis(34);
     (end > now).then(|| end.duration_since(now).as_millis() as u32 + 1)
@@ -3170,55 +3248,60 @@ fn start_bounce(c: &Compositor, sprite: &SpriteVisual, base: f32, rest: Vector3,
 mod bounce_tests {
     use super::*;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-    use windows::Win32::System::WinRT::*;
 
     #[test]
-    fn rest_clip_waits_for_the_bounce_and_the_final_compositor_frame() {
+    fn the_overlay_waits_for_the_bounce_and_the_final_compositor_frame() {
         use std::time::{Duration, Instant};
         let now = Instant::now();
         let end = now + Duration::from_millis(300);
-        assert_eq!(bounce_clip_delay(end, now), Some(335));
-        assert_eq!(bounce_clip_delay(end, end), Some(35));
-        assert_eq!(bounce_clip_delay(end, end + Duration::from_millis(34)), None);
+        assert_eq!(bounce_settle_delay(end, now), Some(335));
+        assert_eq!(bounce_settle_delay(end, end), Some(35));
+        assert_eq!(bounce_settle_delay(end, end + Duration::from_millis(34)), None);
     }
 
     #[test]
     #[ignore = "requires a Windows desktop compositor"]
-    fn clicks_keep_the_current_bounce_until_it_finishes() {
+    fn the_click_through_layer_keeps_an_existing_bounce_until_it_finishes() {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let _queue = unsafe {
-            CreateDispatcherQueueController(DispatcherQueueOptions {
-                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-                threadType: DQTYPE_THREAD_CURRENT,
-                apartmentType: DQTAT_COM_STA,
-            })
-        }.unwrap();
-        let c = Compositor::new().unwrap();
-        let sprite = c.CreateSpriteVisual().unwrap();
-        sprite.SetSize(v2(54.0, 54.0)).unwrap();
-        let rest = v3(-4.0, -4.0, 0.0);
-        sprite.SetOffset(rest).unwrap();
-        let prop = HSTRING::from("Offset");
-
-        let now = std::time::Instant::now();
-        let mut until = None;
-        start_bounce(&c, &sprite, 46.0, rest, &mut until, now).unwrap();
-        let end = until.unwrap();
-        let first = sprite.TryGetAnimationController(&prop).unwrap();
-        first.Pause().unwrap();
-        first.SetProgress(0.25).unwrap();
-        for n in 1..=12 {
-            let at = now + std::time::Duration::from_millis(n * 30);
-            start_bounce(&c, &sprite, 46.0, rest, &mut until, at).unwrap();
-            assert_eq!(until, Some(end));
-            assert_eq!(sprite.TryGetAnimationController(&prop).unwrap(), first);
+        let engine = crate::gfx::Engine::new().unwrap();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
+                w!("STATIC"), PCWSTR::null(), WS_POPUP, -30000, -30000, 180, 130,
+                None, None, None, None,
+            ).unwrap()
+        };
+        let gfx = Gfx::new(&engine, hwnd).unwrap();
+        let slot = gfx.compositor.CreateContainerVisual().unwrap();
+        let sprite = gfx.compositor.CreateSpriteVisual().unwrap();
+        let brush = gfx.compositor.CreateColorBrushWithColor(color((70, 200, 120, 255))).unwrap();
+        sprite.SetBrush(&brush).unwrap();
+        sprite.SetSize(v2(32.0, 32.0)).unwrap();
+        let overlay = BounceWindow::new(&gfx, &slot, &sprite).unwrap();
+        unsafe {
+            let pass_through = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
+            assert_eq!(GetWindowLongPtrW(overlay.hwnd, GWL_EXSTYLE) & pass_through, pass_through);
+            assert_eq!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & pass_through, 0);
+            let _ = ShowWindow(overlay.hwnd, SW_SHOWNOACTIVATE);
         }
 
-        start_bounce(&c, &sprite, 46.0, rest, &mut until, end).unwrap();
+        let c = &gfx.compositor;
+        let rest = v3(0.0, 0.0, 0.0);
+        let now = std::time::Instant::now();
+        let mut until = None;
+        start_bounce(c, &overlay.sprite, 32.0, rest, &mut until, now).unwrap();
+        let end = until.unwrap();
+        for n in 1..=12 {
+            let at = now + std::time::Duration::from_millis(n * 30);
+            start_bounce(c, &overlay.sprite, 32.0, rest, &mut until, at).unwrap();
+            assert_eq!(until, Some(end));
+        }
+        start_bounce(c, &overlay.sprite, 32.0, rest, &mut until, end).unwrap();
         assert!(until.unwrap() > end);
-        assert_ne!(sprite.TryGetAnimationController(&prop).unwrap(), first);
-        sprite.StopAnimation(&prop).unwrap();
-        assert_eq!(sprite.Offset().unwrap(), rest);
+
+        drop(overlay);
+        drop(gfx);
+        unsafe { DestroyWindow(hwnd).unwrap(); }
     }
 }
 

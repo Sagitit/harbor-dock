@@ -6,6 +6,7 @@ use super::usage_source::{Provider, Reading, unix_now};
 use super::{Ctx, Drawn, Widget, WidgetId};
 use crate::config::Config;
 use crate::menu::Entry;
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,8 @@ const HELP: usize = 1;
 const DONE: usize = 2;
 const PERIODS: [(u64, &str); 2] = [(300, "5-hour"), (10_080, "Weekly")];
 const CLAUDE_HELPER: &str = include_str!("../../docs/claude-usage-statusline.ps1");
+const CLAUDE_POWERSHELL_OPTIONS: &str = " -NonInteractive -ExecutionPolicy RemoteSigned";
+const CLAUDE_POLICY_GUIDE: &str = "If you used the dock's earlier example, replace only its statusLine command with the one above. RemoteSigned applies to this PowerShell process. If your organization uses Group Policy to block the helper, ask your administrator about a permitted status line helper.\r\n\r\n";
 
 pub(super) struct UsageWidget {
     provider: Provider,
@@ -55,7 +58,33 @@ impl UsageWidget {
 
 fn quota_windows(reading: &Reading, now: u64) -> [Option<&UsageWindow>; PERIODS.len()] {
     let Reading::Ready(snapshot) = reading else { return [None; PERIODS.len()] };
-    PERIODS.map(|(minutes, _)| snapshot.active(now).find(|window| window.minutes == Some(minutes)))
+    let mut slots = PERIODS.map(|(minutes, _)| snapshot.active(now).find(|window| window.minutes == Some(minutes)));
+    let preferred = slots;
+    let other = snapshot.active(now).filter(|window| !preferred.iter().flatten().any(|chosen| std::ptr::eq(*chosen, *window)));
+    for (slot, window) in slots.iter_mut().filter(|slot| slot.is_none()).zip(other) {
+        *slot = Some(window);
+    }
+    slots
+}
+
+fn quota_label(period: usize, window: Option<&UsageWindow>) -> Cow<'static, str> {
+    let Some(window) = window else { return PERIODS[period].1.into() };
+    match window.minutes {
+        None => "Usage".into(),
+        Some(minutes) => {
+            if let Some((_, label)) = PERIODS.iter().find(|(known, _)| *known == minutes) {
+                return (*label).into();
+            }
+            let (length, unit) = if minutes.is_multiple_of(1440) {
+                (minutes / 1440, 'd')
+            } else if minutes.is_multiple_of(60) {
+                (minutes / 60, 'h')
+            } else {
+                (minutes, 'm')
+            };
+            format!("{length}{unit}").into()
+        }
+    }
 }
 
 fn compact_page(page: Option<usize>, windows: &[Option<&UsageWindow>; PERIODS.len()]) -> usize {
@@ -108,19 +137,20 @@ impl Widget for UsageWidget {
     }
 
     fn key(&self, _ctx: &Ctx) -> String {
-        let used = quota_windows(&self.reading, unix_now()).map(|window| window.map(|window| window.used));
+        let used = quota_windows(&self.reading, unix_now()).map(|window| window.map(|window| (window.minutes, window.used)));
         format!("{:?}|{used:?}", self.page)
     }
 
     fn draw(&mut self, ctx: &Ctx, surface: &CompositionDrawingSurface) -> Result<Drawn> {
         let windows = quota_windows(&self.reading, unix_now());
+        let labels: [_; PERIODS.len()] = std::array::from_fn(|i| quota_label(i, windows[i]));
         let selected = compact_page(self.page, &windows);
         let s = ctx.s;
         let (pad, logo_side, track_gap) = (12.0 * s, 20.0 * s, 8.0 * s);
         let (label_size, value_size) = (11.5 * s, 12.5 * s);
         let brand = if self.logo.is_some() { logo_side } else { measure(ctx, self.name(), Face::Bold, value_size).ceil() };
         let first = pad + brand + 8.0 * s;
-        let label_width = PERIODS.iter().map(|(_, label)| measure(ctx, label, Face::Text, label_size)).fold(0.0, f32::max).ceil();
+        let label_width = labels.iter().map(|label| measure(ctx, label, Face::Text, label_size)).fold(0.0, f32::max).ceil();
         let value_width = ["99.9%", "100%"].iter().map(|value| measure(ctx, value, Face::Bold, value_size)).fold(0.0, f32::max).ceil();
         let UsageLayout { w, min, max, wide } = layout(ctx.width, first + pad, label_width + value_width, track_gap, s);
         let right = w - pad;
@@ -140,7 +170,7 @@ impl Widget for UsageWidget {
                 p.text(self.name(), pad, mid, pad + brand + s, Face::Bold, value_size, ink, 0.96)?;
             }
             for (position, period) in visible.enumerate() {
-                let label = PERIODS[period].1;
+                let label = &labels[period];
                 let window = windows[period];
                 let value = window.map_or_else(|| "—".into(), |window| percentage(window.used));
                 let value_text_width = measure(ctx, &value, Face::Bold, value_size);
@@ -232,8 +262,9 @@ impl Widget for UsageWidget {
         let visible = if self.wide { 0..PERIODS.len() } else { selected..selected + 1 };
         let mut tip = self.id().title().to_owned();
         for period in visible {
-            let label = PERIODS[period].1;
-            let usage = windows[period].map_or_else(|| "unavailable".into(), |window| format!("{} used", percentage(window.used)));
+            let window = windows[period];
+            let label = quota_label(period, window);
+            let usage = window.map_or_else(|| "unavailable".into(), |window| format!("{} used", percentage(window.used)));
             tip.push_str(&format!(" · {label} {usage}"));
         }
         if !self.wide {
@@ -255,14 +286,24 @@ pub(crate) fn open_setup(id: WidgetId) {
                 let script = dir.join("claude-usage-statusline.ps1");
                 write_setup_file(&script, CLAUDE_HELPER)?;
                 refresh_claude_helper();
-                let settings = serde_json::json!({"statusLine": {"type": "command", "command": format!("powershell.exe -NoLogo -NoProfile -File \"{}\"", script.display())}});
+                let settings = serde_json::json!({"statusLine": {"type": "command", "command": format!("powershell.exe -NoLogo -NoProfile{CLAUDE_POWERSHELL_OPTIONS} -File \"{}\"", script.display())}});
                 ("Claude Usage.txt", format!(
-                    "Claude Usage\r\n\r\nIf you have no status line, add the statusLine entry below to your Claude Code user settings. Merge it into the existing JSON to keep your preferences.\r\n\r\n{settings:#}\r\n\r\nIf you already have a status line, keep its command. A PowerShell status line can call the helper with -StatusLineJson $json -SnapshotOnly after reading the Claude Code JSON into $json.\r\n\r\nHelper: {}\r\n\r\nTurn on Claude Usage in Settings > Widgets. Claude Code provides subscription usage after the first response in an eligible session. The helper saves the 5-hour and 7-day percentages, reset timestamps and observation time locally. Click the widget for reset countdowns and the age of the last reading.\r\n\r\nClaude Code status line documentation\r\nhttps://code.claude.com/docs/en/statusline#available-data\r\n", script.display(),
+                    "Claude Usage\r\n\r\nIf you have no status line, add the statusLine entry below to your Claude Code user settings. Merge it into the existing JSON to keep your preferences.\r\n\r\n{settings:#}\r\n\r\n{CLAUDE_POLICY_GUIDE}If you already have a custom status line, keep its command. A PowerShell status line can call the helper with -StatusLineJson $json -SnapshotOnly after reading the Claude Code JSON into $json.\r\n\r\nHelper: {}\r\n\r\nTurn on Claude Usage in Settings > Widgets. Claude Code provides subscription usage after the first response in an eligible session. The helper saves the 5-hour and 7-day percentages, reset timestamps and observation time locally. Click the widget for reset countdowns and the age of the last reading.\r\n\r\nClaude Code status line documentation\r\nhttps://code.claude.com/docs/en/statusline#available-data\r\n", script.display(),
                 ))
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unknown usage widget")),
         };
         let guide = dir.join(name);
+        if id == WidgetId::ClaudeUsage {
+            let mut saved = String::new();
+            if std::fs::File::open(&guide).and_then(|file| file.take(8192).read_to_string(&mut saved)).is_ok() {
+                let original = text.replace(CLAUDE_POWERSHELL_OPTIONS, "").replace(CLAUDE_POLICY_GUIDE, "")
+                    .replace("have a custom status line", "have a status line");
+                if saved == original {
+                    std::fs::write(&guide, &text)?;
+                }
+            }
+        }
         write_setup_file(&guide, &text)?;
         Ok(guide)
     })();
@@ -378,6 +419,19 @@ mod tests {
         assert_eq!(compact_page(None, &weekly_only), 1);
         assert_eq!(compact_page(Some(0), &weekly_only), 0);
         assert!(quota_windows(&reading, 200).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_reported_duration_and_an_unlabelled_window_fill_the_usage_slots() {
+        let reading = Reading::Ready(Snapshot {
+            observed_at: 1,
+            windows: vec![window(15, 100), UsageWindow { minutes: None, used: 73.0, resets_at: None }],
+        });
+        let [first, second] = quota_windows(&reading, 10);
+        assert_eq!(quota_label(0, first), "15m");
+        assert_eq!(first.unwrap().used, 42.0);
+        assert_eq!(quota_label(1, second), "Usage");
+        assert_eq!(second.unwrap().used, 73.0);
     }
 
     #[test]

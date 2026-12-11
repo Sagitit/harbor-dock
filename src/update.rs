@@ -309,8 +309,7 @@ fn check_and_download() -> std::result::Result<Status, String> {
     let dir = update_dir().ok_or("no place to keep the download")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("HarborDock-{v}.exe"));
-    let part = dir.join(format!("HarborDock-{v}.part.exe"));
-    let mut staging = OpenOptions::new().write(true).create_new(true).open(&part).map_err(|e| e.to_string())?;
+    let (part, mut staging) = create_staging_file(&dir, &v).map_err(|e| e.to_string())?;
     let downloaded = crate::net::get_into(url, MAX_DOWNLOAD, "application/octet-stream", &mut staging);
     drop(staging);
     let staged = downloaded.and_then(|_| {
@@ -327,6 +326,14 @@ fn check_and_download() -> std::result::Result<Status, String> {
     std::fs::write(&ready, format!("{v}\n{}\n", hex_sha256(want))).map_err(|e| e.to_string())?;
     crate::health::log(&format!("update: version {v} downloaded and checked"));
     Ok(Status::Ready(v))
+}
+
+fn create_staging_file(dir: &Path, version: &str) -> std::io::Result<(PathBuf, File)> {
+    // A killed download can leave its file behind, so give each attempt its own path.
+    let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }.map_err(std::io::Error::other)?;
+    let part = dir.join(format!("HarborDock-{version}-{id:?}.part.exe"));
+    let file = OpenOptions::new().write(true).create_new(true).open(&part)?;
+    Ok((part, file))
 }
 
 /// A downloaded update newer than this copy, still matching its checksum.
@@ -524,6 +531,21 @@ fn hex_sha256(hash: [u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_leftover_partial_download_does_not_block_the_next_attempt() {
+        let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }.unwrap();
+        let dir = std::env::temp_dir().join(format!("dock-update-{id:?}"));
+        std::fs::create_dir(&dir).unwrap();
+        let (first, file) = create_staging_file(&dir, "1.2.3").unwrap();
+        drop(file);
+        let (retry, file) = create_staging_file(&dir, "1.2.3").unwrap();
+        drop(file);
+        assert_ne!(first, retry);
+        assert!(first.is_file());
+        for path in [first, retry] { std::fs::remove_file(path).unwrap(); }
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     #[ignore = "requires a trusted Authenticode-signed PE fixture and its signer fingerprint"]

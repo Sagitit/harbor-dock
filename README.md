@@ -215,10 +215,12 @@ Turn on **Codex Usage** or **Claude Usage** in **Settings → Widgets**. Select 
 {
   "statusLine": {
     "type": "command",
-    "command": "powershell.exe -NoLogo -NoProfile -File \"C:\\Users\\you\\.not-another-dock\\usage\\claude-usage-statusline.ps1\""
+    "command": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File \"C:\\Users\\you\\.not-another-dock\\usage\\claude-usage-statusline.ps1\""
   }
 }
 ```
+
+If you used the earlier example, replace its `statusLine.command` with the updated command. `RemoteSigned` applies to the PowerShell process started by the status line command. If your organization uses Group Policy to block the helper, ask your administrator about a permitted status line helper.
 
 Claude Code provides subscription rate limits after the first response in an eligible session. The helper saves only the 5-hour and 7-day percentages, reset timestamps, and observation time in `%LOCALAPPDATA%\HarborDock\claude-usage.json`. The dock displays the last saved reading and its age. To stop saving readings, remove the helper from your status line. You can also delete the snapshot file. [Claude Code status line data](https://code.claude.com/docs/en/statusline#available-data)
 
