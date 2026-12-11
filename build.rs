@@ -1,4 +1,4 @@
-//! Puts the app icon and version information into HarborDock.exe.
+//! Puts the app icon and version information into the Not Another Dock installer.
 //!
 //! Normally a resource compiler (rc.exe / windres) does this; to need nothing extra installed,
 //! this writes a small object file containing the `.rsrc` section.

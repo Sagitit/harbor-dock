@@ -4,8 +4,6 @@
 
 # Not Another Dock
 
-Previously published as Harbor Dock.
-
 **A fast, glassy dock for Windows 11, with widgets, live previews and a magic-lamp minimize.**
 
 A single 2.5 MB program written in Rust, drawn on the same GPU animation engine as Windows itself.
@@ -196,7 +194,7 @@ You need [Rust](https://rustup.rs) (GNU toolchain). From this folder:
 cargo build --release
 ```
 
-The program is written to `target\release\harbor-dock.exe`. If the build fails with long-path errors, pick a short build folder first:
+The program is written to `target\release\not-another-dock.exe`. If the build fails with long-path errors, pick a short build folder first:
 
 ```powershell
 $env:CARGO_TARGET_DIR = "C:\hd-build"

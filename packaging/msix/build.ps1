@@ -18,14 +18,14 @@ Push-Location $repo
 try {
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'Cargo could not read the package metadata.' }
-    $app = $metadata.packages | Where-Object name -eq 'harbor-dock'
+    $app = $metadata.packages | Where-Object name -eq 'not-another-dock'
     if ($app.version -notmatch '^\d+\.\d+\.\d+$') { throw 'A Store package needs a stable Cargo version.' }
     $version = $app.version + '.0'
 
     cargo build --locked --release --features store --target-dir $build
     if ($LASTEXITCODE) { throw 'The Store build failed.' }
 
-    $binary = Join-Path $build 'release/harbor-dock.exe'
+    $binary = Join-Path $build 'release/not-another-dock.exe'
     $pe = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($binary))
     try {
         $pe.BaseStream.Position = 0x3c
@@ -39,7 +39,7 @@ try {
 
     $artwork = Join-Path $stage 'Assets'
     New-Item -ItemType Directory -Path $artwork -Force | Out-Null
-    Copy-Item -LiteralPath $binary -Destination (Join-Path $stage 'HarborDock.exe')
+    Copy-Item -LiteralPath $binary -Destination (Join-Path $stage 'NotAnotherDock.exe')
     foreach ($file in @('LICENSE', 'NOTICE')) {
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $stage
     }
@@ -96,12 +96,12 @@ try {
     <Resource Language="en-us" />
   </Resources>
   <Applications>
-    <Application Id="HarborDock" Executable="HarborDock.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
+    <Application Id="HarborDock" Executable="NotAnotherDock.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
       <uap:VisualElements DisplayName="$safeAppDisplayName" Description="A customizable desktop dock for Windows 11."
                           Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"
                           BackgroundColor="transparent" />
       <Extensions>
-        <desktop:Extension Category="windows.startupTask" Executable="HarborDock.exe" EntryPoint="Windows.FullTrustApplication">
+        <desktop:Extension Category="windows.startupTask" Executable="NotAnotherDock.exe" EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask TaskId="HarborDockStartup" Enabled="false" DisplayName="$safeAppDisplayName" />
         </desktop:Extension>
       </Extensions>

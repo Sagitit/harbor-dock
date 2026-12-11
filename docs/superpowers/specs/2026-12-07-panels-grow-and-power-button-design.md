@@ -2,7 +2,7 @@
 
 ## Why
 
-Harbor Dock's pop-ups (calendar, Quick Settings, hidden icons, tray app menus, the dock's own
+Not Another Dock's pop-ups (calendar, Quick Settings, hidden icons, tray app menus, the dock's own
 right-click menu) slide up from behind an invisible edge just above the dock. They seem to come
 from nowhere. The owner wants each one to visibly come out of the thing that was clicked and go
 back into it.
@@ -48,7 +48,7 @@ The owner tried all five in a live demo and picked the morph.
 | Quick Settings | the clock-and-tray island |
 | Hidden icons | the ^ button |
 | A tray app's glass menu | the tray icon that was right-clicked |
-| The dock's right-click menu, and Harbor Dock's own tray menu | the dock (or the icon) where you clicked |
+| The dock's right-click menu, and Not Another Dock's own tray menu | the dock (or the icon) where you clicked |
 | Settings drop-downs (glass menus dropping from a box) | the box |
 
 ### How it moves
