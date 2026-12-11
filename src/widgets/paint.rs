@@ -114,6 +114,16 @@ impl Paint<'_> {
     /// The same, `a` as opaque (fading in or out).
     pub fn bar_faded(&self, x: f32, top: f32, w: f32, frac: f32, colour: (f32, f32, f32), a: f32) -> Result<()> {
         let bh = (3.0 * self.s).round().max(2.0);
+        self.draw_bar(x, top, w, bh, frac, colour, a)
+    }
+
+    /// A bar centred vertically on the text in its row.
+    pub fn centered_bar(&self, x: f32, mid: f32, w: f32, frac: f32, colour: (f32, f32, f32)) -> Result<()> {
+        let height = (3.0 * self.s).round().max(2.0);
+        self.draw_bar(x, mid - height / 2.0, w, height, frac, colour, 1.0)
+    }
+
+    fn draw_bar(&self, x: f32, top: f32, w: f32, bh: f32, frac: f32, colour: (f32, f32, f32), a: f32) -> Result<()> {
         self.round(x, top, x + w, top + bh, bh / 2.0, self.ink(), 0.22 * a)?;
         let fw = (w * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { bh } else { 0.0 });
         if fw > 0.0 {

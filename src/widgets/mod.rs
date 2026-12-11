@@ -12,6 +12,9 @@ pub mod resources;
 pub mod slot;
 pub mod steam;
 pub mod stocks;
+pub(crate) mod usage;
+mod usage_data;
+mod usage_source;
 pub mod weather;
 
 use crate::config::Config;
@@ -177,6 +180,8 @@ pub fn make(id: WidgetId) -> Option<Box<dyn Widget>> {
         WidgetId::Stocks => Some(Box::new(stocks::StocksWidget::default())),
         WidgetId::Battery => Some(Box::new(battery::BatteryWidget::default())),
         WidgetId::Steam => Some(Box::new(steam::SteamWidget::default())),
+        WidgetId::CodexUsage => Some(Box::new(usage::UsageWidget::new(usage_source::Provider::Codex))),
+        WidgetId::ClaudeUsage => Some(Box::new(usage::UsageWidget::new(usage_source::Provider::Claude))),
     }
 }
 
@@ -189,10 +194,12 @@ pub enum WidgetId {
     Stocks,
     Battery,
     Steam,
+    CodexUsage,
+    ClaudeUsage,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; 6] = [WidgetId::Music, WidgetId::Weather, WidgetId::Resources, WidgetId::Stocks, WidgetId::Battery, WidgetId::Steam];
+    pub const ALL: [WidgetId; 8] = [WidgetId::Music, WidgetId::Weather, WidgetId::Resources, WidgetId::Stocks, WidgetId::Battery, WidgetId::Steam, WidgetId::CodexUsage, WidgetId::ClaudeUsage];
 
     /// Its name in the settings file.
     /// Its name, as menus show it.
@@ -204,6 +211,8 @@ impl WidgetId {
             WidgetId::Stocks => "Stocks",
             WidgetId::Battery => "BatteryHub",
             WidgetId::Steam => "Downloads",
+            WidgetId::CodexUsage => "Codex Usage",
+            WidgetId::ClaudeUsage => "Claude Usage",
         }
     }
 
@@ -215,6 +224,8 @@ impl WidgetId {
             WidgetId::Stocks => "stocks",
             WidgetId::Battery => "battery",
             WidgetId::Steam => "steam",
+            WidgetId::CodexUsage => "codex_usage",
+            WidgetId::ClaudeUsage => "claude_usage",
         }
     }
 
@@ -240,6 +251,8 @@ pub fn set_enabled(cfg: &mut Config, id: WidgetId, on: bool) {
         WidgetId::Stocks => cfg.stocks = on,
         WidgetId::Battery => cfg.battery_hub = on,
         WidgetId::Steam => cfg.steam_downloads = on,
+        WidgetId::CodexUsage => cfg.codex_usage = on,
+        WidgetId::ClaudeUsage => cfg.claude_usage = on,
     }
 }
 
@@ -251,6 +264,8 @@ pub fn enabled(cfg: &Config, id: WidgetId) -> bool {
         WidgetId::Stocks => cfg.stocks,
         WidgetId::Battery => cfg.battery_hub,
         WidgetId::Steam => cfg.steam_downloads,
+        WidgetId::CodexUsage => cfg.codex_usage,
+        WidgetId::ClaudeUsage => cfg.claude_usage,
     }
 }
 
@@ -299,7 +314,7 @@ pub fn options(id: WidgetId) -> &'static [Opt] {
         ],
         WidgetId::Stocks => &[Text { key: "stocks_symbols", hint: "Symbols, like AAPL, MSFT", glyph: '\u{E8EC}' }],
         WidgetId::Steam => &[Switch { key: "downloads_browsers", label: "Browser downloads" }],
-        WidgetId::Battery => &[],
+        WidgetId::Battery | WidgetId::CodexUsage | WidgetId::ClaudeUsage => &[],
     }
 }
 

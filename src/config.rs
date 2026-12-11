@@ -16,6 +16,8 @@ pub struct Config {
     pub magnify_range: f32,
     /// Space between icons.
     pub spacing: f32,
+    /// Space between the apps, widgets, and clock and tray pills, at 100% scaling.
+    pub pill_spacing: f32,
     /// Space between icons and the edge of the dock background.
     pub padding: f32,
     /// Roundness of the dock background corners.
@@ -128,6 +130,9 @@ pub struct Config {
     pub steam_downloads: bool,
     /// The downloads widget also shows browser downloads (from the Downloads folder).
     pub downloads_browsers: bool,
+    /// Quota widgets for Codex CLI and Claude Code (off until enabled).
+    pub codex_usage: bool,
+    pub claude_usage: bool,
     /// How long the mouse rests on the clock or a tray icon before its label shows, in ms.
     pub tip_delay_ms: u32,
     /// Icons drawn for "light" or "dark", or "auto" (whatever Windows uses).
@@ -171,6 +176,52 @@ pub struct PinnedApp {
     pub path: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub args: String,
+    /// The launchers inside a dock folder, in display order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folder: Vec<PinnedApp>,
+}
+
+#[cfg(test)]
+#[test]
+fn dock_folder_pins_round_trip_alongside_legacy_pins() {
+    let pins = serde_json::json!([
+        {"name": "Explorer", "path": "explorer.exe"},
+        {"name": "Work", "path": "dock:folder:1", "folder": [
+            {"name": "Editor", "path": "editor.exe", "args": "--new-window"},
+            {"name": "Terminal", "path": "terminal.exe"}
+        ]}
+    ]);
+    let decoded: Vec<PinnedApp> = serde_json::from_value(pins.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), pins);
+}
+
+#[cfg(test)]
+#[test]
+fn an_existing_single_icon_folder_loads_as_a_regular_pin() {
+    let config: Config = serde_json::from_value(serde_json::json!({"pinned": [
+        {"name": "Explorer", "path": "explorer.exe"},
+        {"name": "Work", "path": "dock:folder:1", "folder": [
+            {"name": "Editor", "path": "editor.exe", "args": "--new-window"}
+        ]}
+    ]})).unwrap();
+    let config = config.sanitized();
+    assert_eq!(config.pinned[0].path, "explorer.exe");
+    assert_eq!(config.pinned[1].name, "Editor");
+    assert_eq!(config.pinned[1].path, "editor.exe");
+    assert_eq!(config.pinned[1].args, "--new-window");
+    assert!(config.pinned[1].folder.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn pill_spacing_preserves_the_default_for_existing_configurations() {
+    let legacy: Config = serde_json::from_str(r#"{"spacing":18.0}"#).unwrap();
+    assert_eq!(legacy.spacing, 18.0);
+    assert_eq!(legacy.pill_spacing, 10.0);
+
+    let updated: Config = serde_json::from_str(r#"{"spacing":18.0,"pill_spacing":24.0}"#).unwrap();
+    assert_eq!(updated.spacing, 18.0);
+    assert_eq!(serde_json::to_value(updated).unwrap()["pill_spacing"], 24.0);
 }
 
 impl Default for Config {
@@ -180,6 +231,7 @@ impl Default for Config {
             magnification: 1.75,
             magnify_range: 2.5,
             spacing: 8.0,
+            pill_spacing: 10.0,
             padding: 9.0,
             corner_radius: 20.0,
             bottom_margin: 8.0,
@@ -236,6 +288,8 @@ impl Default for Config {
             battery_hub_hidden: true,
             steam_downloads: false,
             downloads_browsers: true,
+            codex_usage: false,
+            claude_usage: false,
             tip_delay_ms: 500,
             icon_theme: "auto".into(),
             qs_brightness: true,
@@ -379,6 +433,8 @@ mod tests {
 }
 
 impl Config {
+    pub const MAX_PILL_SPACING: f32 = 40.0;
+
     pub fn effective_icon_style(&self) -> crate::gfx::IconStyle {
         use crate::gfx::{IconShape, IconStyle};
         if IconShape::from_setting(&self.icon_shape) == IconShape::Original {
@@ -468,6 +524,12 @@ impl Config {
     }
 
     fn sanitized(mut self) -> Config {
+        // Older builds could leave a single launcher wrapped in a dock folder.
+        for pin in &mut self.pinned {
+            while let [member] = pin.folder.as_mut_slice() {
+                *pin = std::mem::take(member);
+            }
+        }
         self.icon_size = self.icon_size.clamp(16.0, 256.0);
         self.preview_title_size = self.preview_title_size.clamp(9.0, 20.0);
         self.liquid_blur = self.liquid_blur.clamp(0.0, 12.0);
@@ -478,6 +540,7 @@ impl Config {
         self.magnification = self.magnification.clamp(1.0, 4.0);
         self.magnify_range = self.magnify_range.clamp(0.5, 10.0);
         self.spacing = self.spacing.clamp(0.0, 100.0);
+        self.pill_spacing = self.pill_spacing.clamp(0.0, Config::MAX_PILL_SPACING);
         self.padding = self.padding.clamp(0.0, 100.0);
         self.corner_radius = self.corner_radius.max(0.0);
         self.bottom_margin = self.bottom_margin.clamp(0.0, 500.0);
@@ -497,7 +560,7 @@ impl Config {
         crate::motion::scaled(self.animation_ms as f32, self.anim_speed, 100.0).round() as u32
     }
 
-    /// Bounce icons of apps that are starting.
+    /// Whether app icons bounce on launch.
     pub fn bounces(&self) -> bool {
         self.bounce_on_launch && !self.reduce_motion
     }
@@ -634,7 +697,7 @@ fn default_pins() -> Vec<PinnedApp> {
     let mut pins = vec![PinnedApp {
         name: "File Explorer".into(),
         path: r"C:\Windows\explorer.exe".into(),
-        args: String::new(),
+        ..PinnedApp::default()
     }];
     if let Ok(appdata) = std::env::var("APPDATA") {
         let dir = Path::new(&appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
@@ -650,14 +713,14 @@ fn default_pins() -> Vec<PinnedApp> {
                 if name.eq_ignore_ascii_case("File Explorer") {
                     continue;
                 }
-                pins.push(PinnedApp { name, path: p.to_string_lossy().to_string(), args: String::new() });
+                pins.push(PinnedApp { name, path: p.to_string_lossy().to_string(), ..PinnedApp::default() });
             }
         }
     }
     pins.push(PinnedApp {
         name: "Settings".into(),
         path: r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into(),
-        args: String::new(),
+        ..PinnedApp::default()
     });
     pins
 }
@@ -675,6 +738,7 @@ SETTINGS
   magnification      How much icons grow under the mouse. 1.0 = off, 1.75 = default, 2.5 = big.
   magnify_range      How many neighbouring icons grow too. 1.5 = tight, 2.5 = default, 4 = wide wave.
   spacing            Gap between icons.
+  pill_spacing       Gap between dock pills in pixels at 100% scaling. 10 = default.
   padding            Gap between icons and the edge of the dock.
   corner_radius      Roundness of the dock corners. 0 = square.
   bottom_margin      Gap between the dock and the bottom of the screen.
@@ -759,9 +823,8 @@ SETTINGS
   oled_care          true/false (default false): for OLED screens. The dock (with the clock and
                      tray) drifts by a few pixels every couple of minutes, and dims after two
                      minutes without the mouse or keyboard, so nothing stays lit in one place.
-  auto_update        true/false (default true): the installed Not Another Dock downloads new versions
-                     from GitHub in the background and switches to them when you're away from
-                     the PC for a few minutes, or the next time it starts.
+  auto_update        true/false (default true): check GitHub for new releases in the background.
+                     Automatic installation requires a build with a trusted signing certificate.
   status_area       true/false (default true): the clock and date, tray icons, and network,
                      sound and battery icons at the right end of the dock. Click the clock for
                      notifications and the calendar, the network/sound/battery icons for Quick

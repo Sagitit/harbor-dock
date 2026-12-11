@@ -44,6 +44,7 @@ mod power;
 mod trayicon;
 mod settings;
 mod filedrop;
+mod folders;
 mod setup;
 mod status;
 mod tray;
@@ -198,6 +199,16 @@ fn lparam_point(lp: LPARAM) -> (f32, f32) {
 /// Messages for a dock window: mouse input and that dock's own timers.
 extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match msg {
+        WM_NCHITTEST => {
+            let (x, y) = lparam_point(lp);
+            let mut point = POINT { x: x as i32, y: y as i32 };
+            let mapped = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point).as_bool() };
+            let transparent = mapped && DOCKS.with(|d| {
+                d.try_borrow().ok().is_some_and(|docks| docks.iter().any(|dock| dock.hwnd == hwnd && dock.bounce_region_pass_through(point)))
+            });
+            if transparent { return LRESULT(HTTRANSPARENT as isize); }
+            false
+        }
         WM_MOUSEMOVE => {
             let (x, y) = lparam_point(lp);
             with_dock(hwnd, |d| d.on_mouse_move(x, y))
@@ -283,6 +294,12 @@ extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             match id {
                 TIMER_REFRESH => with_dock(hwnd, |d| d.refresh()),
                 TIMER_REGION => with_dock(hwnd, |d| d.on_region_timer()),
+                crate::dock::TIMER_BOUNCE_REGION => {
+                    if !with_dock(hwnd, |d| d.on_bounce_region_timer()) {
+                        unsafe { SetTimer(hwnd, id, 32, None); }
+                    }
+                    true
+                }
                 TIMER_AUTOHIDE => with_dock(hwnd, |d| d.tuck()),
                 TIMER_PREVIEW => with_dock(hwnd, |d| d.on_preview_timer()),
                 TIMER_PREVIEW_HIDE => with_dock(hwnd, |d| d.on_preview_hide_timer()),

@@ -618,6 +618,8 @@ impl View<'_> {
             "battery_hub_hidden" => c.battery_hub_hidden,
             "steam_downloads" => c.steam_downloads,
             "downloads_browsers" => c.downloads_browsers,
+            "codex_usage" => c.codex_usage,
+            "claude_usage" => c.claude_usage,
             "preview_title_bold" => c.preview_title_bold,
             "hide_taskbar" => c.hide_taskbar,
             "magic_lamp" => c.magic_lamp,
@@ -650,6 +652,7 @@ impl View<'_> {
             "magnify_range" => c.magnify_range,
             "corner_radius" => c.corner_radius,
             "spacing" => c.spacing,
+            "pill_spacing" => c.pill_spacing,
             "bottom_margin" => c.bottom_margin,
             "animation_ms" => c.animation_ms as f32,
             "auto_hide_delay_ms" => c.auto_hide_delay_ms as f32,
@@ -864,6 +867,7 @@ impl View<'_> {
                         row("corner_radius", "\u{E81E}", "Corner roundness", "", px(0.0, 40.0)),
                         row("padding", "\u{E740}", "Dock thickness", "Space between the icons and the dock's edge", px(0.0, 30.0)),
                         row("spacing", "\u{E7C4}", "Space between icons", "", px(0.0, 30.0)),
+                        row("pill_spacing", "\u{E7C4}", "Space between pills", "Set to 0 to join the dock sections", px(0.0, Config::MAX_PILL_SPACING)),
                         row("bottom_margin", "\u{E740}", "Gap below the dock", "Distance from the bottom of the screen", px(0.0, 60.0)),
                     ]),
                 );
@@ -995,7 +999,7 @@ impl View<'_> {
                                     Choice(vec![("scale".into(), "Scale".into()), ("genie".into(), "Genie".into())]),
                                 )
                             },
-                            Row { enabled: !reduce, ..row("bounce_on_launch", "\u{E768}", "Bounce when opening an app", "", Toggle) },
+                            Row { enabled: !reduce, ..row("bounce_on_launch", "\u{E768}", "Bounce when launching an app", "", Toggle) },
                             row("reduce_motion", "\u{E7B3}", "Reduce motion", "Short fades instead of big moves: pop-ups fade in place, no magic lamp, no bouncing", Toggle),
                         ]),
                     )
@@ -1156,6 +1160,28 @@ impl View<'_> {
                                 sub(c.steam_downloads, width("width:steam")),
                             ],
                         ),
+                        widget(
+                            "\u{E943}",
+                            W::CodexUsage,
+                            "codex_usage",
+                            "Rate limits for the ChatGPT account used by Codex CLI".into(),
+                            vec![
+                                row("codex_usage", "\u{E943}", "Show Codex usage", "Reads usage windows from your signed-in Codex CLI", Toggle),
+                                row("codex_usage_setup", "\u{E897}", "Codex CLI setup", "Install Codex CLI and sign in with ChatGPT", Button("Open guide")),
+                                sub(c.codex_usage, width("width:codex_usage")),
+                            ],
+                        ),
+                        widget(
+                            "\u{E9D9}",
+                            W::ClaudeUsage,
+                            "claude_usage",
+                            "Rate limits from the Claude Code status line".into(),
+                            vec![
+                                row("claude_usage", "\u{E9D9}", "Show Claude usage", "Reads the last local snapshot saved by your Claude Code status line", Toggle),
+                                row("claude_usage_setup", "\u{E897}", "Claude Code setup", "Configure the optional local status line helper", Button("Open guide")),
+                                sub(c.claude_usage, width("width:claude_usage")),
+                            ],
+                        ),
                     ],
                     sections: vec![Section {
                         header: Some("Tips"),
@@ -1193,8 +1219,12 @@ impl View<'_> {
                             row(
                                 "auto_update",
                                 "\u{E896}",
-                                "Automatic updates",
-                                "Download new versions in the background and switch over when you're away from the PC",
+                                if crate::update::can_auto_install() { "Automatic updates" } else { "Check for updates automatically" },
+                                if crate::update::can_auto_install() {
+                                    "Download signed updates in the background and install them when you're away"
+                                } else {
+                                    "Check GitHub in the background. Install new releases manually."
+                                },
                                 Toggle,
                             ),
                             row("check_update", "\u{E895}", "Check for updates", &crate::update::status_text(), Button("Check now")),
@@ -1361,6 +1391,8 @@ impl Settings {
             "battery_hub_hidden" => c.battery_hub_hidden = v,
             "steam_downloads" => c.steam_downloads = v,
             "downloads_browsers" => c.downloads_browsers = v,
+            "codex_usage" => c.codex_usage = v,
+            "claude_usage" => c.claude_usage = v,
             "preview_title_bold" => c.preview_title_bold = v,
             "hide_taskbar" => c.hide_taskbar = v,
             "magic_lamp" => c.magic_lamp = v,
@@ -1408,6 +1440,7 @@ impl Settings {
             "magnify_range" => c.magnify_range = v,
             "corner_radius" => c.corner_radius = v,
             "spacing" => c.spacing = v,
+            "pill_spacing" => c.pill_spacing = v,
             "bottom_margin" => c.bottom_margin = v,
             "animation_ms" => c.animation_ms = v as u32,
             "auto_hide_delay_ms" => c.auto_hide_delay_ms = v as u32,
@@ -1598,6 +1631,7 @@ impl Settings {
                 c.border_color = d.border_color;
                 c.corner_radius = d.corner_radius;
                 c.spacing = d.spacing;
+                c.pill_spacing = d.pill_spacing;
                 c.padding = d.padding;
                 c.bottom_margin = d.bottom_margin;
                 c.show_labels = d.show_labels;
@@ -1668,6 +1702,8 @@ impl Settings {
                 c.battery_hub_hidden = d.battery_hub_hidden;
                 c.steam_downloads = d.steam_downloads;
                 c.downloads_browsers = d.downloads_browsers;
+                c.codex_usage = d.codex_usage;
+                c.claude_usage = d.claude_usage;
                 c.widget_widths = d.widget_widths.clone();
                 c.widget_order = d.widget_order.clone();
                 self.editing = None;
@@ -2775,6 +2811,8 @@ fn run(hwnd: HWND, action: Action) {
         Action::Button("open_file") => crate::apps::launch(&crate::apps::system_program("notepad.exe"), &format!("\"{}\"", crate::config::config_path().display())),
         Action::Button("setup") => crate::open_setup(),
         Action::Button("check_update") => crate::update::check_now(),
+        Action::Button("codex_usage_setup") => crate::widgets::usage::open_setup(crate::widgets::WidgetId::CodexUsage),
+        Action::Button("claude_usage_setup") => crate::widgets::usage::open_setup(crate::widgets::WidgetId::ClaudeUsage),
         Action::Button("store_startup") => crate::apps::launch("ms-settings:startupapps", ""),
         Action::Button("diagnostics_record") => {
             crate::diagnostics::toggle(crate::controller());
@@ -2949,15 +2987,16 @@ mod tests {
     /// Every setting the window had before the pages were split into cards.
     const ALL_KEYS: &[&str] = &[
         "icon_size", "magnification", "magnify_range", "icon_style", "icon_theme", "icon_tint", "icon_shape", "icon_background", "indicator_style", "indicator_color",
-        "background", "steady_blur", "background_opacity", "border", "corner_radius", "padding", "spacing", "bottom_margin", "show_labels", "liquid_bend",
+        "background", "steady_blur", "background_opacity", "border", "corner_radius", "padding", "spacing", "pill_spacing", "bottom_margin", "show_labels", "liquid_bend",
         "liquid_blur", "liquid_vivid", "liquid_dark", "liquid_rim", "auto_hide", "smart_hide", "auto_hide_delay_ms", "hide_in_fullscreen", "show_running_apps", "drag_to_pin", "recycle_bin",
         "window_previews", "preview_title_size", "preview_title_bold", "startup", "startup_mode", "startup_tips", "oled_care", "status_area", "clock_seconds",
         "tip_delay_ms", "hide_taskbar", "tips", "magic_lamp", "lamp_style", "bounce_on_launch", "reduce_motion", "anim_speed", "animation_ms", "popup_speed", "lamp_speed",
         "preview_speed", "display", "only_this_display_apps", "qs_brightness", "qs_brightness_all", "qs_volume", "qs_mic", "qs_devices", "qs_battery", "qs_tips",
         "now_playing", "now_playing_art", "now_playing_app_icon", "now_playing_controls", "now_playing_bar", "now_playing_paused", "width:music", "weather",
         "weather_city", "weather_fahrenheit", "width:weather", "resources", "resources_cpu", "resources_memory", "resources_gpu", "resources_network",
-        "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "battery_hub_hidden", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "widgets_tips",
-        "widgets_tips2", "about", "auto_update", "check_update", "diagnostics_record", "diagnostics_copy", "diagnostics_discard", "setup", "open_file", "quit",
+        "width:resources", "stocks", "stocks_symbols", "width:stocks", "battery_hub", "battery_hub_hidden", "width:battery", "steam_downloads", "downloads_browsers", "width:steam", "codex_usage",
+        "codex_usage_setup", "width:codex_usage", "claude_usage", "claude_usage_setup", "width:claude_usage", "widgets_tips", "widgets_tips2", "about", "auto_update", "check_update", "diagnostics_record",
+        "diagnostics_copy", "diagnostics_discard", "setup", "open_file", "quit",
     ];
 
     fn liquid() -> Config {

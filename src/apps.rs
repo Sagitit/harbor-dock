@@ -623,7 +623,7 @@ pub fn load_icon(path: &str, size: i32) -> Option<(Vec<u8>, u32, u32)> {
     icon
 }
 
-fn load_icon_now(path: &str, size: i32) -> Option<(Vec<u8>, u32, u32)> {
+pub(crate) fn load_icon_now(path: &str, size: i32) -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
         let factory: IShellItemImageFactory = item.cast().ok()?;

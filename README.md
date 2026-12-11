@@ -44,7 +44,7 @@ A minimizing window bends into a funnel and pours into its dock icon, then pours
 The clock and tray icons sit on their own glass island. The calendar rises out of the dock with your notifications on top: swipe one away or clear them all.
 
 ### 🧩 Widgets on the dock
-Now playing (with the app's logo), weather, PC resources, stocks, notifications, your wireless devices' batteries (from BatteryHub) and Steam downloads, on glass beside the apps. Drag them to either side, and drag their edge to resize them: what's inside glides into place, and a widget made too small to show everything scrolls with the mouse wheel.
+Now playing (with the app's logo), weather, PC resources, stocks, notifications, your wireless devices' batteries (from BatteryHub), Steam downloads, and [Codex and Claude Code usage](#usage-widgets), on glass beside the apps. Drag them to either side, and drag their edge to resize them: what's inside glides into place, and a widget made too small to show everything scrolls with the mouse wheel.
 
 ### 🎨 Six icon styles
 Flat, Liquid glass, Clay, Monochrome, Material You or Freeform, in light or dark, tinted with your accent colour or each app's own.
@@ -110,10 +110,10 @@ A settings window like Windows 11's own: the speed of every animation, Reduce mo
 2. Double-click it and choose **Install**. It goes in your own apps folder (no admin needed) and starts. Choose **Just run it** to run it without installing.
 3. Right-click the dock and choose **Start with Windows** to keep it. In **Settings > Behaviour > How it starts** pick **Normal** (with your other startup apps), **Early** (before them, without their wait) or **Service** (a small Windows service starts the dock the moment you sign in, before anything else). Service asks for your OK in a Windows prompt.
 
-Once installed, Not Another Dock keeps itself up to date: new versions download in the background and go in when you're away from the PC (or the next time it starts). You can turn this off, or check right away, in **Settings > About**. To update by hand, download the new `NotAnotherDock.exe` and choose **Update**. To uninstall, open **Settings > Apps > Installed apps**, find Not Another Dock and choose **Uninstall**.
+Installed standalone builds can check for new versions in **Settings > About**. Automatic installation requires a release signed by the publisher selected when the dock was built. With the current unsigned builds, download a new installer from the official release page and choose **Update**. Store builds get updates through Microsoft Store. To uninstall, open **Settings > Apps > Installed apps**, find Not Another Dock and choose **Uninstall**.
 
 > [!NOTE]
-> The first time, Windows SmartScreen may say it "protected your PC", because the program isn't signed. Click **More info**, then **Run anyway**.
+> Windows may warn about unsigned standalone installers. If Defender reports a threat, leave the flagged file quarantined while it is investigated.
 
 > [!TIP]
 > Set the Windows taskbar to auto-hide, or right-click the dock and choose **Hide Windows taskbar**, so only the dock shows.
@@ -125,7 +125,7 @@ Once installed, Not Another Dock keeps itself up to date: new versions download 
 | **Click** an app | Opens it, brings it to the front, or minimizes it. With several windows, each click shows the next one. |
 | **Middle-click** an app | Opens a new window. |
 | **Right-click** an app | Its jump list (for example Steam's recent games), plus New window, Keep in dock / Unpin and Close. |
-| **Drag** an icon | Reorders it. Drag an open app left of the divider to keep it, or drag a pinned icon up and off to remove it. |
+| **Drag** an icon | Drop between icons to reorder them. Drop a pin onto the centre of another pin to group them. Drag an open app left of the divider to keep it, or drag a pinned icon up and off to remove it. |
 | **Drop** a file, shortcut or app on the dock | Pins it where you let go. Dropped on the Recycle Bin, it's recycled. |
 | **Right-click** the dock | Settings, Auto-hide, Start with Windows, Show dock on, Quit. |
 | **Click** the time | The calendar with your notifications. A small dot after the time means you have some. |
@@ -153,6 +153,10 @@ Once installed, Not Another Dock keeps itself up to date: new versions download 
 **Widgets** (Settings › Widgets). Now playing shows the song, its cover with the playing app's logo, and the play buttons. **Weather** shows the temperature and sky for your city (from Open-Meteo, no account needed). **Resources** shows CPU, memory, graphics and network use; click it for Task Manager. **Stocks** shows prices and today's change for the symbols you choose (from Yahoo Finance), taking turns when they don't all fit. **Notifications** shows how many are waiting and the newest app's logo. **BatteryHub** shows the battery of each wireless keyboard, mouse or headset the BatteryHub app tracks. **Steam downloads** appears only while Steam downloads or updates a game, with its progress. Drag a widget to move it to either side of the apps, drag its outer edge to resize it, and right-click it to remove it or open its settings. While you resize, the glass follows the mouse and what's inside glides to its new place: items that now fit fade in, and items that no longer fit fade out. Past its smallest or largest size the glass stretches a little, like a rubber band, and springs back when you let go. A widget too small to show everything shows as many items as fit; scroll on it to see the others (stocks also take turns by themselves). BatteryHub can include devices you hid from the taskbar in BatteryHub.
 
 **Drag to pin** (Settings › Dock › Apps & previews, on by default). Drag a file, folder, shortcut or app from Explorer, the desktop or Start onto the dock. The icons make room, and it's pinned where you let go.
+
+**Dock folders.** Hold one pin over the centre of another to preview their folder, then release to group them. Drag onto an existing folder to add another pin. The translucent folder shows up to four app icons until you click it to open the full grid. Edit the name in the flyout and press Enter. Drag a tile back onto the dock or use **Move to dock** to move it with the keyboard. The pin animates into place, and a folder with one remaining app becomes a regular pin. Choose **Ungroup folder** to bring all its pins back.
+
+**Pill spacing.** Open **Settings → Look → Shape & spacing → Space between pills** to adjust the gaps around the apps, widgets, and clock and tray. Set it to **0** for one continuous dock with faint dividers between sections.
 
 **Recycle Bin** (Settings › Dock › Apps & previews, off by default). Adds the Recycle Bin at the end of the dock. Its icon shows whether it's empty or full. Click it to open it, drop files on it to recycle them, or right-click it to empty it (Windows asks first).
 
@@ -199,6 +203,25 @@ $env:CARGO_TARGET_DIR = "C:\hd-build"
 cargo build --release
 ```
 
+## Usage widgets
+
+Turn on **Codex Usage** or **Claude Usage** in **Settings → Widgets**. Select **Open guide** in the widget's settings for local setup instructions. A wide widget shows the 5-hour percentage above the weekly percentage. Drag its outer edge to change its width, and scroll over a compact widget to switch windows. Click the widget for reset countdowns and the age of the last reading. An em dash means that window has no current reading. The widget uses the provider's desktop app icon when Windows can find it.
+
+**Codex Usage.** Install a current Codex CLI and sign in to it with ChatGPT. The dock finds `codex.exe` through your Windows `PATH` or a standard global npm installation. Restart the dock after installing the CLI or changing `PATH`. While the dock is visible, Not Another Dock runs the Codex app server over local stdio to request quota information about every five minutes. [Codex App Server rate limits](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt)
+
+**Claude Usage.** **Open guide** also saves the [PowerShell status line helper](docs/claude-usage-statusline.ps1) under `%USERPROFILE%\.not-another-dock\usage` and provides the correct path to use in an example `statusLine` entry. If you already have a status line, keep your existing command. A PowerShell status line can call the helper in the same script with `-StatusLineJson $json -SnapshotOnly` after reading Claude Code's stdin into `$json`.
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "powershell.exe -NoLogo -NoProfile -File \"C:\\Users\\you\\.not-another-dock\\usage\\claude-usage-statusline.ps1\""
+  }
+}
+```
+
+Claude Code provides subscription rate limits after the first response in an eligible session. The helper saves only the 5-hour and 7-day percentages, reset timestamps, and observation time in `%LOCALAPPDATA%\HarborDock\claude-usage.json`. The dock displays the last saved reading and its age. To stop saving readings, remove the helper from your status line. You can also delete the snapshot file. [Claude Code status line data](https://code.claude.com/docs/en/statusline#available-data)
+
 ## Support diagnostics
 
 Use **Settings → About → Diagnostics** to start an opt-in recording, then reproduce the problem. The report keeps recent app events, relative timing, the Not Another Dock version, the Windows build, and numeric error codes. This helps diagnose problems with app launches, Quick Settings, audio, display controls, rendering, settings, widgets, and updates. It excludes usernames, window titles, paths, clipboard contents, network names, and widget inputs.
@@ -207,7 +230,9 @@ Use **Copy support log** to inspect the report. **Discard recording** clears an 
 
 ## Code signing policy
 
-Not Another Dock's current releases are unsigned. The project is applying for free code signing through the SignPath Foundation. [Sagitit](https://github.com/Sagitit) maintains the repository, reviews changes, and approves releases. The [Windows build](https://github.com/Sagitit/not-another-dock/actions/workflows/windows-build.yml) produces installer artifacts from this repository for signing.
+The standalone releases are currently unsigned. [Sagitit](https://github.com/Sagitit) maintains the repository, reviews changes, and approves releases. The [Windows build](https://github.com/Sagitit/not-another-dock/actions/workflows/windows-build.yml) produces installer artifacts from this repository for signing.
+
+To enable automatic installation in a signed standalone build, set `DOCK_UPDATE_SIGNER_SHA256` at compile time to the 64-character SHA-256 fingerprint of the expected signing certificate. In GitHub Actions, set it as a repository variable of the same name. The updater checks the file digest, embedded version, Windows Authenticode trust, and exact signer before it stages the installer and again before it runs it. If the signing certificate changes, distribute a new build with the replacement fingerprint through a trusted channel.
 
 See the [privacy policy](PRIVACY.md) for the app's network requests and optional support diagnostics.
 

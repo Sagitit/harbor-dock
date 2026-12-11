@@ -1,5 +1,6 @@
 //! HTTPS requests through WinHTTP.
 
+use std::io::Write;
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::*;
 
@@ -17,17 +18,23 @@ impl Drop for Handle {
 
 /// Downloads `url` (HTTPS; plain HTTP only from this PC, in test builds), at most `max` bytes.
 pub fn get(url: &str, max: usize, accept: &str) -> std::result::Result<Vec<u8>, String> {
-    request(url, max, accept, None)
+    let mut bytes = Vec::new();
+    get_into(url, max, accept, &mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn get_into(url: &str, max: usize, accept: &str, out: impl Write) -> std::result::Result<(), String> {
+    request(url, max, accept, None, out)
 }
 
 pub fn post_support_log(url: &str, report: &str) -> std::result::Result<(), String> {
     if report.len() > 24 * 1024 {
         return Err("support log is too big".into());
     }
-    request(url, 0, "", Some(report.as_bytes())).map(|_| ())
+    request(url, 0, "", Some(report.as_bytes()), std::io::sink())
 }
 
-fn request(url: &str, max: usize, accept: &str, body: Option<&[u8]>) -> std::result::Result<Vec<u8>, String> {
+fn request(url: &str, max: usize, accept: &str, body: Option<&[u8]>, mut out: impl Write) -> std::result::Result<(), String> {
     let offline = || "no connection".to_string();
     let wurl: Vec<u16> = url.encode_utf16().collect();
     let mut host = vec![0u16; 256];
@@ -90,25 +97,21 @@ fn request(url: &str, max: usize, accept: &str, body: Option<&[u8]>) -> std::res
             return Err(format!("the server answered {code}"));
         }
         if body.is_some() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut out = Vec::new();
+        let mut buffer = [0u8; 16 * 1024];
+        let mut remaining = max;
         loop {
-            let mut avail = 0u32;
-            WinHttpQueryDataAvailable(request.0, &mut avail).map_err(|_| "the download broke off".to_string())?;
-            if avail == 0 {
+            let size = buffer.len().min(remaining.saturating_add(1));
+            let mut read = 0u32;
+            WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), size as u32, &mut read).map_err(|_| "the download broke off".to_string())?;
+            if read == 0 {
                 break;
             }
-            let start = out.len();
-            if start + avail as usize > max {
-                return Err("the download is too big".into());
-            }
-            out.resize(start + avail as usize, 0);
-            let mut read = 0u32;
-            WinHttpReadData(request.0, out[start..].as_mut_ptr() as *mut _, avail, &mut read).map_err(|_| "the download broke off".to_string())?;
-            out.truncate(start + read as usize);
+            remaining = remaining.checked_sub(read as usize).ok_or("the download is too big")?;
+            out.write_all(&buffer[..read as usize]).map_err(|e| e.to_string())?;
         }
-        Ok(out)
+        Ok(())
     }
 }
 

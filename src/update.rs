@@ -1,20 +1,27 @@
 //! Online updates. The installed copy asks GitHub for the latest release when it starts and every
 //! few hours, downloads a newer HarborDock.exe in the background, checks it against the SHA-256
-//! GitHub lists for it, and switches to it when nobody is using the PC (a few minutes without
+//! GitHub lists for it and verifies the publisher's signature, then switches when nobody is using
+//! the PC (a few minutes without
 //! mouse or keyboard, and nothing full-screen), or else the next time Not Another Dock starts.
 //!
 //! The switch is the installer's own update: the downloaded program is started with `--update`,
 //! asks the running dock to quit, puts itself in its place and starts it (see `install`).
 
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek};
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::Cryptography::*;
+use windows::Win32::Security::WinTrust::*;
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// Posted to the controller when what's known about updates changed (Settings shows it).
 pub const WM_APP_UPDATE: u32 = WM_APP + 27;
@@ -26,6 +33,24 @@ const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60);
 const IDLE_BEFORE_SWITCH_MS: u32 = 3 * 60 * 1000;
 const MAX_DOWNLOAD: usize = 64 * 1024 * 1024;
+
+fn publisher_pin() -> Option<[u8; 32]> {
+    parse_sha256(option_env!("DOCK_UPDATE_SIGNER_SHA256")?)
+}
+
+pub fn can_auto_install() -> bool {
+    publisher_pin().is_some()
+}
+
+pub(crate) fn parse_sha256(hex: &str) -> Option<[u8; 32]> {
+    let hex = hex.trim();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let mut hash = [0; 32];
+    for (i, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(hash)
+}
 
 #[derive(Clone, PartialEq, Debug)]
 enum Status {
@@ -107,7 +132,8 @@ pub fn status_text() -> String {
     let status = with(|s| s.status.clone()).unwrap_or(Status::NotChecked);
     let me = show(version());
     match status {
-        Status::NotChecked if !crate::install::is_installed_copy() => format!("Version {me}. Updates come by themselves once Not Another Dock is installed"),
+        Status::NotChecked if !can_auto_install() => format!("Version {me}. Install new releases from GitHub"),
+        Status::NotChecked if !crate::install::is_installed_copy() => format!("Version {me}. Signed updates can install after you install the dock"),
         Status::NotChecked => format!("Version {me}"),
         Status::Checking => "Checking\u{2026}".into(),
         Status::UpToDate => format!("Version {me} is the latest"),
@@ -258,9 +284,9 @@ fn check_and_download() -> std::result::Result<Status, String> {
         return Ok(Status::UpToDate);
     }
     let v = show(latest);
-    if !crate::install::is_installed_copy() {
+    let Some(pin) = publisher_pin().filter(|_| crate::install::is_installed_copy()) else {
         return Ok(Status::Available(v));
-    }
+    };
     if applied_version() == Some(latest) {
         // Switched to this release before, yet it still says it's older: don't go round again.
         crate::health::log(&format!("update: version {v} was already put in; not again"));
@@ -277,41 +303,50 @@ fn check_and_download() -> std::result::Result<Status, String> {
         .ok_or("the release has no Not Another Dock installer")?;
     let url = asset["browser_download_url"].as_str().ok_or("the release has no download link")?;
     // GitHub lists each file's SHA-256: the download must match it exactly.
-    let want = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).ok_or("the release lists no checksum")?.to_ascii_lowercase();
+    let want = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).and_then(parse_sha256).ok_or("the release lists no valid checksum")?;
     set_status(Status::Downloading(v.clone()));
     crate::health::log(&format!("update: downloading version {v}"));
-    let data = crate::net::get(url, MAX_DOWNLOAD, "application/octet-stream")?;
-    if sha256_hex(&data).as_deref() != Some(want.as_str()) {
-        return Err("the download didn't match its checksum".into());
-    }
     let dir = update_dir().ok_or("no place to keep the download")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("HarborDock-{v}.exe"));
-    let part = dir.join(format!("HarborDock-{v}.exe.part"));
-    std::fs::write(&part, &data).map_err(|e| e.to_string())?;
-    std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
+    let part = dir.join(format!("HarborDock-{v}.part.exe"));
+    let mut staging = OpenOptions::new().write(true).create_new(true).open(&part).map_err(|e| e.to_string())?;
+    let downloaded = crate::net::get_into(url, MAX_DOWNLOAD, "application/octet-stream", &mut staging);
+    drop(staging);
+    let staged = downloaded.and_then(|_| {
+        if verified_update(&part, latest, want, pin, false).is_none() {
+            return Err("the installer did not match its checksum, version, or publisher signature".into());
+        }
+        std::fs::rename(&part, &file).map_err(|e| e.to_string())
+    });
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&part);
+        return Err(error);
+    }
     let ready = ready_file().ok_or("no place to keep the download")?;
-    std::fs::write(&ready, format!("{v}\n{want}\n")).map_err(|e| e.to_string())?;
+    std::fs::write(&ready, format!("{v}\n{}\n", hex_sha256(want))).map_err(|e| e.to_string())?;
     crate::health::log(&format!("update: version {v} downloaded and checked"));
     Ok(Status::Ready(v))
 }
 
 /// A downloaded update newer than this copy, still matching its checksum.
 fn pending() -> Option<(u32, u32, u32)> {
-    pending_file().map(|(v, _)| v)
+    pending_file().map(|(v, _, _)| v)
 }
 
-fn pending_file() -> Option<((u32, u32, u32), PathBuf)> {
-    let text = std::fs::read_to_string(ready_file()?).ok()?;
+fn pending_file() -> Option<((u32, u32, u32), PathBuf, File)> {
+    let pin = publisher_pin()?;
+    let mut text = String::new();
+    File::open(ready_file()?).ok()?.take(256).read_to_string(&mut text).ok()?;
     let mut lines = text.lines();
     let v = parse_version(lines.next()?)?;
-    let want = lines.next()?.trim().to_ascii_lowercase();
+    let want = parse_sha256(lines.next()?)?;
     if v <= version() {
         return None;
     }
     let file = update_dir()?.join(format!("HarborDock-{}.exe", show(v)));
-    let data = std::fs::read(&file).ok()?;
-    (sha256_hex(&data)? == want).then_some((v, file))
+    let checked = verified_update(&file, v, want, pin, true)?;
+    Some((v, file, checked))
 }
 
 fn applied_version() -> Option<(u32, u32, u32)> {
@@ -340,12 +375,18 @@ fn clear_downloads() {
 /// Starts the downloaded program to put itself in place (it quits this one). False if there's
 /// nothing to switch to.
 fn switch_now() -> bool {
-    let Some((v, file)) = pending_file() else {
+    let Some((v, file, locked)) = pending_file() else {
         set_status(Status::NotChecked);
         return false;
     };
+    start_verified_update(v, &file, locked)
+}
+
+fn start_verified_update(v: (u32, u32, u32), file: &Path, locked: File) -> bool {
     crate::health::log(&format!("update: switching to version {}", show(v)));
-    std::process::Command::new(&file).arg("--update").spawn().is_ok()
+    let started = std::process::Command::new(file).arg("--update").spawn().is_ok();
+    drop(locked);
+    started
 }
 
 /// At start, for the installed copy: a downloaded update is waiting, so put it in instead of
@@ -354,21 +395,17 @@ pub fn switch_at_start() -> bool {
     if !auto_on() {
         return false;
     }
-    match pending() {
-        Some(_) => switch_now(),
-        None => {
-            clear_downloads();
-            false
-        }
+    if let Some((v, file, locked)) = pending_file() {
+        return start_verified_update(v, &file, locked);
     }
+    clear_downloads();
+    false
 }
 
 /// "HarborDock.exe --update", run by `switch_now`: this downloaded copy replaces the installed one
 /// without asking, and starts it.
 pub fn run_update(me: &Path, target: &Path) {
-    // The release's version (its tag), which is what the check compares: noted once it's in.
-    let release = ready_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| t.lines().next().map(str::to_string));
-    let release = release.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let release = show(version());
     crate::health::log(&format!("update: putting version {release} in"));
     match crate::install::install_quietly(me, target) {
         Ok(()) => {
@@ -394,17 +431,113 @@ pub fn run_update(me: &Path, target: &Path) {
     }
 }
 
-// ---------------------------------------------------------------------- web and checksum
+fn verified_update(path: &Path, version: (u32, u32, u32), checksum: [u8; 32], pin: [u8; 32], cached_only: bool) -> Option<File> {
+    // Hold this handle through process creation so the verified executable cannot be replaced.
+    let mut file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size == 0 || size > MAX_DOWNLOAD as u64 || sha256(&mut file)? != checksum {
+        return None;
+    }
+    file.rewind().ok()?;
+    let path = HSTRING::from(path.as_os_str());
+    let handle = HANDLE(file.as_raw_handle());
+    (signed_by(&path, handle, pin, cached_only) && file_version(&path) == Some(version)).then_some(file)
+}
 
-fn sha256_hex(data: &[u8]) -> Option<String> {
-    let mut hash = [0u8; 32];
-    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) };
-    status.is_ok().then(|| hash.iter().map(|b| format!("{b:02x}")).collect())
+fn file_version(path: &HSTRING) -> Option<(u32, u32, u32)> {
+    unsafe {
+        let size = GetFileVersionInfoSizeW(path, None);
+        if size == 0 || size > 1024 * 1024 { return None; }
+        let mut bytes = vec![0u8; size as usize];
+        GetFileVersionInfoW(path, 0, size, bytes.as_mut_ptr().cast()).ok()?;
+        let mut value = std::ptr::null_mut();
+        let mut len = 0;
+        if !VerQueryValueW(bytes.as_ptr().cast(), w!("\\"), &mut value, &mut len).as_bool()
+            || value.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let info = value.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        (info.dwSignature == 0xFEEF04BD).then_some((info.dwFileVersionMS >> 16, info.dwFileVersionMS & 0xffff, info.dwFileVersionLS >> 16))
+    }
+}
+
+fn signed_by(path: &HSTRING, handle: HANDLE, pin: [u8; 32], cached_only: bool) -> bool {
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(path.as_ptr()),
+        hFile: handle,
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: if cached_only { WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | WTD_CACHE_ONLY_URL_RETRIEVAL } else { WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT },
+        ..Default::default()
+    };
+    let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    unsafe {
+        let trusted = WinVerifyTrustEx(HWND::default(), &mut policy, &mut data) == 0;
+        let mut actual = [0u8; 32];
+        let mut len = actual.len() as u32;
+        let matches = trusted && {
+            let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
+            !provider.is_null() && WTHelperGetProvSignerFromChain(provider, 0, false, 0).as_ref()
+                .filter(|signer| signer.csCertChain != 0)
+                .and_then(|signer| signer.pasCertChain.as_ref())
+                .is_some_and(|leaf| !leaf.pCert.is_null()
+                    && CertGetCertificateContextProperty(leaf.pCert, CERT_SHA256_HASH_PROP_ID, Some(actual.as_mut_ptr().cast()), &mut len).is_ok()
+                    && len == 32 && actual == pin)
+        };
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        let _ = WinVerifyTrustEx(HWND::default(), &mut policy, &mut data);
+        matches
+    }
+}
+
+pub(crate) fn sha256(mut data: impl Read) -> Option<[u8; 32]> {
+    struct Hash(BCRYPT_HASH_HANDLE);
+    impl Drop for Hash {
+        fn drop(&mut self) { unsafe { let _ = BCryptDestroyHash(self.0); } }
+    }
+    let mut handle = BCRYPT_HASH_HANDLE::default();
+    unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut handle, None, None, 0) }.ok().ok()?;
+    let hash = Hash(handle);
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let n = data.read(&mut buffer).ok()?;
+        if n == 0 { break; }
+        unsafe { BCryptHashData(hash.0, &buffer[..n], 0) }.ok().ok()?;
+    }
+    let mut digest = [0u8; 32];
+    unsafe { BCryptFinishHash(hash.0, &mut digest, 0) }.ok().ok()?;
+    Some(digest)
+}
+
+fn hex_sha256(hash: [u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a trusted Authenticode-signed PE fixture and its signer fingerprint"]
+    fn verifies_the_expected_publisher_and_signed_file_version() {
+        let path = PathBuf::from(std::env::var_os("DOCK_SIGNED_TEST_FIXTURE").unwrap());
+        let pin = parse_sha256(&std::env::var("DOCK_SIGNED_TEST_PIN").unwrap()).unwrap();
+        let digest = sha256(File::open(&path).unwrap()).unwrap();
+        let version = file_version(&HSTRING::from(path.as_os_str())).unwrap();
+        assert!(verified_update(&path, version, digest, pin, false).is_some());
+        assert!(verified_update(&path, version, digest, pin, true).is_some());
+        assert!(verified_update(&path, version, digest, [0; 32], true).is_none());
+        assert!(verified_update(&path, version, [0; 32], pin, true).is_none());
+        assert!(verified_update(&path, (version.0 + 1, version.1, version.2), digest, pin, true).is_none());
+    }
 
     #[test]
     fn versions() {
@@ -417,6 +550,10 @@ mod tests {
 
     #[test]
     fn checksum() {
-        assert_eq!(sha256_hex(b"abc").as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let hash = sha256(&b"abc"[..]).unwrap();
+        assert_eq!(hex_sha256(hash), expected);
+        assert_eq!(parse_sha256(&expected.to_ascii_uppercase()), Some(hash));
+        assert!(parse_sha256("invalid").is_none());
     }
 }

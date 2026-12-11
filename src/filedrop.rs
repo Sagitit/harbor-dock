@@ -78,7 +78,7 @@ pub fn pin_for(d: &Dropped) -> Option<PinnedApp> {
             name.truncate(name.len() - ext.len());
         }
     }
-    Some(PinnedApp { name, path, args: String::new() })
+    Some(PinnedApp { name, path, ..PinnedApp::default() })
 }
 
 fn same_pin(a: &PinnedApp, b: &PinnedApp) -> bool {
@@ -386,9 +386,13 @@ pub fn bin_full() -> Option<bool> {
 
 /// Windows' own Recycle Bin picture, empty or full, as premultiplied BGRA.
 pub fn bin_icon(full: bool, size: i32) -> Option<(Vec<u8>, u32, u32)> {
+    stock_icon(if full { SIID_RECYCLERFULL } else { SIID_RECYCLER }, size)
+}
+
+pub fn stock_icon(id: SHSTOCKICONID, size: i32) -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
         let mut info = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
-        SHGetStockIconInfo(if full { SIID_RECYCLERFULL } else { SIID_RECYCLER }, SHGSI_ICONLOCATION, &mut info).ok()?;
+        SHGetStockIconInfo(id, SHGSI_ICONLOCATION, &mut info).ok()?;
         let len = info.szPath.iter().position(|&c| c == 0).unwrap_or(info.szPath.len());
         let file = HSTRING::from_wide(&info.szPath[..len]).ok()?;
         let size = size.clamp(16, 256) as u32;
@@ -448,7 +452,7 @@ mod tests {
     use super::*;
 
     fn pin(path: &str) -> PinnedApp {
-        PinnedApp { name: path.into(), path: path.into(), args: String::new() }
+        PinnedApp { name: path.into(), path: path.into(), ..PinnedApp::default() }
     }
 
     #[test]

@@ -57,6 +57,9 @@ pub fn scaled(base: f32, overall: f32, each: f32) -> f32 {
     base / speed
 }
 
+/// The first hop's height relative to the icon side.
+pub(crate) const BOUNCE_HEIGHT: f32 = 0.42;
+
 /// An icon bouncing as its app starts, like a ball: a little crouch (it squashes), a throw up
 /// and back under gravity, three times, each lower and so quicker. `base`: the icon's size.
 /// Returns points along it (time from 0 to 1, how high: negative is up, how wide, how tall)
@@ -64,7 +67,7 @@ pub fn scaled(base: f32, overall: f32, each: f32) -> f32 {
 pub fn bounce_path(base: f32) -> (Vec<(f32, f32, f32, f32)>, f32) {
     // Each hop's height, as a share of the icon. Gravity is slower than real (at icon size
     // real gravity looks twitchy) and grows with the icon, so a bounce takes as long at any size.
-    const HOPS: [f32; 3] = [0.42, 0.2, 0.07];
+    const HOPS: [f32; 3] = [BOUNCE_HEIGHT, 0.2, 0.07];
     const CROUCH_MS: f32 = 70.0;
     const REST_MS: f32 = 60.0;
     let g = 0.0009 * base / 46.0;

@@ -4,8 +4,9 @@
 //! `run` shows the menu and waits (like Windows' TrackPopupMenu) until you pick something or
 //! dismiss it, then returns the id of what you picked.
 
-use crate::gfx::{Engine, Gfx, v2};
+use crate::gfx::{Engine, Gfx, IconAppearance, v2};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Graphics::SizeInt32;
@@ -97,6 +98,7 @@ pub enum Entry {
     Group { text: String, glyph: Option<char>, entries: Vec<Entry> },
     /// A title at the top, such as the app's name.
     Header(String),
+    FolderTitle(String),
     /// A small title over a few items, such as "Recent".
     Label(String),
     Separator,
@@ -106,6 +108,10 @@ pub enum Entry {
     /// A taller item with a picture (and a small logo on its corner), a name, a line under it
     /// and, if `frac` is given, a progress bar: one download in the downloads list.
     Rich { id: usize, pic: Option<Pic>, badge: Option<Pic>, title: String, detail: String, frac: Option<f32> },
+    /// A read-only usage window with a determinate progress bar.
+    Meter { title: String, detail: String, fraction: f32 },
+    /// A launch tile in a dock folder. Dragging it out reports a separate action.
+    Tile { id: usize, drag_id: usize, name: String, path: String, appearance: IconAppearance, drop_area: RECT },
 }
 
 /// A picture for a `Rich` item, as premultiplied BGRA pixels.
@@ -113,6 +119,14 @@ pub type Pic = std::sync::Arc<(Vec<u8>, u32, u32)>;
 
 /// How tall a `Rich` item is (DIPs).
 const RICH_H: f32 = 52.0;
+const TILE_H: f32 = 72.0;
+const TILE_COLS: usize = 3;
+
+#[derive(Default)]
+struct FolderIcons {
+    context: Option<ID2D1DeviceContext>,
+    bitmaps: HashMap<usize, Option<ID2D1Bitmap1>>,
+}
 
 /// Draws `px` fitted in the square at (l, t), `side` across, with rounded corners (pixels).
 fn picture(ctx: &ID2D1DeviceContext, px: &Pic, l: f32, t: f32, side: f32, radius: f32) -> Result<()> {
@@ -183,6 +197,19 @@ struct Row {
     at: (usize, Option<usize>),
     top: f32,
     h: f32,
+    column: Option<usize>,
+}
+
+impl Row {
+    fn bounds(self, width: f32) -> (f32, f32) {
+        if let Some(col) = self.column {
+            let cell = (width - 2.0 * INSET) / TILE_COLS as f32;
+            let x = INSET + col as f32 * cell;
+            (x + 2.0, x + cell - 2.0)
+        } else {
+            (INSET, width - INSET)
+        }
+    }
 }
 
 /// Where a row is drawn this frame (DIPs from the top of the content): a group's items slide
@@ -217,9 +244,14 @@ fn place_rows(rows: &[Row], reveal: impl Fn(usize) -> f32, fade: impl Fn((usize,
     while i < rows.len() {
         let row = rows[i];
         if row.at.1.is_none() {
-            out.push(Placed { top: y, clip: (f32::MIN, f32::MAX), alpha: 1.0 });
+            let n = if row.column.is_some() {
+                1 + rows[i + 1..].iter().take_while(|r| r.column.is_some_and(|col| col != 0)).count()
+            } else {
+                1
+            };
+            out.extend(std::iter::repeat_n(Placed { top: y, clip: (f32::MIN, f32::MAX), alpha: 1.0 }, n));
             y += row.h;
-            i += 1;
+            i += n;
             continue;
         }
         let g = row.at.0;
@@ -258,6 +290,76 @@ fn dropdown_vertical(anchor: RECT, top: i32, bottom: i32, gap: i32, desired: i32
     }
 }
 
+struct TileDrag {
+    id: usize,
+    start: POINT,
+    drop_area: RECT,
+    active: bool,
+    ghost: Option<TileGhost>,
+}
+
+impl TileDrag {
+    fn moved(&self, at: POINT, scale: f32) -> bool {
+        self.active || ((at.x - self.start.x) as f32).hypot((at.y - self.start.y) as f32) >= 6.0 * scale
+    }
+
+    fn accepts_drop(&self, at: POINT) -> bool {
+        let area = self.drop_area;
+        (area.left..area.right).contains(&at.x) && (area.top..area.bottom).contains(&at.y)
+    }
+}
+
+struct TileGhost {
+    hwnd: HWND,
+    gfx: Gfx,
+    side: i32,
+}
+
+impl TileGhost {
+    fn new(menu: &Menu, path: &str, appearance: IconAppearance) -> Result<Self> {
+        let px = (40.0 * menu.s).round();
+        let surface = match crate::apps::load_icon_now(path, (2.0 * px) as i32) {
+            Some(pic) => appearance.surface(&menu.gfx, &pic, px)?,
+            None => menu.gfx.placeholder_surface(px)?,
+        };
+        let side = surface.Size()?.Width.ceil() as i32;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, side, side,
+                menu.hwnd, None, None, None,
+            )?;
+            let gfx = match Gfx::new(&menu.gfx.engine(), hwnd) {
+                Ok(gfx) => gfx,
+                Err(error) => {
+                    let _ = DestroyWindow(hwnd);
+                    return Err(error);
+                }
+            };
+            let ghost = Self { hwnd, gfx, side };
+            let c = &ghost.gfx.compositor;
+            let sprite = c.CreateSpriteVisual()?;
+            sprite.SetSize(v2(side as f32, side as f32))?;
+            sprite.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
+            ghost.gfx.root.Children()?.InsertAtTop(&sprite)?;
+            Ok(ghost)
+        }
+    }
+
+    fn follow(&self, at: POINT) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, at.x - self.side / 2, at.y - self.side / 2,
+                0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+}
+
+impl Drop for TileGhost {
+    fn drop(&mut self) {
+        unsafe { let _ = DestroyWindow(self.hwnd); }
+    }
+}
+
 struct Menu {
     hwnd: HWND,
     gfx: Gfx,
@@ -280,6 +382,8 @@ struct Menu {
     hover: Option<usize>,
     /// The row held down.
     pressed: Option<usize>,
+    tile_drag: Option<TileDrag>,
+    folder_icons: RefCell<FolderIcons>,
     /// Until then a press on a row is ignored: a question asked just after a click mustn't be
     /// answered by that click's second half (a double-click).
     deaf_until: Option<std::time::Instant>,
@@ -336,6 +440,7 @@ thread_local! {
     static RUNNING: Cell<bool> = const { Cell::new(false) };
     /// What the next menu grows out of (screen pixels), if its caller knows better than `run`.
     static ORIGIN: Cell<Option<RECT>> = const { Cell::new(None) };
+    static TILE_DROP: Cell<Option<POINT>> = const { Cell::new(None) };
     /// The next menu asks something that matters: see [`careful`].
     static CAREFUL: Cell<bool> = const { Cell::new(false) };
     /// What was typed in a text box when Enter was pressed, for its caller.
@@ -345,6 +450,10 @@ thread_local! {
 /// The text typed in the text box whose id was just offered as a toggle (once).
 pub fn take_typed() -> Option<String> {
     TYPED.with(|t| t.borrow_mut().take())
+}
+
+pub fn take_tile_drop() -> Option<POINT> {
+    TILE_DROP.with(|drop| drop.take())
 }
 
 /// The next menu grows out of `r` (screen pixels): the icon or button clicked. Without it, a
@@ -446,6 +555,8 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
         m.unfolded = None;
         m.hover = None;
         m.pressed = None;
+        m.tile_drag = None;
+        TILE_DROP.with(|drop| drop.set(None));
         m.deaf_until = careful.then(|| {
             let wait = (unsafe { GetDoubleClickTime() }).max(crate::morph::open_ms() + crate::morph::START_AFTER_MS);
             std::time::Instant::now() + std::time::Duration::from_millis(wait as u64)
@@ -527,6 +638,11 @@ pub fn run_with(engine: &Rc<Engine>, owner: HWND, entries: Vec<Entry>, place: Pl
     with(|m| {
         m.frames.stop();
         m.last_frame = None;
+        m.tile_drag = None;
+        // The close animation uses the already-painted menu surface.
+        m.entries.clear();
+        m.rows.clear();
+        *m.folder_icons.get_mut() = FolderIcons::default();
     });
     picked
 }
@@ -544,6 +660,9 @@ fn finish(picked: Option<usize>) {
     .flatten();
     if let Some(h) = h {
         unsafe {
+            if GetCapture() == h {
+                let _ = ReleaseCapture();
+            }
             SetTimer(h, TIMER_HIDE, crate::morph::close_ms() + 10, None);
         }
     }
@@ -625,6 +744,8 @@ fn create(engine: &Rc<Engine>) -> Option<Menu> {
             rows: Vec::new(),
             hover: None,
             pressed: None,
+            tile_drag: None,
+            folder_icons: RefCell::new(FolderIcons::default()),
             deaf_until: None,
             tracking: false,
             place: Place::Above { centre_x: 0, bottom: 0 },
@@ -691,20 +812,33 @@ impl Menu {
         // tallest any group's items make it.
         let mut settled = PAD * 2.0;
         let mut tallest_group: f32 = 0.0;
+        let mut tile_index = 0;
         for (i, e) in self.entries.iter().enumerate() {
+            if matches!(e, Entry::Tile { .. }) {
+                let col = tile_index % TILE_COLS;
+                if col == 0 {
+                    y += TILE_H;
+                    settled += TILE_H;
+                }
+                rows.push(Row { at: (i, None), top: y - TILE_H, h: TILE_H, column: Some(col) });
+                tile_index += 1;
+                widest = widest.max(235.0);
+                continue;
+            }
+            tile_index = 0;
             let h = match e {
                 Entry::Separator => SEP_H,
-                Entry::Header(_) => HEAD_H,
+                Entry::Header(_) | Entry::FolderTitle(_) => HEAD_H,
                 Entry::Label(_) => LABEL_H,
-                Entry::Rich { .. } => RICH_H,
+                Entry::Rich { .. } | Entry::Meter { .. } => RICH_H,
                 _ => ROW_H,
             };
-            rows.push(Row { at: (i, None), top: y, h });
+            rows.push(Row { at: (i, None), top: y, h, column: None });
             y += h;
             settled += h;
             match e {
                 Entry::Item { text, indent, .. } => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_NORMAL) + if *indent { INDENT } else { 0.0 }),
-                Entry::Header(text) => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_SEMI_BOLD) - GLYPH_W + 12.0),
+                Entry::Header(text) | Entry::FolderTitle(text) => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_SEMI_BOLD) - GLYPH_W + 12.0),
                 Entry::Group { text, entries, .. } => {
                     widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_NORMAL));
                     for sub in entries {
@@ -722,7 +856,7 @@ impl Menu {
                     if self.unfolded == Some(i) || self.is_folding(i) {
                         for (j, sub) in entries.iter().enumerate() {
                             let h = sub_h(sub);
-                            rows.push(Row { at: (i, Some(j)), top: y, h });
+                            rows.push(Row { at: (i, Some(j)), top: y, h, column: None });
                             y += h;
                         }
                     }
@@ -731,8 +865,10 @@ impl Menu {
                 Entry::Separator => {}
                 // Room for the picture beside the text, and for a bar.
                 Entry::Rich { title, detail, .. } => widest = widest.max(self.text_width(title, DWRITE_FONT_WEIGHT_SEMI_BOLD).max(self.text_width(detail, DWRITE_FONT_WEIGHT_NORMAL)).max(200.0) + 6.0),
+                Entry::Meter { title, detail, .. } => widest = widest.max(self.text_width(title, DWRITE_FONT_WEIGHT_SEMI_BOLD).max(self.text_width(detail, DWRITE_FONT_WEIGHT_NORMAL)).max(174.0)),
                 // Room for a city or a few stock symbols.
                 Entry::Field { text, hint, .. } => widest = widest.max(self.text_width(text, DWRITE_FONT_WEIGHT_NORMAL).max(self.text_width(hint, DWRITE_FONT_WEIGHT_NORMAL)).max(150.0)),
+                Entry::Tile { .. } => unreachable!("tiles were laid out above"),
             }
         }
         self.rows = rows;
@@ -942,7 +1078,7 @@ impl Menu {
             Entry::Item { enabled, .. } => *enabled,
             Entry::Group { .. } => true,
             Entry::Field { .. } => true,
-            Entry::Rich { .. } => true,
+            Entry::Rich { .. } | Entry::Tile { .. } => true,
             _ => false,
         })
     }
@@ -957,7 +1093,10 @@ impl Menu {
         placed
             .iter()
             .zip(&self.rows)
-            .position(|(p, r)| y >= p.top && y < p.top + r.h && y >= p.clip.0 && y < p.clip.1)
+            .position(|(p, r)| {
+                let (left, right) = r.bounds(self.w);
+                x >= left && x < right && y >= p.top && y < p.top + r.h && y >= p.clip.0 && y < p.clip.1
+            })
             .filter(|&i| self.active(i) && self.visible(i, &placed))
     }
 
@@ -983,7 +1122,7 @@ impl Menu {
     }
 
     fn draw(&self) {
-        let _ = self.paint();
+        if self.open { let _ = self.paint(); }
     }
 
     fn paint(&self) -> Result<()> {
@@ -999,6 +1138,7 @@ impl Menu {
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let viewport = D2D_RECT_F { left: 0.0, top: 0.0, right: self.w * s, bottom: self.h * s };
             ctx.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+            let mut visible_tiles = Vec::new();
             let result = (|| -> Result<()> {
                 // How visible the row being drawn is (rows fade in as their group unfolds).
                 let fade = Cell::new(1.0f32);
@@ -1044,7 +1184,14 @@ impl Menu {
                         // The highlight fades in and out, and darkens while held down.
                         let held = self.pressed == Some(i) && self.hover == Some(i);
                         let base = if dark { 0.08 } else { 0.06 } * if held { 1.8 } else { 1.0 };
-                        let hl = D2D1_ROUNDED_RECT { rect: rect(INSET, w - INSET), radiusX: 4.0 * s, radiusY: 4.0 * s };
+                        let (left, right) = row.bounds(w);
+                        let bounds = rect(left, right);
+                        let bounds = if row.column.is_some() {
+                            D2D_RECT_F { top: bounds.top + 2.0 * s, bottom: bounds.bottom - 2.0 * s, ..bounds }
+                        } else {
+                            bounds
+                        };
+                        let hl = D2D1_ROUNDED_RECT { rect: bounds, radiusX: 4.0 * s, radiusY: 4.0 * s };
                         ctx.FillRoundedRectangle(&hl, &brush(base * lit)?);
                     }
                     match e {
@@ -1052,8 +1199,9 @@ impl Menu {
                             let y = (row.top + row.h / 2.0) * s;
                             ctx.FillRectangle(&D2D_RECT_F { left: 0.0, top: y.floor(), right: w * s, bottom: y.floor() + 1.0 }, &brush(if dark { 0.09 } else { 0.08 })?);
                         }
-                        Entry::Header(t) => {
-                            text(t, rect(INSET + 12.0, w - INSET - 12.0), 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.95)?.cast()?, ui)?;
+                        Entry::Header(t) | Entry::FolderTitle(t) => {
+                            let align = if matches!(e, Entry::FolderTitle(_)) { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING };
+                            text(t, rect(INSET + 12.0, w - INSET - 12.0), 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, align, &brush(0.95)?.cast()?, ui)?;
                         }
                         Entry::Label(t) => {
                             text(t, D2D_RECT_F { top: (row.top + 4.0) * s, ..rect(INSET + 12.0, w - INSET - 12.0) }, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.6)?.cast()?, ui)?;
@@ -1151,6 +1299,41 @@ impl Menu {
                                 }
                             }
                         }
+                        Entry::Meter { title, detail, fraction } => {
+                            let track = |top: f32, bottom: f32| D2D_RECT_F {
+                                top: (row.top + top) * s,
+                                bottom: (row.top + bottom) * s,
+                                ..rect(INSET + 12.0, w - INSET - 12.0)
+                            };
+                            text(title, track(2.0, 22.0), FONT, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.96)?.cast()?, ui)?;
+                            text(detail, track(22.0, 40.0), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, &brush(0.72)?.cast()?, ui)?;
+                            let bg = track(43.0, 46.0);
+                            let radius = (bg.bottom - bg.top) / 2.0;
+                            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bg, radiusX: radius, radiusY: radius }, &brush(0.19)?);
+                            if *fraction > 0.0 {
+                                let right = bg.left + (bg.right - bg.left) * fraction.min(1.0);
+                                let radius = radius.min((right - bg.left) / 2.0);
+                                ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { right, ..bg }, radiusX: radius, radiusY: radius }, &tinted(accent, 1.0)?);
+                            }
+                        }
+                        Entry::Tile { id, name, path, drag_id, appearance, .. } => {
+                            let (left, right) = row.bounds(w);
+                            let (mid, top) = ((left + right) / 2.0, row.top);
+                            visible_tiles.push(*id);
+                            if self.tile_drag.as_ref().is_some_and(|drag| drag.id == *drag_id && drag.ghost.is_some()) {
+                                // The dragged picture is now in the pointer's overlay window.
+                            } else if let Some(bitmap) = self.folder_icon(*id, path, *appearance) {
+                                let half = bitmap.GetSize().width / 2.0;
+                                let (x, y) = (mid * s, (top + 25.0) * s);
+                                let bounds = D2D_RECT_F { left: x - half, top: y - half, right: x + half, bottom: y + half };
+                                ctx.DrawBitmap(&bitmap, Some(&bounds), p.alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                            } else {
+                                let icon = D2D_RECT_F { top: (top + 10.0) * s, bottom: (top + 40.0) * s, ..rect(left, right) };
+                                text("\u{E8B7}", icon, 22.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.88)?.cast()?, icons)?;
+                            }
+                            let title = D2D_RECT_F { top: (top + 45.0) * s, bottom: (top + 65.0) * s, ..rect(left + 4.0, right - 4.0) };
+                            text(name, title, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.95)?.cast()?, ui)?;
+                        }
                         Entry::Group { text: t, glyph, .. } => {
                             if let Some(g) = glyph {
                                 text(&g.to_string(), rect(INSET, INSET + GLYPH_W), 14.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, &brush(0.85)?.cast()?, icons)?;
@@ -1221,10 +1404,30 @@ impl Menu {
                 }
                 Ok(())
             })();
+            if let Ok(mut cache) = self.folder_icons.try_borrow_mut() {
+                cache.bitmaps.retain(|id, _| visible_tiles.contains(id));
+            }
             ctx.PopAxisAlignedClip();
             drawing.end()?;
             result
         }
+    }
+
+    fn folder_icon(&self, id: usize, path: &str, appearance: IconAppearance) -> Option<ID2D1Bitmap1> {
+        let mut cache = self.folder_icons.borrow_mut();
+        if let Some(bitmap) = cache.bitmaps.get(&id) {
+            return bitmap.clone();
+        }
+        if cache.context.is_none() {
+            cache.context = self.gfx.new_icon_context().ok();
+        }
+        let px = 30.0 * self.s;
+        let bitmap = cache.context.as_ref().and_then(|ctx| {
+            let image = crate::apps::load_icon_now(path, (2.0 * px).round() as i32)?;
+            appearance.bitmap(ctx, &image, px).ok()
+        });
+        cache.bitmaps.insert(id, bitmap.clone());
+        bitmap
     }
 
     fn on_move(&mut self, x: f32, y: f32) {
@@ -1243,6 +1446,24 @@ impl Menu {
             }
             self.start_anim();
         }
+    }
+
+    fn move_tile(&mut self, at: POINT) {
+        let Some(mut drag) = self.tile_drag.take() else { return };
+        let started = !drag.active && drag.moved(at, self.s);
+        if started {
+            drag.active = true;
+            self.pressed = None;
+            self.hover = None;
+            if let Some(Entry::Tile { path, appearance, .. }) = self.entries.iter().find(|entry| {
+                matches!(entry, Entry::Tile { drag_id, .. } if *drag_id == drag.id)
+            }) {
+                drag.ghost = TileGhost::new(self, path, *appearance).ok();
+            }
+        }
+        if let Some(ghost) = &drag.ghost { ghost.follow(at); }
+        self.tile_drag = Some(drag);
+        if started { self.draw(); }
     }
 
     /// Clicks (or Enter on) a row: an item's id and whether it's a switch or tick, or a group
@@ -1265,7 +1486,7 @@ impl Menu {
                 None
             }
             Entry::Item { id, enabled: true, mark, .. } => Some((*id, *mark != Mark::None)),
-            Entry::Rich { id, .. } => Some((*id, false)),
+            Entry::Rich { id, .. } | Entry::Tile { id, .. } => Some((*id, false)),
             Entry::Group { .. } => {
                 // Each carries on from where it is, if clicked again while still moving.
                 let g = at.0;
@@ -1416,6 +1637,7 @@ impl Menu {
     }
 
     fn start_anim(&mut self) {
+        if !self.open { return; }
         if self.last_frame.is_none() {
             self.last_frame = Some(std::time::Instant::now());
         }
@@ -1528,6 +1750,44 @@ impl Menu {
             }
         }
     }
+
+    /// Keeps arrows aligned with the grid. Up and down can also leave the grid for menu actions.
+    fn step_tile(&mut self, key: VIRTUAL_KEY) -> bool {
+        let Some(row) = self.hover.and_then(|hover| self.rows.get(hover)).copied() else { return false };
+        let Some(col) = row.column else { return false };
+        let (top, col) = match key {
+            VK_LEFT if col > 0 => (row.top, col - 1),
+            VK_RIGHT if col + 1 < TILE_COLS => (row.top, col + 1),
+            VK_UP => (row.top - TILE_H, col),
+            VK_DOWN => (row.top + TILE_H, col),
+            VK_LEFT | VK_RIGHT => return true,
+            _ => return false,
+        };
+        let aligned = self.rows.iter().position(|r| r.top == top && r.column == Some(col));
+        let target = match key {
+            VK_UP | VK_DOWN => aligned.or_else(|| {
+                // A short last row still has a sensible vertical target at its far edge.
+                self.rows.iter().rposition(|r| r.top == top && r.column.is_some()).or_else(|| {
+                    let down = key == VK_DOWN;
+                    let direction = |&(i, r): &(usize, &Row)| r.column.is_none()
+                        && (if down { r.top > row.top } else { r.top < row.top })
+                        && self.active(i);
+                    if down {
+                        self.rows.iter().enumerate().find(direction).map(|(i, _)| i)
+                    } else {
+                        self.rows.iter().enumerate().rfind(direction).map(|(i, _)| i)
+                    }
+                })
+            }),
+            _ => aligned,
+        };
+        if let Some(target) = target {
+            self.hover = Some(target);
+            self.scroll_to(target);
+            self.start_anim();
+        }
+        true
+    }
 }
 
 /// An item was clicked: a switch or tick is offered to the caller (who may keep the menu open),
@@ -1545,6 +1805,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         match msg {
             WM_MOUSEMOVE => {
                 with(|m| {
+                    let mut at = POINT::default();
+                    if m.tile_drag.is_some() && GetCursorPos(&mut at).is_ok() {
+                        m.move_tile(at);
+                        if m.tile_drag.as_ref().is_some_and(|drag| drag.active) { return; }
+                    }
                     let (x, y) = m.xy(lp);
                     m.on_move(x, y)
                 });
@@ -1570,23 +1835,64 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-                with(|m| {
+                let capture = with(|m| {
                     let (x, y) = m.xy(lp);
                     m.pressed = if m.deaf_until.is_some_and(|t| std::time::Instant::now() < t) { None } else { m.hit(x, y) };
+                    m.tile_drag = if msg == WM_LBUTTONDOWN {
+                        m.pressed.and_then(|i| match m.entry(m.rows[i].at) {
+                            Some(Entry::Tile { drag_id, drop_area, .. }) => {
+                                let mut start = POINT::default();
+                                GetCursorPos(&mut start).ok()?;
+                                Some(TileDrag { id: *drag_id, start, drop_area: *drop_area, active: false, ghost: None })
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
                     m.draw();
-                });
+                    m.tile_drag.is_some()
+                }).unwrap_or(false);
+                if capture {
+                    SetCapture(hwnd);
+                }
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let picked = with(|m| {
                     let (x, y) = m.xy(lp);
+                    let drag = m.tile_drag.take();
+                    if let Some(drag) = drag.filter(|_| msg == WM_LBUTTONUP) {
+                        let mut at = POINT::default();
+                        let cursor = GetCursorPos(&mut at).is_ok();
+                        if drag.active || (cursor && drag.moved(at, m.s)) {
+                            m.pressed = None;
+                            if cursor && drag.accepts_drop(at) {
+                                TILE_DROP.with(|drop| drop.set(Some(at)));
+                                return Some((drag.id, false));
+                            }
+                            m.draw();
+                            return None;
+                        }
+                    }
                     // Only a row pressed and let go on (rows move while a group unfolds).
                     let down = m.pressed.take();
                     let p = m.hit(x, y).filter(|&r| Some(r) == down).and_then(|r| m.press(r));
                     m.draw();
                     p
                 });
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
                 picked_row(picked.flatten());
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                with(|m| {
+                    let dragged = m.tile_drag.take().is_some();
+                    m.pressed = None;
+                    if dragged && m.open { m.draw(); }
+                });
                 LRESULT(0)
             }
             WM_APP_FRAME => {
@@ -1636,6 +1942,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_KEYDOWN => {
                 match VIRTUAL_KEY(wp.0 as u16) {
                     VK_ESCAPE => finish(None),
+                    key @ (VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) if with(|m| m.step_tile(key)).unwrap_or(false) => {}
+                    VK_TAB if with(|m| m.rows.iter().any(|r| r.column.is_some())).unwrap_or(false) => {
+                        let by = if GetKeyState(VK_SHIFT.0 as i32) < 0 { -1 } else { 1 };
+                        with(|m| m.step(by));
+                    }
                     VK_UP => {
                         with(|m| m.step(-1));
                     }
@@ -1775,10 +2086,10 @@ mod tests {
     fn a_half_open_group_makes_half_its_room_and_the_rows_after_follow() {
         // A group (row 0) with two items, then one more row.
         let rows = [
-            Row { at: (0, None), top: PAD, h: ROW_H },
-            Row { at: (0, Some(0)), top: PAD + ROW_H, h: ROW_H },
-            Row { at: (0, Some(1)), top: PAD + ROW_H * 2.0, h: ROW_H },
-            Row { at: (1, None), top: PAD + ROW_H * 3.0, h: ROW_H },
+            Row { at: (0, None), top: PAD, h: ROW_H, column: None },
+            Row { at: (0, Some(0)), top: PAD + ROW_H, h: ROW_H, column: None },
+            Row { at: (0, Some(1)), top: PAD + ROW_H * 2.0, h: ROW_H, column: None },
+            Row { at: (1, None), top: PAD + ROW_H * 3.0, h: ROW_H, column: None },
         ];
         let (open, h_open) = place_rows(&rows, |_| 1.0, |_, r| r);
         assert_eq!(h_open, PAD * 2.0 + ROW_H * 4.0);
@@ -1794,6 +2105,76 @@ mod tests {
     }
 
     #[test]
+    fn folder_drag_stays_active_after_crossing_the_scaled_threshold_and_only_drops_on_the_dock() {
+        let start = POINT { x: -50, y: 80 };
+        let mut drag = TileDrag {
+            id: 1, start, active: false, ghost: None,
+            drop_area: RECT { left: -100, top: 130, right: 0, bottom: 180 },
+        };
+        assert!(!drag.moved(POINT { x: -42, y: 80 }, 1.5));
+        assert!(drag.moved(POINT { x: -41, y: 80 }, 1.5));
+        drag.active = true;
+        assert!(drag.moved(start, 1.5));
+        assert!(!drag.accepts_drop(start));
+        assert!(drag.accepts_drop(POINT { x: -99, y: 135 }));
+        assert!(!drag.accepts_drop(POINT { x: 0, y: 135 }));
+    }
+
+    #[test]
+    fn folder_tiles_share_horizontal_rows_without_overlapping_actions() {
+        let tile = |n| Row {
+            at: (n + 1, None),
+            top: PAD + HEAD_H + (n / TILE_COLS) as f32 * TILE_H,
+            h: TILE_H,
+            column: Some(n % TILE_COLS),
+        };
+        let header = Row { at: (0, None), top: PAD, h: HEAD_H, column: None };
+        let action = Row { at: (5, None), top: PAD + HEAD_H + 2.0 * TILE_H, h: ROW_H, column: None };
+        let rows = [header, tile(0), tile(1), tile(2), tile(3), action];
+        let (placed, h) = place_rows(&rows, |_| 0.0, |_, _| 1.0);
+        assert_eq!(placed[1].top, placed[2].top);
+        assert_eq!(placed[2].top, placed[3].top);
+        assert_eq!(placed[4].top, placed[1].top + TILE_H);
+        assert_eq!(placed[5].top, action.top);
+        assert_eq!(h, PAD * 2.0 + HEAD_H + 2.0 * TILE_H + ROW_H);
+        assert!(rows[1].bounds(290.0).1 < rows[2].bounds(290.0).0);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop compositor"]
+    fn folder_grid_hit_testing_and_keyboard_select_the_same_tile() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let engine = Engine::new().unwrap();
+        let mut monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        assert!(unsafe { GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST), &mut monitor) }.as_bool());
+        let mut menu = create(&engine).unwrap();
+        menu.place = Place::Above { centre_x: monitor.rcWork.left + 350, bottom: monitor.rcWork.bottom - 50 };
+        let appearance = IconAppearance::from_config(&crate::config::Config::default());
+        let explorer = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("explorer.exe");
+        menu.entries = (0..5).map(|id| Entry::Tile {
+            id, drag_id: id + 10, name: format!("App {id}"), path: explorer.to_string_lossy().into_owned(), appearance, drop_area: RECT::default(),
+        }).collect();
+        menu.entries.push(Entry::Meter { title: "5-hour window · 34% used".into(), detail: "Resets in 2h".into(), fraction: 0.34 });
+        let layout = menu.layout();
+        assert!(layout);
+        menu.paint().unwrap();
+        let bitmap = menu.folder_icons.borrow().bitmaps[&0].clone().expect("cached rendered icon");
+        menu.paint().unwrap();
+        assert_eq!(menu.folder_icons.borrow().bitmaps[&0].as_ref(), Some(&bitmap));
+        let row = menu.rows[4];
+        let (left, right) = row.bounds(menu.w);
+        let point = ((left + right) * menu.s / 2.0, (row.top + row.h / 2.0 + menu.panel_top()) * menu.s);
+        assert_eq!(menu.hit(point.0, point.1), Some(4));
+        menu.hover = Some(0);
+        assert!(menu.step_tile(VK_RIGHT));
+        assert!(menu.step_tile(VK_DOWN));
+        assert_eq!(menu.hover, Some(4));
+        assert_eq!(menu.press(4), Some((4, false)));
+        let _ = unsafe { DestroyWindow(menu.hwnd) };
+    }
+
+    #[test]
     fn dismissal_press_is_consumed_only_once() {
         let r = RECT { left: 0, top: 0, right: 100, bottom: 100 };
         *LAST_OUTSIDE.lock().unwrap() = Some((50, 50, std::time::Instant::now()));
@@ -1803,13 +2184,13 @@ mod tests {
 
     #[test]
     fn viewport_scrolls_to_reveal_a_row_below_the_fold() {
-        let last = Row { at: (0, None), top: 533.0, h: ROW_H };
+        let last = Row { at: (0, None), top: 533.0, h: ROW_H, column: None };
         let viewport = 510.0;
         let content = 751.0;
         let offset = scroll_to_row(0.0, &last, viewport, content);
         assert!(last.top + last.h <= offset + viewport - PAD);
         assert_eq!(scroll_to_row(offset, &last, viewport, content), offset);
-        let first = Row { at: (0, None), top: PAD, h: ROW_H };
+        let first = Row { at: (0, None), top: PAD, h: ROW_H, column: None };
         assert_eq!(scroll_to_row(offset, &first, viewport, content), 0.0);
     }
 }

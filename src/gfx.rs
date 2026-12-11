@@ -29,6 +29,7 @@ pub struct Engine {
     device: CompositionGraphicsDevice,
     /// The drawing device under `device` (checked for a driver reset: see `lost`).
     d3d: ID3D11Device,
+    d2d: ID2D1Device,
     dwrite: IDWriteFactory,
     _queue: DispatcherQueueController,
 }
@@ -58,7 +59,7 @@ impl Engine {
             let interop: ICompositorInterop = compositor.cast()?;
             let device = interop.CreateGraphicsDevice(&d2d_device)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Rc::new(Engine { compositor, device, d3d, dwrite, _queue: queue }))
+            Ok(Rc::new(Engine { compositor, device, d3d, d2d: d2d_device, dwrite, _queue: queue }))
         }
     }
 
@@ -132,6 +133,9 @@ pub fn fit<T: PartialOrd>(v: T, lo: T, hi: T) -> T {
 }
 
 impl Gfx {
+    pub fn new_icon_context(&self) -> Result<ID2D1DeviceContext> {
+        unsafe { self.engine.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+    }
     pub fn new(engine: &Rc<Engine>, hwnd: HWND) -> Result<Gfx> {
         unsafe {
             let compositor = engine.compositor.clone();
@@ -378,28 +382,7 @@ impl Gfx {
             let (ctx, drawing) = crate::gfx::begin_draw(&interop, &mut off)?;
             ctx.SetDpi(96.0, 96.0);
             ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                colorContext: ManuallyDrop::new(None),
-            };
-            let drawn = ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const _), w * 4, &props);
-            if let Ok(bmp) = drawn {
-                // Keep aspect ratio, centred.
-                let scale = px / (w.max(h) as f32);
-                let (dw, dh) = (w as f32 * scale, h as f32 * scale);
-                let (x, y) = (off.x as f32 + (px - dw) / 2.0, off.y as f32 + (px - dh) / 2.0);
-                ctx.DrawBitmap(
-                    &bmp,
-                    Some(&D2D_RECT_F { left: x, top: y, right: x + dw, bottom: y + dh }),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                    None,
-                    None,
-                );
-            }
+            let _ = draw_icon_image(&ctx, pixels, w, h, (off.x as f32, off.y as f32), px);
             drawing.end()?;
         }
         Ok(surface)
@@ -425,12 +408,177 @@ impl Gfx {
         }
         Ok(surface)
     }
+
+    /// A translucent folder tile with up to four launchers.
+    pub fn folder_surface(&self, px: f32, pictures: &[Option<(Vec<u8>, u32, u32)>], appearance: IconAppearance) -> Result<CompositionDrawingSurface> {
+        let surface = self.new_surface(px, px)?;
+        let (dark, accent) = crate::settings::icon_theme();
+        unsafe {
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut off = POINT::default();
+            let (ctx, drawing) = begin_draw(&interop, &mut off)?;
+            ctx.SetDpi(96.0, 96.0);
+            ctx.Clear(None);
+            let result = draw_folder(&ctx, (off.x as f32, off.y as f32), px, pictures, dark, accent, appearance);
+            drawing.end()?;
+            result?;
+        }
+        Ok(surface)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IconAppearance {
+    shape: IconShape,
+    background: Option<(u8, u8, u8, u8)>,
+    style: IconStyle,
+    tint: IconTint,
+}
+
+impl IconAppearance {
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        Self {
+            shape: IconShape::from_setting(&cfg.icon_shape),
+            background: match cfg.icon_background.trim() {
+                "" | "auto" => None,
+                c => Some(crate::config::parse_color(c, (44, 44, 46, 255))),
+            },
+            style: cfg.effective_icon_style(),
+            tint: IconTint::from_setting(&cfg.icon_tint),
+        }
+    }
+
+    pub fn surface(self, gfx: &Gfx, image: &(Vec<u8>, u32, u32), px: f32) -> Result<CompositionDrawingSurface> {
+        gfx.icon_surface(&image.0, image.1, image.2, px, self.shape, self.background, self.style, self.tint)
+    }
+
+    /// Renders a tile once on the menu's off-screen device context. Its finished bitmap can be
+    /// drawn on the main menu surface without repeating image analysis or restyling.
+    pub fn bitmap(self, ctx: &ID2D1DeviceContext, image: &(Vec<u8>, u32, u32), px: f32) -> Result<ID2D1Bitmap1> {
+        let px = px.round().max(1.0);
+        let spill = tile_spill(px, self.style);
+        let size = (px + 2.0 * spill) as u32;
+        unsafe {
+            let bitmap = ctx.CreateBitmap(D2D_SIZE_U { width: size, height: size }, None, 0, &icon_bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET))?;
+            ctx.SetTarget(&bitmap);
+            ctx.SetDpi(96.0, 96.0);
+            ctx.BeginDraw();
+            ctx.Clear(None);
+            let origin = (spill, spill);
+            let drawn = self.paint_tile(ctx, image, origin, px).and_then(|styled| {
+                if styled { Ok(()) } else { draw_icon_image(ctx, &image.0, image.1, image.2, origin, px) }
+            });
+            let ended = ctx.EndDraw(None, None);
+            ctx.SetTarget(None::<&ID2D1Image>);
+            drawn?;
+            ended?;
+            Ok(bitmap)
+        }
+    }
+
+    /// Draw the same styled tile onto a larger canvas. Freeform icons use the caller's own fit.
+    pub fn paint_tile(self, ctx: &ID2D1DeviceContext, image: &(Vec<u8>, u32, u32), origin: (f32, f32), px: f32) -> Result<bool> {
+        if self.shape == IconShape::Original || self.style == IconStyle::Freeform { return Ok(false); }
+        let (pixels, w, h) = image;
+        let Some(info) = analyze(pixels, *w, *h) else { return Ok(false) };
+        let (dark, accent) = crate::settings::icon_theme();
+        let spill = tile_spill(px, self.style);
+        draw_tile(ctx, (origin.0 - spill, origin.1 - spill), pixels, *w, *h, px, self.shape, self.background, self.style, self.tint, &info, dark, [accent.r, accent.g, accent.b])?;
+        Ok(true)
+    }
+}
+
+fn icon_bitmap_properties(bitmap_options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+    D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0, dpiY: 96.0, bitmapOptions: bitmap_options, colorContext: ManuallyDrop::new(None),
+    }
+}
+
+fn draw_icon_image(ctx: &ID2D1DeviceContext, pixels: &[u8], w: u32, h: u32, (x, y): (f32, f32), px: f32) -> Result<()> {
+    unsafe {
+        let bitmap = ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr().cast()), w * 4, &icon_bitmap_properties(D2D1_BITMAP_OPTIONS_NONE))?;
+        let scale = px / w.max(h) as f32;
+        let (dw, dh) = (w as f32 * scale, h as f32 * scale);
+        let (left, top) = (x + (px - dw) / 2.0, y + (px - dh) / 2.0);
+        let rect = D2D_RECT_F { left, top, right: left + dw, bottom: top + dh };
+        ctx.DrawBitmap(&bitmap, Some(&rect), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+    }
+    Ok(())
+}
+
+fn draw_folder(ctx: &ID2D1DeviceContext, (x, y): (f32, f32), px: f32, pictures: &[Option<(Vec<u8>, u32, u32)>], dark: bool, accent: D2D1_COLOR_F, appearance: IconAppearance) -> Result<()> {
+    unsafe {
+        let rect = |l: f32, t: f32, r: f32, b: f32| D2D_RECT_F {
+            left: x + px * l, top: y + px * t, right: x + px * r, bottom: y + px * b,
+        };
+        let rounded = |bounds: D2D_RECT_F, r: f32| D2D1_ROUNDED_RECT { rect: bounds, radiusX: px * r, radiusY: px * r };
+        let gray = |v, a| D2D1_COLOR_F { r: v, g: v, b: v, a };
+        let tinted = |v: f32, a: f32| D2D1_COLOR_F { r: v * 0.85 + accent.r * 0.15, g: v * 0.85 + accent.g * 0.15, b: v * 0.85 + accent.b * 0.15, a };
+        let gradient = |top, bottom| -> Result<ID2D1LinearGradientBrush> {
+            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: top }, D2D1_GRADIENT_STOP { position: 1.0, color: bottom }];
+            let rt: &ID2D1RenderTarget = ctx;
+            let stops = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            ctx.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x, y: y + px * 0.06 },
+                    endPoint: D2D_POINT_2F { x, y: y + px * 0.94 },
+                },
+                None,
+                &stops,
+            )
+        };
+
+        let shadow = ctx.CreateSolidColorBrush(&gray(0.0, if dark { 0.25 } else { 0.16 }), None)?;
+        ctx.FillRoundedRectangle(&rounded(rect(0.06, 0.085, 0.94, 0.965), 0.22), &shadow);
+        let shell = rounded(rect(0.06, 0.06, 0.94, 0.94), 0.22);
+        let face = if dark { gradient(tinted(0.36, 0.53), tinted(0.12, 0.32))? } else { gradient(tinted(1.0, 0.71), tinted(0.73, 0.47))? };
+        let rim = if dark { gradient(tinted(0.92, 0.57), tinted(0.70, 0.22))? } else { gradient(gray(1.0, 0.91), tinted(0.59, 0.50))? };
+        ctx.FillRoundedRectangle(&shell, &face);
+        ctx.DrawRoundedRectangle(&shell, &rim, (px * 0.019).max(1.0), None);
+
+        let well = ctx.CreateSolidColorBrush(&if dark { gray(0.04, 0.34) } else { gray(1.0, 0.38) }, None)?;
+        let fallback = ctx.CreateSolidColorBrush(&if dark { gray(0.90, 0.42) } else { gray(0.23, 0.42) }, None)?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let count = pictures.len().min(4);
+        for i in 0..if count == 0 { 4 } else { count } {
+            let cx = if count == 1 { 0.5 } else { 0.32 + (i % 2) as f32 * 0.36 };
+            let cy = if (1..=2).contains(&count) { 0.5 } else { 0.32 + (i / 2) as f32 * 0.36 };
+            ctx.FillRoundedRectangle(&rounded(rect(cx - 0.158, cy - 0.158, cx + 0.158, cy + 0.158), 0.08), &well);
+            if let Some(image) = pictures.get(i).and_then(Option::as_ref) {
+                if appearance.paint_tile(ctx, image, (x + px * (cx - 0.134), y + px * (cy - 0.134)), px * 0.268)? {
+                    continue;
+                }
+                let (pixels, w, h) = image;
+                if let Some(info) = analyze(pixels, *w, *h) {
+                    let [l, t, r, b] = info.bbox;
+                    let scale = 0.268 / (r - l).max(b - t);
+                    let dw = (r - l) * scale / 2.0;
+                    let dh = (b - t) * scale / 2.0;
+                    let bitmap = ctx.CreateBitmap(D2D_SIZE_U { width: *w, height: *h }, Some(pixels.as_ptr().cast()), w * 4, &props)?;
+                    ctx.DrawBitmap(&bitmap, Some(&rect(cx - dw, cy - dh, cx + dw, cy + dh)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        Some(&D2D_RECT_F { left: l, top: t, right: r, bottom: b }), None);
+                    continue;
+                }
+            }
+            if i < count {
+                ctx.FillRoundedRectangle(&rounded(rect(cx - 0.068, cy - 0.068, cx + 0.068, cy + 0.068), 0.03), &fallback);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Soft 3D's shadows spill past the tile: the picture gets a margin of its own for them, so the
 /// tile stays as big as in the other styles (the dock sees the bigger picture and lets it
 /// overhang the icon's spot by as much).
-fn tile_spill(px: f32, style: IconStyle) -> f32 {
+pub(crate) fn tile_spill(px: f32, style: IconStyle) -> f32 {
     (px * if matches!(style, IconStyle::Soft | IconStyle::Clay) { 0.12 } else { 0.0 }).round()
 }
 
