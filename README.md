@@ -26,7 +26,7 @@ A single 2.5 MB program written in Rust, drawn on the same GPU animation engine 
 <br>
 
 > [!TIP]
-> **New in 1.2:** drag anything onto the dock to pin it, an optional Recycle Bin, widgets that scroll when you make them small, and smooth, springy widget resizing. [See what changed](https://github.com/Sagitit/not-another-dock/releases/tag/v1.2.0).
+> **New in 1.2.3:** group pins into dock folders, adjust the spacing between glass pills, and add optional Codex and Claude Code usage widgets. [Read the full patch notes](https://github.com/Sagitit/not-another-dock/releases/tag/v1.2.3).
 
 ## Highlights
 
