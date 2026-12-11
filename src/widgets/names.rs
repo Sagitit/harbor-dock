@@ -1,5 +1,5 @@
 //! Shorter names for the widgets: a game or song's name without the extras on the end
-//! ("— Remastered", "(feat. …)", "Complete Edition", "™") that make it long and say little.
+//! ("- Remastered", "(feat. …)", "Complete Edition", "™") that make it long and say little.
 
 /// Words that mark what follows a dash as an extra, not part of the name.
 const EXTRAS: &[&str] = &[
@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn games_lose_their_edition_and_marks() {
-        assert_eq!(tidy("The Witcher 3: Wild Hunt — Remastered"), "The Witcher 3: Wild Hunt");
+        assert_eq!(tidy("The Witcher 3: Wild Hunt \u{2014} Remastered"), "The Witcher 3: Wild Hunt");
         assert_eq!(tidy("Grand Theft Auto IV: The Complete Edition"), "Grand Theft Auto IV");
         assert_eq!(tidy("Tom Clancy's Ghost Recon® Wildlands"), "Tom Clancy's Ghost Recon Wildlands");
         assert_eq!(tidy("The Elder Scrolls V: Skyrim Special Edition"), "The Elder Scrolls V: Skyrim");
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_long_name_can_drop_its_subtitle() {
-        assert_eq!(choices("The Witcher 3: Wild Hunt — Remastered"), vec!["The Witcher 3: Wild Hunt", "The Witcher 3"]);
+        assert_eq!(choices("The Witcher 3: Wild Hunt \u{2014} Remastered"), vec!["The Witcher 3: Wild Hunt", "The Witcher 3"]);
         assert_eq!(choices("Red Dead Redemption 2"), vec!["Red Dead Redemption 2"]);
         // Too little before the colon to stand alone.
         assert_eq!(choices("X: The Game"), vec!["X: The Game"]);

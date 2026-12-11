@@ -1,4 +1,4 @@
-# Settings redesign — implementation plan
+# Implementation plan for the Settings redesign
 
 **Goal:** Pages of cards that open sub-pages, coloured icons in the left menu, and search, per
 `docs/superpowers/specs/2026-12-09-settings-redesign-design.md` (approved 2026-12-09).
@@ -16,7 +16,7 @@ editing (`editing` key `"search"`) and shows results as `Kind::Jump` rows.
    (`Flat(Vec<Section>)` or `Cards(Vec<Card>, tail)`); `page_sections()` picks the list or the
    open card's sections. `reset_page` renumbered (Behaviour also resets the display options).
    `WIDGETS_PAGE = 5`. Unit test: every row key appears exactly once across all pages and
-   cards (none lost in the move) — compare against the list of keys before the change.
+   cards (none lost in the move). Compare against the list of keys before the change.
 2. **Card row.** `Kind::Open { card, switch }`: whole card clickable (`Hit::Open`), its switch
    (if any) a `Hit::Row` toggle, a `›` at the right. Sub-page: breadcrumb title
    ("Widgets › Weather", parent dimmed) and a back arrow (`Hit::Back`); Back, Esc, mouse back

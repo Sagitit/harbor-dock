@@ -1,4 +1,4 @@
-# Next big items — proposals to pick from
+# Proposals for the next big changes
 
 Written overnight on 2026-12-09 for the owner to choose from. Nothing here is built yet.
 Each item has a recommendation (★) and the main alternative.
@@ -12,7 +12,7 @@ Animations, Displays, Quick Settings, Widgets, About). The problem is inside the
 Appearance and Widgets are long single scrolls with everything at the same level.
 
 ★ **A. Windows 11 Settings style ("cards that open").** Each page shows a short list of
-cards — icon, name, one-line summary of the current value, and a `›`. Clicking a card opens
+cards with an icon, a name, a one-line summary of the current value, and a `›`. Clicking a card opens
 its own sub-page with a back arrow and a breadcrumb ("Widgets › Weather"). Coloured icon
 squares on the left menu, like Windows 11 Settings. A search box at the top that finds any
 option and jumps to it.
@@ -27,7 +27,7 @@ option and jumps to it.
 
 ## 2. Design presets (Apple-style / Windows-style / Custom)
 
-What you described: not Apple's logos, but Apple's **design approach** — how macOS widgets,
+You described Apple's **design approach**, including how macOS widgets,
 panels and icons look and behave everywhere, like the macOS-style widgets on the site you
 showed. One switch that makes the whole dock consistent.
 
@@ -54,9 +54,9 @@ work, and harder to keep consistent. Could come after A.
 **Today:** speeds are set in four places (general, pop-ups, minimise, previews); most
 motion uses fixed-length eases.
 
-★ **A. One motion system.** Three named curves used everywhere — *quick* (hovers, ~120 ms),
-*standard* (panels, ~220 ms, ease-out), *spring* (dock magnify, bounce, widget drag) — and
-every animation uses one of them. Widget move/resize gets a spring follow; panels open with
+★ **A. One motion system.** Every animation uses one of three curves. Use *quick* (hovers, ~120 ms),
+*standard* (panels, ~220 ms, ease-out), or *spring* (dock magnify, bounce, widget drag).
+Widget move/resize gets a spring follow; panels open with
 a small scale + fade from where they were clicked.
 - 60 Hz: animations run on the Windows compositor, which keeps them smooth at any refresh
   rate; the risk at 60 Hz is very short animations (<100 ms) looking like jumps. I'd test
@@ -66,7 +66,7 @@ a small scale + fade from where they were clicked.
 
 ---
 
-## 4. OLED protection — is it enough?
+## 4. Is the OLED protection enough?
 
 **Today:** when on, the dock drifts by a few pixels every 2 minutes and dims to 30% after
 2 minutes of no mouse/keyboard. Nothing is adjustable.
@@ -75,8 +75,8 @@ a small scale + fade from where they were clicked.
 - *Dim after* (1 / 2 / 5 / 10 min, never) and *dim to* (10–60%).
 - *Hide completely when idle* (slides away after X minutes; comes back on mouse move).
 - *Pixel shift amount* (small / medium).
-- *Dim the clock's seconds* — the seconds digits are the most-changing static pixels.
-- *Darker bright parts* — caps the brightest white (labels, indicators) a little.
+- *Dim the clock's seconds* · the seconds digits are the most-changing static pixels.
+- *Darker bright parts* · caps the brightest white (labels, indicators) a little.
 These are cheap to add; the current behaviour stays the default.
 
 ---

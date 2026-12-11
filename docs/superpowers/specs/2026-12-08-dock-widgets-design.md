@@ -1,4 +1,4 @@
-# Dock widgets: weather, resources, stocks, notifications — movable and resizable
+# Movable and resizable widgets for weather, resources, stocks, and notifications
 
 Date: 2026-12-08. Status: built (2026-12-09).
 
@@ -13,7 +13,7 @@ layout.
 
 - Four new widgets on the dock bar: **Weather**, **Resources**, **Stocks**, **Notifications**.
 - Every widget, including the existing **Now playing**, can be:
-  - **moved** by dragging it along the dock bar (press, hold, drag, drop — like dragging an
+  - **moved** by dragging it along the dock bar (press, hold, drag, and drop, as when dragging an
     app icon);
   - **resized** by dragging its edge; it shows more as it gets wider.
 - Every widget can be turned on/off and tuned on the **Widgets** page in Settings, with a
@@ -25,7 +25,7 @@ layout.
 
 - No widgets floating off the dock or on the desktop.
 - No new data accounts or API keys for the user to set up.
-- Not the Settings window redesign — that's a separate project done after this one.
+- The separate Settings window redesign follows this project.
 - No user-made / third-party widgets.
 
 ## Anti-goals (would make it a failure even if it works)
@@ -41,7 +41,7 @@ layout.
 
 ## Where widgets sit
 
-Today: `[ now playing ] [ apps ] [ tray · clock ]` — now playing is its own glass island on
+Today: `[ now playing ] [ apps ] [ tray · clock ]`. Now playing is its own glass island on
 the left of the apps (`layout.music_left`), the status area its own island on the right.
 
 New: two widget strips, one each side of the apps:
@@ -118,11 +118,11 @@ values) into a general slot that any widget plugs into. The slot owns:
 
 A widget only provides:
 
-- `key()` — text that changes when what it shows changes;
-- `draw(width, look) -> zones` — draws itself for a given width and returns clickable zones;
-- `click(zone)` / `tip(zone)` — what a click does and the hover label;
+- `key()` · text that changes when what it shows changes;
+- `draw(width, look) -> zones` · draws itself for a given width and returns clickable zones;
+- `click(zone)` / `tip(zone)` · what a click does and the hover label;
 - `min/max width`, default width;
-- `wanted()` — whether it's showing now (e.g. now playing hides when nothing plays).
+- `wanted()` · whether it's showing now (e.g. now playing hides when nothing plays).
 
 Now playing becomes the first widget on this slot with no visible change in behaviour
 (seek bar, buttons, art, cover refresh all keep working). That's the first milestone and is
@@ -196,7 +196,7 @@ message (like `WM_APP_MEDIA` today); the dock then redraws only widgets whose ke
 
 ## Constraints
 
-- Rust, `windows` crate 0.58, Windows.UI.Composition, Direct2D drawing — same as the rest
+- Rust, `windows` crate 0.58, Windows.UI.Composition, Direct2D drawing, as in the rest
   of the dock. No new crates unless unavoidable.
 - HTTP via WinHTTP, as `update.rs` already does.
 - The dock's `with_dock` borrow rule: data arriving during a nested message pump must retry
@@ -219,7 +219,7 @@ message (like `WM_APP_MEDIA` today); the dock then redraws only widgets whose ke
   headset, guessed from its name) and its battery %, with a lightning bolt while charging.
   Low (20% or under) shows red. Hover label: each device's name and %.
 - Data: BatteryHub's own history file (`%LOCALAPPDATA%\WirelessBattery\battery_history.tsv`:
-  time, device id as UTF-32 hex, %, charging) — the latest line per device, only devices seen
+  time, device id as UTF-32 hex, %, charging), with the latest line per device, only devices seen
   in the last 3 hours; names from its `DeviceAliases` and hidden devices from `HiddenDevices`
   (`HKCU\Software\WirelessBattery`). Read every 30 s. Click opens BatteryHub.
 - If BatteryHub isn't installed or has no devices: "No devices".

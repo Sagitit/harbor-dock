@@ -151,7 +151,7 @@ impl Widget for UsageWidget {
         let brand = if self.logo.is_some() { logo_side } else { measure(ctx, self.name(), Face::Bold, value_size).ceil() };
         let first = pad + brand + 8.0 * s;
         let label_width = labels.iter().map(|label| measure(ctx, label, Face::Text, label_size)).fold(0.0, f32::max).ceil();
-        let value_width = ["99.9%", "100%"].iter().map(|value| measure(ctx, value, Face::Bold, value_size)).fold(0.0, f32::max).ceil();
+        let value_width = ["99.9%", "100%", "N/A"].iter().map(|value| measure(ctx, value, Face::Bold, value_size)).fold(0.0, f32::max).ceil();
         let UsageLayout { w, min, max, wide } = layout(ctx.width, first + pad, label_width + value_width, track_gap, s);
         let right = w - pad;
         let wide_track_left = first + label_width + track_gap;
@@ -172,7 +172,7 @@ impl Widget for UsageWidget {
             for (position, period) in visible.enumerate() {
                 let label = &labels[period];
                 let window = windows[period];
-                let value = window.map_or_else(|| "—".into(), |window| percentage(window.used));
+                let value = window.map_or_else(|| "N/A".into(), |window| percentage(window.used));
                 let value_text_width = measure(ctx, &value, Face::Bold, value_size);
                 let value_left = right - value_text_width;
                 let (text_y, label_x, label_right, value_x, track_x, track_y, track_width) = if wide {

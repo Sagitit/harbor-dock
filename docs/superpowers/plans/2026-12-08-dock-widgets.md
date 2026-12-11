@@ -106,11 +106,11 @@ with `WM_APP_MEDIA`.
   - `Dock` fields: `widgets: Vec<(Box<dyn Widget>, WidgetSlot)>`; `pub fn widgets_changed(&mut self)` (replaces `media_changed`, called on `WM_APP_MEDIA` and the new `WM_APP_WIDGETS`).
   - `MusicWidget` holds the seek fill (`bar_box`, `fill`) and keeps `music_progress` behaviour inside its slot.
 
-- [ ] **Step 1: Write failing test** `slot_redraw_keeps_drag_offset` in `slot.rs`: a `WidgetSlot` state struct (`SlotState { drag_dx: Option<f32>, w: f32 }`, pure) — after `state.redrawn(new_w)` while `drag_dx == Some(30.0)`, `drag_dx` is still `Some(30.0)`.
+- [ ] **Step 1: Write failing test** `slot_redraw_keeps_drag_offset` in `slot.rs`: a `WidgetSlot` state struct (`SlotState { drag_dx: Option<f32>, w: f32 }`, pure). After `state.redrawn(new_w)` while `drag_dx == Some(30.0)`, `drag_dx` is still `Some(30.0)`.
 - [ ] **Step 2:** run → FAIL.
 - [ ] **Step 3:** Implement the trait, slot, `MusicWidget` (move code from dock.rs; behaviour identical: art, buttons, seek bar with `can_seek` lock, cover refresh, hover pill, labels `status:music{z}:{tip}`), and dock layout using `fit`.
 - [ ] **Step 4:** run tests → PASS; `cargo build --release` no warnings.
-- [ ] **Step 5: Manual check** (install per memory `dock-testing`; Liquid test mode `HARBOR_LIQUID_TEST=1` or switch background to Mica so the dock shows in screenshots): Now playing looks and behaves exactly as before — buttons, hover, label, seek in Spotify, island width follows song title, tray/clock island unchanged, magnification shifts the island.
+- [ ] **Step 5: Manual check** (install per memory `dock-testing`; Liquid test mode `HARBOR_LIQUID_TEST=1` or switch background to Mica so the dock shows in screenshots): Now playing looks and behaves as before. Check buttons, hover, the label, and seeking in Spotify. Confirm the island width follows the song title, the tray and clock island stays in place, and magnification shifts the Now playing island.
 - [ ] **Step 6:** Commit "Widgets: shared slot; Now playing on it".
 
 ### Task 4: Move, resize, right-click menu
@@ -127,7 +127,7 @@ with `WM_APP_MEDIA`.
 - [ ] **Step 4:** tests PASS; manual: move music to the right strip and back; resize it; second display updates.
 - [ ] **Step 5:** Commit "Widgets: move, resize, menu".
 
-### Task 5: Settings — text box and Widgets page
+### Task 5: Settings text box and Widgets page
 
 **Files:**
 - Modify: `src/settings.rs`

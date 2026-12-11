@@ -1,4 +1,4 @@
-# Settings redesign — cards that open (design)
+# Settings redesign with cards that open
 
 Approved direction (proposal 1A, 2026-12-09): Windows 11 Settings style. Short pages of
 cards; a card opens its own sub-page; coloured icons in the left menu; a search box.
@@ -23,43 +23,43 @@ on one screen without scrolling, and you always know where you are.
 - **Small pages stay flat:** a page with 6 rows or fewer has no cards (Clock & tray,
   Quick Settings, About).
 - **Search:** typing lists matching options (title, and where it lives, e.g.
-  "Corner roundness — Look › Shape & spacing"). Clicking one opens that place and briefly
+  "Corner roundness | Look › Shape & spacing"). Clicking one opens that place and briefly
   highlights the row.
 - Right-click on a widget → "More settings…" opens straight onto that widget's sub-page.
 
 ## The map
 
 **Look** (was Appearance)
-- *Icons* — icon size, magnification, magnification spread, icon style, icon theme, glyph
+- *Icons* · icon size, magnification, magnification spread, icon style, icon theme, glyph
   colour, icon shape, tile colour, show app names
-- *Running app mark* — mark style, mark colour
-- *Background* — dock background, steady blur, background opacity; liquid glass's five
+- *Running app mark* · mark style, mark colour
+- *Background* · dock background, steady blur, background opacity; liquid glass's five
   sliders when liquid glass is chosen
-- *Shape & spacing* — outline, corner roundness, dock thickness, space between icons, gap
+- *Shape & spacing* · outline, corner roundness, dock thickness, space between icons, gap
   below the dock
 
 **Behaviour**
-- *Hiding* (switch: auto-hide) — only when a window is in the way, hide delay, hide during
+- *Hiding* (switch: auto-hide) · only when a window is in the way, hide delay, hide during
   full-screen apps
-- *Apps & previews* — show open apps that aren't pinned, window previews, preview title
+- *Apps & previews* · show open apps that aren't pinned, window previews, preview title
   size, bold preview titles
-- *Starting* (switch: start with Windows) — how it starts, the note about the ways to start
-- *Displays* — show the dock on, each dock shows only its display's apps
-- *OLED care* (switch) — today's behaviour; the new OLED options (proposal 4) land here
+- *Starting* (switch: start with Windows) · how it starts, the note about the ways to start
+- *Displays* · show the dock on, each dock shows only its display's apps
+- *OLED care* (switch) · today's behaviour; the new OLED options (proposal 4) land here
 
 **Animations**
-- *Effects* — magic-lamp minimize, bounce when opening, reduce motion
-- *Speed* — overall, dock icons, pop-ups, magic lamp, window previews
+- *Effects* · magic-lamp minimize, bounce when opening, reduce motion
+- *Speed* · overall, dock icons, pop-ups, magic lamp, window previews
 
-**Clock & tray** — flat, as today (4 rows + tip)
+**Clock & tray** · flat, as today (4 rows + tip)
 
-**Quick Settings** — flat, as today
+**Quick Settings** · flat, as today
 
-**Widgets** — one card per widget, each with its on/off switch on the card:
+**Widgets** · one card per widget, each with its on/off switch on the card:
 Now playing, Weather, Resources, Stocks, BatteryHub, Steam downloads. Sub-page = that
 widget's options + its width. The tip about moving/sizing stays at the bottom of the page.
 
-**About** — flat, as today
+**About** · flat, as today
 
 ## Not changing
 
