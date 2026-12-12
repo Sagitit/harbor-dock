@@ -236,7 +236,9 @@ pub(crate) fn places(widths: &[f32], w: f32, pad: f32, gap: f32) -> Vec<Place> {
     let mut v = Vec::with_capacity(n);
     for (k, &cw) in widths.iter().enumerate() {
         let zone = [if k == 0 { 0.0 } else { x - gap / 2.0 }, if k + 1 == n { w } else { x + cw + gap / 2.0 }];
-        v.push(Place { x, zone, pill: [x - pad, x + cw + pad] });
+        // A quote on its own has the whole glass, so its highlight fills it.
+        let pill = if n == 1 { [0.0, w] } else { [x - pad, x + cw + pad] };
+        v.push(Place { x, zone, pill });
         x += cw + gap;
     }
     v
@@ -424,6 +426,13 @@ mod tests {
             assert!(p[0].pill[1] < p[1].x, "the first pill runs into the second quote");
             assert!(p[1].pill[0] > p[0].x + 86.0, "the second pill runs into the first quote");
         }
+    }
+
+    #[test]
+    fn a_quote_on_its_own_lights_up_the_whole_widget() {
+        // One quote at a time (too narrow for two), in glass wider than the quote.
+        let p = places(&[86.0], 168.8, 16.0, 20.6);
+        assert_eq!(p[0].pill, [0.0, 168.8]);
     }
 
     #[test]
