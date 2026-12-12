@@ -1,12 +1,12 @@
 //! Opt-in quota readers shared by all monitors. The dock only keeps the parsed readings.
 
-use super::usage_data::{Snapshot, claude_snapshot, codex_snapshot};
+use super::usage_data::{Snapshot, claude_desktop_snapshot, claude_snapshot, codex_snapshot, newest};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, Weak};
@@ -37,6 +37,8 @@ static CLAUDE: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
 
 const REPLY_LIMIT: u64 = 256 * 1024;
 const SNAPSHOT_LIMIT: u64 = 8 * 1024;
+/// The Claude desktop app's usage history (a few hundred small samples).
+const DESKTOP_LIMIT: u64 = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) fn unix_now() -> u64 {
@@ -109,18 +111,59 @@ fn watch(provider: Provider, interest: Weak<Shared>) {
     }
 }
 
+/// Claude's usage from the newer of two local readings: the one the Claude Code status line
+/// saves (with reset times), and the one the Claude desktop app keeps for itself.
 fn read_claude() -> Reading {
-    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) else { return Reading::Unavailable };
-    let file = match File::open(base.join("HarborDock").join("claude-usage.json")) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Reading::MissingSnapshot,
-        Err(_) => return Reading::Unavailable,
+    let now = unix_now();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute());
+    let (status_line, missing) = match local.as_ref().map(|base| read_small(&base.join("HarborDock").join("claude-usage.json"), SNAPSHOT_LIMIT)) {
+        Some(Ok(bytes)) => (claude_snapshot(&bytes, now), false),
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => (None, true),
+        _ => (None, false),
     };
-    let mut bytes = Vec::new();
-    if file.take(SNAPSHOT_LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > SNAPSHOT_LIMIT {
-        return Reading::Unavailable;
+    match newest(status_line, read_claude_desktop(local.as_deref(), now), now) {
+        Some(snapshot) => Reading::Ready(snapshot),
+        None if missing => Reading::MissingSnapshot,
+        None => Reading::Unavailable,
     }
-    claude_snapshot(&bytes, unix_now()).map_or(Reading::Unavailable, Reading::Ready)
+}
+
+/// The newest reading the Claude desktop app saved, from any of its installs: %LOCALAPPDATA%\
+/// Claude-Data\Claude_…, the Store package's folder, or %APPDATA%\Claude.
+fn read_claude_desktop(local: Option<&Path>, now: u64) -> Option<Snapshot> {
+    let named = |parent: PathBuf| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(parent) else { return Vec::new() };
+        entries
+            .flatten()
+            .take(4096)
+            .filter(|entry| entry.file_name().to_str().and_then(|name| name.get(..7)).is_some_and(|start| start.eq_ignore_ascii_case("claude_")))
+            .map(|entry| entry.path())
+            .take(16)
+            .collect()
+    };
+    let mut roots = Vec::new();
+    if let Some(local) = local {
+        roots.extend(named(local.join("Claude-Data")));
+        roots.extend(named(local.join("Packages")).into_iter().map(|package| package.join("LocalCache").join("Roaming").join("Claude")));
+    }
+    if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        roots.push(roaming.join("Claude"));
+    }
+    roots
+        .iter()
+        .filter_map(|root| read_small(&root.join("plan-usage-history.json"), DESKTOP_LIMIT).ok())
+        .filter_map(|bytes| claude_desktop_snapshot(&bytes, now))
+        .max_by_key(|snapshot| snapshot.observed_at)
+}
+
+/// A file's bytes, if it's no bigger than `limit`.
+fn read_small(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("file too big"));
+    }
+    Ok(bytes)
 }
 
 fn codex_executable() -> Option<PathBuf> {

@@ -38,6 +38,37 @@ pub(super) fn claude_snapshot(json: &[u8], now: u64) -> Option<Snapshot> {
     snapshot(observed_at, windows)
 }
 
+/// The Claude desktop app's own record of plan usage (its plan-usage-history.json): the newest
+/// sample. It has the 5-hour and 7-day percentages but no reset times. Nothing secret is in it.
+pub(super) fn claude_desktop_snapshot(json: &[u8], now: u64) -> Option<Snapshot> {
+    let history: Value = serde_json::from_slice(json).ok()?;
+    if history["version"].as_u64() != Some(2) {
+        return None;
+    }
+    let latest = history["samples"].as_array()?.iter().filter(|sample| sample["t"].as_u64().is_some()).max_by_key(|sample| sample["t"].as_u64())?;
+    // Milliseconds.
+    let observed_at = latest["t"].as_u64().map(|t| t / 1000).filter(|&time| time > 0 && time <= now)?;
+    let usage = &latest["u"];
+    let windows = [("fh", 300), ("sd", 10_080)].into_iter().filter_map(|(key, minutes)| usage_window(&usage[key], &Value::Null, Some(minutes)));
+    snapshot(observed_at, windows)
+}
+
+/// The newer of two readings (`first` if they're as old). A window with no reset time borrows
+/// the other reading's while that time is still ahead: the window hasn't reset since.
+pub(super) fn newest(first: Option<Snapshot>, second: Option<Snapshot>, now: u64) -> Option<Snapshot> {
+    let (mut pick, other) = match (first, second) {
+        (Some(a), Some(b)) if b.observed_at > a.observed_at => (b, Some(a)),
+        (Some(a), b) => (a, b),
+        (None, b) => (b?, None),
+    };
+    if let Some(other) = other {
+        for window in pick.windows.iter_mut().filter(|w| w.resets_at.is_none()) {
+            window.resets_at = other.windows.iter().find(|o| o.minutes == window.minutes).and_then(|o| o.resets_at).filter(|&reset| reset > now);
+        }
+    }
+    Some(pick)
+}
+
 fn usage_window(used: &Value, reset: &Value, minutes: Option<u64>) -> Option<UsageWindow> {
     Some(UsageWindow {
         minutes: minutes.filter(|&duration| duration > 0),
@@ -115,6 +146,57 @@ mod tests {
                 UsageWindow { minutes: Some(10_080), used: 41.2, resets_at: Some(3_000) },
             ],
         }));
+    }
+
+    #[test]
+    fn reads_the_newest_claude_desktop_sample() {
+        let history = br#"{"version":2,"samples":[
+            {"t":1000000,"org":"o","u":{"fh":50,"sd":7}},
+            {"t":1200000,"org":"o","u":{"fh":10,"sd":0}},
+            {"t":1100000,"org":"o","u":{"fh":80,"sd":9}}
+        ]}"#;
+        assert_eq!(claude_desktop_snapshot(history, 1_300), Some(Snapshot {
+            observed_at: 1_200,
+            windows: vec![
+                UsageWindow { minutes: Some(300), used: 10.0, resets_at: None },
+                UsageWindow { minutes: Some(10_080), used: 0.0, resets_at: None },
+            ],
+        }));
+        // A newer format, a sample from the future, or nothing usable: no reading.
+        assert_eq!(claude_desktop_snapshot(br#"{"version":3,"samples":[{"t":1000000,"u":{"fh":1}}]}"#, 1_300), None);
+        assert_eq!(claude_desktop_snapshot(br#"{"version":2,"samples":[{"t":9000000,"u":{"fh":1}}]}"#, 1_300), None);
+        assert_eq!(claude_desktop_snapshot(br#"{"version":2,"samples":[{"t":1000000,"u":{"fh":101}}]}"#, 1_300), None);
+    }
+
+    #[test]
+    fn the_newer_reading_wins_and_borrows_reset_times_still_ahead() {
+        let status_line = Snapshot {
+            observed_at: 1_000,
+            windows: vec![
+                UsageWindow { minutes: Some(300), used: 5.0, resets_at: Some(1_500) },
+                UsageWindow { minutes: Some(10_080), used: 2.0, resets_at: Some(9_000) },
+            ],
+        };
+        let desktop = Snapshot {
+            observed_at: 1_600,
+            windows: vec![
+                UsageWindow { minutes: Some(300), used: 12.0, resets_at: None },
+                UsageWindow { minutes: Some(10_080), used: 3.0, resets_at: None },
+            ],
+        };
+        // The 5-hour window reset at 1 500, so its old reset time isn't carried over.
+        assert_eq!(newest(Some(status_line.clone()), Some(desktop.clone()), 1_700), Some(Snapshot {
+            observed_at: 1_600,
+            windows: vec![
+                UsageWindow { minutes: Some(300), used: 12.0, resets_at: None },
+                UsageWindow { minutes: Some(10_080), used: 3.0, resets_at: Some(9_000) },
+            ],
+        }));
+        // An older desktop reading changes nothing.
+        let old = Snapshot { observed_at: 900, ..desktop.clone() };
+        assert_eq!(newest(Some(status_line.clone()), Some(old), 1_100), Some(status_line.clone()));
+        assert_eq!(newest(None, Some(desktop.clone()), 1_700), Some(desktop));
+        assert_eq!(newest(None, None, 1_700), None);
     }
 
     #[test]

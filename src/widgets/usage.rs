@@ -48,7 +48,7 @@ impl UsageWidget {
         match (&self.reading, self.provider) {
             (Reading::Loading, _) => "Reading usage…",
             (Reading::MissingCli, _) => "Codex CLI is required",
-            (Reading::MissingSnapshot, _) => "Waiting for a Claude Code reading",
+            (Reading::MissingSnapshot, _) => "Waiting for a Claude reading",
             (Reading::Unavailable, Provider::Codex) => "Check Codex CLI sign-in or connection",
             (Reading::Unavailable, Provider::Claude) => "No Claude Code usage available",
             (Reading::Ready(_), _) => "Waiting for the next usage reading",

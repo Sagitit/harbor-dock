@@ -1182,7 +1182,7 @@ impl View<'_> {
                             "claude_usage",
                             "Rate limits from the Claude Code status line".into(),
                             vec![
-                                row("claude_usage", "\u{E9D9}", "Show Claude usage", "Reads the last local snapshot saved by your Claude Code status line", Toggle),
+                                row("claude_usage", "\u{E9D9}", "Show Claude usage", "Reads the usage the Claude app saves on this PC, or your Claude Code status line", Toggle),
                                 row("claude_usage_setup", "\u{E897}", "Claude Code setup", "Configure the optional local status line helper", Button("Open guide")),
                                 sub(c.claude_usage, width("width:claude_usage")),
                             ],
