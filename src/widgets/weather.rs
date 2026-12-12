@@ -17,6 +17,7 @@ use windows::core::*;
 pub struct Weather {
     pub temp: f32,
     pub code: u32,
+    pub is_day: bool,
     pub high: f32,
     pub low: f32,
 }
@@ -37,14 +38,22 @@ pub fn parse_now(json: &[u8]) -> Option<Weather> {
     Some(Weather {
         temp: cur.get("temperature_2m")?.as_f64()? as f32,
         code: cur.get("weather_code")?.as_u64()? as u32,
+        is_day: match cur.get("is_day")?.as_u64()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
         high: first("temperature_2m_max")? as f32,
         low: first("temperature_2m_min")? as f32,
     })
 }
 
 /// A weather code (WMO) as a word and a picture.
-pub fn describe(code: u32) -> (&'static str, &'static str) {
+pub fn describe(code: u32, is_day: bool) -> (&'static str, &'static str) {
     match code {
+        0 if !is_day => ("Clear", "\u{1F319}"),
+        1 if !is_day => ("Mostly clear", "\u{1F319}"),
+        2 if !is_day => ("Partly cloudy", "\u{2601}\u{FE0F}"),
         0 => ("Clear", "\u{2600}\u{FE0F}"),
         1 => ("Mostly clear", "\u{1F324}\u{FE0F}"),
         2 => ("Partly cloudy", "\u{26C5}"),
@@ -69,7 +78,7 @@ pub fn place_url(city: &str) -> String {
 
 fn forecast_url(lat: f64, lon: f64, fahrenheit: bool) -> String {
     format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1{}",
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1{}",
         if fahrenheit { "&temperature_unit=fahrenheit" } else { "" }
     )
 }
@@ -232,7 +241,7 @@ impl WeatherWidget {
         match l.now {
             Some(w) => {
                 let deg = |t: f32| format!("{:.0}\u{B0}", t);
-                (deg(w.temp), describe(w.code).0.to_string(), format!("H {} L {}", deg(w.high), deg(w.low)))
+                (deg(w.temp), describe(w.code, w.is_day).0.to_string(), format!("H {} L {}", deg(w.high), deg(w.low)))
             }
             None => (String::new(), String::new(), String::new()),
         }
@@ -291,7 +300,7 @@ impl Widget for WeatherWidget {
         } else {
             None
         };
-        let icon = l.now.map_or("\u{1F321}\u{FE0F}", |w| describe(w.code).1);
+        let icon = l.now.map_or("\u{1F321}\u{FE0F}", |w| describe(w.code, w.is_day).1);
         let icon_w = 24.0 * s;
         let big = 16.0 * s;
         let main = message.map_or(temp.clone(), |m| m.to_string());
@@ -397,7 +406,7 @@ mod tests {
     use super::*;
 
     const PLACE: &[u8] = br#"{"results":[{"id":292223,"name":"Dubai","latitude":25.07725,"longitude":55.30927,"elevation":7.0,"country":"United Arab Emirates","admin1":"Dubai"}],"generationtime_ms":0.6}"#;
-    const NOW: &[u8] = br#"{"latitude":25.0,"longitude":55.25,"current_units":{"temperature_2m":"C"},"current":{"time":"2026-12-09T03:00","interval":900,"temperature_2m":21.4,"weather_code":3},"daily":{"time":["2026-12-09"],"temperature_2m_max":[26.1],"temperature_2m_min":[19.8]}}"#;
+    const NOW: &str = r#"{"latitude":25.0,"longitude":55.25,"current_units":{"temperature_2m":"C"},"current":{"time":"2026-12-09T03:00","interval":900,"temperature_2m":21.4,"weather_code":0,"is_day":0},"daily":{"time":["2026-12-09"],"temperature_2m_max":[26.1],"temperature_2m_min":[19.8]}}"#;
 
     #[test]
     fn parse_place_dubai() {
@@ -408,8 +417,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_now_reads_temp_code_high_low() {
-        assert_eq!(parse_now(NOW), Some(Weather { temp: 21.4, code: 3, high: 26.1, low: 19.8 }));
+    fn parse_now_reads_temp_code_daylight_high_low() {
+        assert_eq!(parse_now(NOW.as_bytes()), Some(Weather { temp: 21.4, code: 0, is_day: false, high: 26.1, low: 19.8 }));
     }
 
     #[test]
@@ -420,10 +429,19 @@ mod tests {
 
     #[test]
     fn describe_codes() {
-        assert_eq!(describe(0).0, "Clear");
-        assert_eq!(describe(61).0, "Rain");
-        assert_eq!(describe(95).0, "Thunderstorm");
-        assert_eq!(describe(3).0, "Cloudy");
+        assert_eq!(describe(61, true).0, "Rain");
+        assert_eq!(describe(95, true).0, "Thunderstorm");
+        assert_eq!(describe(3, true).0, "Cloudy");
+    }
+
+    #[test]
+    fn forecast_daylight_selects_the_sky_icon() {
+        let night = parse_now(NOW.as_bytes()).unwrap();
+        let day = parse_now(NOW.replace(r#""is_day":0"#, r#""is_day":1"#).as_bytes()).unwrap();
+        assert_eq!(describe(night.code, night.is_day), ("Clear", "\u{1F319}"));
+        assert_eq!(describe(day.code, day.is_day), ("Clear", "\u{2600}\u{FE0F}"));
+        assert_eq!(describe(1, false), ("Mostly clear", "\u{1F319}"));
+        assert_eq!(describe(2, false), ("Partly cloudy", "\u{2601}\u{FE0F}"));
     }
 
     #[test]
