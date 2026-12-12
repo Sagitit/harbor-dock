@@ -496,8 +496,12 @@ impl Dock {
         // Liquid glass and steady blur capture the screen behind the dock; the other looks
         // use Windows' blur.
         if self.self_blur() {
+            if self.liquid.as_ref().is_some_and(|l| l.visible != self.cfg.show_in_recordings) {
+                // "Show in recordings" changed: the old copy goes first (it shares the window).
+                self.liquid = None;
+            }
             if self.liquid.is_none() {
-                self.liquid = crate::liquid::Liquid::new(&c, self.hwnd, m.s)
+                self.liquid = crate::liquid::Liquid::new(&c, self.hwnd, m.s, self.cfg.show_in_recordings)
                     .inspect_err(|e| crate::health::log(&format!("liquid glass couldn't start: {}", e.message())))
                     .ok();
             }

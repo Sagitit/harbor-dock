@@ -7,7 +7,9 @@
 //! glass pieces then show that copy, squeezed near their edges (see `Dock::glass`).
 //!
 //! The dock window is left out of the capture (it would otherwise see itself), which also
-//! leaves it out of screenshots and recordings while liquid glass is on.
+//! leaves it out of screenshots and recordings while liquid glass is on. With "show in
+//! recordings" on, nothing is left out: each piece of glass copies the strip just above itself
+//! instead (or beside it, for a pop-up near the top of the screen), so it never sees itself.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +58,38 @@ thread_local! {
     static WINRT_DEVICE: std::cell::RefCell<Option<IDirect3DDevice>> = const { std::cell::RefCell::new(None) };
     /// The same device again, to check it still works (see `lost`).
     static D3D_DEVICE: std::cell::RefCell<Option<ID3D11Device>> = const { std::cell::RefCell::new(None) };
+    /// "Show in recordings": nothing hides from capture; glass copies the strip next to it.
+    static VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the docks and pop-ups show in screenshots and recordings (`visible`), or hide from
+/// them so their glass can copy what's right behind them. Also for the open pop-ups.
+fn set_visible(visible: bool) {
+    VISIBLE.with(|v| v.set(visible));
+    let affinity = if visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+    AREAS.with(|a| {
+        for k in a.borrow().keys() {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(HWND(*k as *mut _), affinity);
+            }
+        }
+    });
+}
+
+/// Where to copy the screen for glass covering `wr` grown by `r` on each side (`size` big), on
+/// display `m` (screen pixels): right behind it, or with "show in recordings" the strip just
+/// above it (beside it, if there's no room above).
+fn source(wr: RECT, r: i32, size: (i32, i32), m: RECT) -> POINT {
+    let (x, y) = (wr.left - r, wr.top - r);
+    if !VISIBLE.with(|v| v.get()) {
+        POINT { x, y }
+    } else if y - size.1 >= m.top {
+        POINT { x, y: y - size.1 }
+    } else if x - size.0 >= m.left {
+        POINT { x: x - size.0, y }
+    } else {
+        POINT { x: x + size.0, y }
+    }
 }
 
 /// The screen copy for pop-up window `hwnd`, if a dock is capturing the screen (liquid glass on).
@@ -77,7 +111,7 @@ pub fn area(c: &Compositor, hwnd: HWND, reach: i32) -> Option<std::rc::Rc<Area>>
     let _ = visual.SetBrush(&brush);
     unsafe {
         // Like the dock: left out of the capture, or it would see its own glass.
-        if !std::env::var("HARBOR_LIQUID_TEST").is_ok_and(|v| v == "1") {
+        if !VISIBLE.with(|v| v.get()) {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
     }
@@ -176,11 +210,15 @@ pub struct Liquid {
     /// parts of it).
     pub visual: SpriteVisual,
     size: (i32, i32),
+    /// Made with "show in recordings" on (the dock shows in screenshots).
+    pub visible: bool,
     _device: CompositionGraphicsDevice,
 }
 
 impl Liquid {
-    pub fn new(c: &Compositor, hwnd: HWND, s: f32) -> Result<Liquid> {
+    /// With `visible` ("show in recordings"), the dock stays in screenshots and its glass copies
+    /// the screen just above it.
+    pub fn new(c: &Compositor, hwnd: HWND, s: f32, visible: bool) -> Result<Liquid> {
         unsafe {
             // One graphics device for every dock's capture and every pop-up's copy: a pop-up on
             // another display draws from that display's frames, which must be on its device.
@@ -208,14 +246,12 @@ impl Liquid {
                 }
             };
 
-            // For checking the look in screenshots (HARBOR_LIQUID_TEST=1): copy the screen a
-            // little above the dock instead, so the dock needn't hide from capture.
-            let test = std::env::var("HARBOR_LIQUID_TEST").is_ok_and(|v| v == "1");
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            if !test {
-                // Leave the dock out of the capture: it would see its own glass.
-                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
-            }
+            // HARBOR_LIQUID_TEST=1 (for checking the look in screenshots) does the same as
+            // "show in recordings".
+            let shown = visible || std::env::var("HARBOR_LIQUID_TEST").is_ok_and(|v| v == "1");
+            set_visible(shown);            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            // Otherwise the dock is left out of the capture: it would see its own glass.
+            SetWindowDisplayAffinity(hwnd, if shown { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE })?;
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(monitor, &mut mi);
             let item: GraphicsCaptureItem = factory_interop()?.CreateForMonitor(monitor)?;
@@ -245,14 +281,14 @@ impl Liquid {
                 last: None,
                 retired: None,
                 fresh: false,
-                origin: if test { POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top + 260 } } else { POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top } },
+                origin: POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top },
                 monitor: mi.rcMonitor,
                 s,
                 blur: 1.6,
                 vivid: 1.45,
             }));
             FEEDS.with(|f| f.borrow_mut().push(feed.clone()));
-            Ok(Liquid { hwnd, feed, pool, item, winrt: winrt_device, session: Some(session), stale: false, token, surface, visual, size, _device: device })
+            Ok(Liquid { hwnd, feed, pool, item, winrt: winrt_device, session: Some(session), stale: false, token, surface, visual, size, visible, _device: device })
         }
     }
 
@@ -351,8 +387,9 @@ impl Liquid {
                 self.visual.SetSize(windows::Foundation::Numerics::Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
                 self.size = size;
             }
-            // The part of the display behind the dock window.
-            paint(f, &self.surface, frame, POINT { x: wr.left - f.origin.x, y: wr.top - f.origin.y }, size)
+            // The part of the display behind the dock window (or just above it).
+            let at = source(wr, 0, size, f.monitor);
+            paint(f, &self.surface, frame, POINT { x: at.x - f.origin.x, y: at.y - f.origin.y }, size)
         }
     }
 }
@@ -382,8 +419,8 @@ fn draw_areas(f: &Feed) -> Result<()> {
                 a.visual.SetSize(windows::Foundation::Numerics::Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
                 a.size.set(size);
             }
-            let at = POINT { x: wr.left - r - f.origin.x, y: wr.top - r - f.origin.y };
-            paint(f, &a.surface, frame, at, size)?;
+            let at = source(wr, r, size, m);
+            paint(f, &a.surface, frame, POINT { x: at.x - f.origin.x, y: at.y - f.origin.y }, size)?;
         }
     }
     Ok(())

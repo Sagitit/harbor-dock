@@ -604,6 +604,7 @@ impl View<'_> {
             "now_playing_controls" => c.now_playing_controls,
             "now_playing_bar" => c.now_playing_bar,
             "steady_blur" => c.steady_blur,
+            "show_in_recordings" => c.show_in_recordings,
             "now_playing_paused" => c.now_playing_paused,
             "now_playing_app_icon" => c.now_playing_app_icon,
             "weather" => c.weather,
@@ -828,7 +829,11 @@ impl View<'_> {
                         row("background", "\u{E771}", "Dock background", "Glass blurs what's behind the dock. Acrylic is frosted like Windows' menus, Mica shows your wallpaper softly. Liquid glass bends what's behind it", Choice(backgrounds)),
                         Row {
                             enabled: c.background_blur && self.get_choice("background") != "liquid",
-                            ..row("steady_blur", "\u{E7B3}", "Steady blur", "Not Another Dock draws the blur itself, so it never flickers to see-through. The dock won't show in screenshots", Toggle)
+                            ..row("steady_blur", "\u{E7B3}", "Steady blur", "Not Another Dock draws the blur itself, so it never flickers to see-through", Toggle)
+                        },
+                        Row {
+                            enabled: self.get_choice("background") == "liquid" || (c.background_blur && c.steady_blur),
+                            ..row("show_in_recordings", "\u{E714}", "Show the dock in recordings", "Steady blur and Liquid glass hide the dock from screenshots and recordings. On: the dock shows, and its glass shows what's just above it", Toggle)
                         },
                         Row {
                             enabled: c.background_color.trim().starts_with('#'),
@@ -1377,6 +1382,7 @@ impl Settings {
             "now_playing_controls" => c.now_playing_controls = v,
             "now_playing_bar" => c.now_playing_bar = v,
             "steady_blur" => c.steady_blur = v,
+            "show_in_recordings" => c.show_in_recordings = v,
             "now_playing_paused" => c.now_playing_paused = v,
             "now_playing_app_icon" => c.now_playing_app_icon = v,
             "weather" => c.weather = v,
@@ -1628,6 +1634,7 @@ impl Settings {
                 c.background_color = d.background_color;
                 c.background_blur = d.background_blur;
                 c.steady_blur = d.steady_blur;
+                c.show_in_recordings = d.show_in_recordings;
                 c.border_color = d.border_color;
                 c.corner_radius = d.corner_radius;
                 c.spacing = d.spacing;
@@ -2987,7 +2994,7 @@ mod tests {
     /// Every setting the window had before the pages were split into cards.
     const ALL_KEYS: &[&str] = &[
         "icon_size", "magnification", "magnify_range", "icon_style", "icon_theme", "icon_tint", "icon_shape", "icon_background", "indicator_style", "indicator_color",
-        "background", "steady_blur", "background_opacity", "border", "corner_radius", "padding", "spacing", "pill_spacing", "bottom_margin", "show_labels", "liquid_bend",
+        "background", "steady_blur", "show_in_recordings", "background_opacity", "border", "corner_radius", "padding", "spacing", "pill_spacing", "bottom_margin", "show_labels", "liquid_bend",
         "liquid_blur", "liquid_vivid", "liquid_dark", "liquid_rim", "auto_hide", "smart_hide", "auto_hide_delay_ms", "hide_in_fullscreen", "show_running_apps", "drag_to_pin", "recycle_bin",
         "window_previews", "preview_title_size", "preview_title_bold", "startup", "startup_mode", "startup_tips", "oled_care", "status_area", "clock_seconds",
         "tip_delay_ms", "hide_taskbar", "tips", "magic_lamp", "lamp_style", "bounce_on_launch", "reduce_motion", "anim_speed", "animation_ms", "popup_speed", "lamp_speed",

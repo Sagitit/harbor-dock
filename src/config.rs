@@ -29,6 +29,9 @@ pub struct Config {
     /// Draw the blur with Not Another Dock's own copy of the screen instead of Windows' blur, which
     /// can flicker to see-through on some graphics cards. Hides the dock from screenshots.
     pub steady_blur: bool,
+    /// With steady blur or liquid glass: copy the screen just above the dock instead of behind
+    /// it, so the dock needn't hide and shows in screenshots and recordings.
+    pub show_in_recordings: bool,
     /// Dock background colour as #RRGGBBAA (AA = opacity, 00 to FF).
     pub background_color: String,
     /// Thin outline around the dock, #RRGGBBAA.
@@ -237,6 +240,7 @@ impl Default for Config {
             bottom_margin: 8.0,
             background_blur: true,
             steady_blur: true,
+            show_in_recordings: false,
             background_color: "#1C1C1E66".into(),
             border_color: "#FFFFFF2E".into(),
             indicator_color: "#FFFFFFE0".into(),
@@ -744,6 +748,8 @@ SETTINGS
   bottom_margin      Gap between the dock and the bottom of the screen.
   background_blur    true = frosted glass, false = plain colour.
   steady_blur        true = Not Another Dock draws the blur itself (no flicker, hidden from screenshots).
+  show_in_recordings true = with steady blur or liquid glass the dock still shows in screenshots
+                     and recordings (the glass shows what's just above the dock instead).
   background_color   Colour as #RRGGBBAA. The last two digits are opacity (00 clear, FF solid).
                      Dark glass: #1C1C1E66   Light glass: #F2F2F799   Solid black: #000000FF
                      Or a word: "system" (dark or light glass, following Windows) or "liquid".
