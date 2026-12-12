@@ -53,6 +53,8 @@ pub struct Active {
 #[derive(Default)]
 pub struct Updates {
     pub active: HashMap<u32, Active>,
+    /// Updates Steam has started but queued behind another (their sizes, until it gets to them).
+    waiting: HashMap<u32, Active>,
 }
 
 impl Updates {
@@ -73,16 +75,24 @@ impl Updates {
                     .and_then(|n| n.trim().parse::<u64>().ok())
                     .unwrap_or(0)
             };
-            let a = self.active.entry(id).or_insert(Active { phase: Phase::Downloading, total: 0, stage: 0, stage_done: 0, download_done: 0 });
+            // Steam says this for every update it starts, also ones queued behind another: only
+            // one it's already working on is downloading now.
+            let a = match self.active.get_mut(&id) {
+                Some(a) => {
+                    a.phase = Phase::Downloading;
+                    a
+                }
+                None => self.waiting.entry(id).or_insert(Active { phase: Phase::Downloading, total: 0, stage: 0, stage_done: 0, download_done: 0 }),
+            };
             a.total = part("download", 1);
             a.stage = part("stage", 1);
             a.stage_done = part("stage", 0);
             a.download_done = part("download", 0);
-            a.phase = Phase::Downloading;
         } else if let Some(state) = what.strip_prefix("App update changed : ") {
             let state = state.trim();
             if state == "None" {
                 self.active.remove(&id);
+                self.waiting.remove(&id);
                 return;
             }
             let phase = if state.contains("Downloading") {
@@ -97,14 +107,18 @@ impl Updates {
                 None
             };
             if let Some(phase) = phase {
-                self.active.entry(id).or_insert(Active { phase, total: 0, stage: 0, stage_done: 0, download_done: 0 }).phase = phase;
+                let sizes = self.waiting.remove(&id);
+                self.active.entry(id).or_insert(sizes.unwrap_or(Active { phase, total: 0, stage: 0, stage_done: 0, download_done: 0 })).phase = phase;
             }
         } else if let Some(state) = what.strip_prefix("state changed : ") {
-            if state.contains("Update Paused") {
+            // Paused on its own, or with all of Steam's downloads ("(Suspended)").
+            if state.contains("Update Paused") || state.contains("(Suspended)") {
                 self.active.remove(&id);
+                self.waiting.remove(&id);
             }
         } else if what.starts_with("finished update") {
             self.active.remove(&id);
+            self.waiting.remove(&id);
         }
     }
 }
@@ -761,6 +775,7 @@ mod tests {
     fn a_resumed_download_remembers_how_far_it_had_got() {
         let mut u = Updates::default();
         u.feed("[2026-12-09 14:31:12] AppID 292030 update started : download 481266176/64516970512, store 0/0, reuse 0/0, delta 0/0, stage 534847678/69810855672 ");
+        u.feed("[2026-12-09 14:31:12] AppID 292030 App update changed : Running Update,Downloading,Staging,");
         let a = u.active.get(&292030).expect("active");
         assert_eq!((a.total, a.stage, a.stage_done), (64516970512, 69810855672, 534847678));
     }
@@ -787,6 +802,41 @@ mod tests {
     fn paused_update_is_dropped() {
         let mut u = feed_until(WILDLANDS, 5);
         u.feed("[2026-12-09 03:18:20] AppID 460930 state changed : Update Required,Fully Installed,Update Paused,");
+        assert!(u.active.is_empty());
+    }
+
+    // A new install: Steam starts the game and queues its redistributables behind it.
+    const SKYRIM: &str = "[2026-12-12 05:09:01] AppID 489830 App update changed : Running Update,
+[2026-12-12 05:09:01] AppID 228980 update started : download 0/23045200, store 0/0, reuse 0/238, delta 0/0, stage 0/29759921
+[2026-12-12 05:09:01] AppID 228980 state changed : Update Required,Fully Installed,Update Queued,Update Running,Update Started,
+[2026-12-12 05:09:01] AppID 489830 update started : download 0/12740520016, store 0/0, reuse 0/0, delta 0/0, stage 0/16092533099
+[2026-12-12 05:09:01] AppID 489830 state changed : Update Required,Update Queued,Update Running,Update Started,
+[2026-12-12 05:09:01] AppID 489830 App update changed : Running Update,Downloading,Staging,
+[2026-12-12 05:09:28] AppID 489830 update canceled : Disabled (Suspended)
+[2026-12-12 05:09:28] AppID 489830 App update changed : Running Update,Downloading,Staging,Stopping,
+[2026-12-12 05:09:29] AppID 489830 App update changed : Running Update,Stopping,
+[2026-12-12 05:09:29] AppID 489830 App update changed : None
+[2026-12-12 05:09:29] AppID 228980 state changed : Update Required,Fully Installed,Update Queued,Update Started, (Suspended)
+[2026-12-12 05:09:29] AppID 489830 state changed : Update Required,Update Queued,Update Started, (Suspended)
+";
+
+    #[test]
+    fn a_queued_update_waits_until_steam_downloads_it() {
+        let u = feed_until(SKYRIM, 6);
+        assert_eq!(u.active.keys().copied().collect::<Vec<_>>(), vec![489830]);
+        assert_eq!(u.active[&489830].stage, 16092533099);
+    }
+
+    #[test]
+    fn a_queued_update_starts_with_its_sizes() {
+        let mut u = feed_until(SKYRIM, 6);
+        u.feed("[2026-12-12 05:30:00] AppID 228980 App update changed : Running Update,Downloading,Staging,");
+        assert_eq!(u.active.get(&228980).map(|a| (a.phase, a.stage)), Some((Phase::Downloading, 29759921)));
+    }
+
+    #[test]
+    fn pausing_every_download_clears_them_all() {
+        let u = feed_until(SKYRIM, 12);
         assert!(u.active.is_empty());
     }
 
