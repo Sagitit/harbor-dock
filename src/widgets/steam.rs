@@ -376,6 +376,11 @@ impl Watch {
 
     fn downloads(&mut self, pid: u32) -> Vec<Download> {
         self.read_log();
+        // Steam's logo can fail to load just as the dock starts: try again until it does (a
+        // fresh look each time, not the remembered failure).
+        if self.steam_icon.is_none() && !self.updates.active.is_empty() {
+            self.steam_icon = crate::apps::load_icon_now(&format!("{}\\steam.exe", self.steam), 64).map(Arc::new);
+        }
         let active: Vec<(u32, Active)> = self.updates.active.iter().map(|(k, v)| (*k, *v)).collect();
         let written = steam_written(pid);
         // Steam downloads one game at a time; if more than one is going, its writes can't be
